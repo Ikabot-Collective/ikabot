@@ -42,6 +42,9 @@ from ikabot.web.warmPool import ConnectionWarmer, WarmAdapter
 from ikabot.helpers.apiComm import getNewBlackBoxToken
 from ikabot.helpers.lobbyDecaptcha import break_interactive_captcha
 
+# cookies of the lobby login, which sets gf-token-production on .gameforge.com itself
+GAMEFORGE_COOKIES = ("gf-token-production", "gf_pz_token")
+
 
 class IkariamErrorPage(Exception):
     """Ikariam returned an error page, but the session is not known to be expired"""
@@ -262,6 +265,19 @@ class Session:
 
         self.setSessionData(sessionData)
 
+    def __restore_cookies(self, jar, cookie_dict):
+        """Puts the stored cookies into jar, each one bound to the host that set it.
+
+        A cookie without a domain is sent to every host, the lobby included, and a
+        Set-Cookie of the game server then adds a second copy of the same name: the
+        game server gets the name twice and jar["PHPSESSID"] raises CookieConflictError.
+        """
+        for name, value in cookie_dict.items():
+            for cookie in [c for c in jar if c.name == name]:
+                jar.clear(cookie.domain, cookie.path, cookie.name)
+            domain = ".gameforge.com" if name in GAMEFORGE_COOKIES else self.host
+            jar.set(name, value, domain=domain, path="/")
+
     def __getCookie(self, sessionData=None):
         if sessionData is None:
             sessionData = self.getSessionData()
@@ -271,9 +287,7 @@ class Session:
             self.__update_proxy(sessionData=sessionData)
             self.s.headers.clear()
             self.s.headers.update(self.headers)
-            requests.cookies.cookiejar_from_dict(
-                cookie_dict, cookiejar=self.s.cookies, overwrite=True
-            )
+            self.__restore_cookies(self.s.cookies, cookie_dict)
         except KeyError:
             self.__login(3)
 
@@ -1091,9 +1105,7 @@ class Session:
             old_s.headers.update(self.headers)
             # set the cookies to test
             cookie_dict = sessionData["cookies"]
-            requests.cookies.cookiejar_from_dict(
-                cookie_dict, cookiejar=old_s.cookies, overwrite=True
-            )
+            self.__restore_cookies(old_s.cookies, cookie_dict)
             self.__update_proxy(obj=old_s, sessionData=sessionData)
             try:
                 # make a request to check the connection
@@ -1118,9 +1130,7 @@ class Session:
                 self.logger.info("using old cookies")
                 used_old_cookies = True
                 # assign the old cookies to the session object
-                requests.cookies.cookiejar_from_dict(
-                    cookie_dict, cookiejar=self.s.cookies, overwrite=True
-                )
+                self.__restore_cookies(self.s.cookies, cookie_dict)
                 # set the proxy
                 self.__update_proxy(sessionData=sessionData)
                 # set the headers
