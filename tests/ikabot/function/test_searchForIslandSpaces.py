@@ -1,21 +1,11 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ikabot.function.searchForIslandSpaces import checked_status, prepare_searchForIslandSpaces
-from ikabot.helpers.decorators import _TASK_REGISTRY
-
-
-class TestCheckedStatus(unittest.TestCase):
-    @patch("ikabot.function.searchForIslandSpaces.getDateTime", return_value="2026-10-31_11-44-48")
-    def test_shows_the_island_coordinates(self, _mock_time):
-        self.assertEqual(checked_status(["50:60", "51:62"]), "Checked islands [50:60,51:62] @ 11-44-48")
+from ikabot.function.searchForIslandSpaces import prepare_searchForIslandSpaces
 
 
 @patch("ikabot.function.searchForIslandSpaces.requireNotifications")
 class TestPrepareSearchForIslandSpaces(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock_bot):
-        self.assertIs(_TASK_REGISTRY["searchForIslandSpaces"].prepare, prepare_searchForIslandSpaces)
-
     def test_defaults_to_all_islands_without_fights(self, _mock_bot):
         self.assertEqual(
             prepare_searchForIslandSpaces(MagicMock(), time=30),

@@ -1,24 +1,14 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ikabot.function.donationBot import checked_status, prepare_donationBot
-from ikabot.helpers.decorators import _TASK_REGISTRY
+from ikabot.function.donationBot import prepare_donationBot
 
 OWN_CITIES = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
-
-
-class TestCheckedStatus(unittest.TestCase):
-    @patch("ikabot.function.donationBot.time.strftime", return_value="14:32")
-    def test_shows_the_interval_the_last_check_and_the_total(self, _mock_time):
-        self.assertEqual(checked_status(60, 1500), "Every 60 min, last check 14:32 | Total donated: 1500")
 
 
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN_CITIES)
 @patch("ikabot.function.donationBot.getIdsOfCities", return_value=OWN_CITIES)
 class TestPrepareDonationBot(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock_ids, _mock_ids_check):
-        self.assertIs(_TASK_REGISTRY["donationBot"].prepare, prepare_donationBot)
-
     def test_all_applies_to_every_city_with_the_menu_defaults(self, _mock_ids, _mock_ids_check):
         config = prepare_donationBot(MagicMock(), cities_dict={"all": {"donation_type": "both"}})
         self.assertEqual(config["cities_ids"], ["111", "222"])

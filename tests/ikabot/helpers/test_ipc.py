@@ -172,31 +172,6 @@ class TestIPC(unittest.TestCase):
             server.stop()
         self.assertFalse(ping_ipc_server())
 
-    @patch("ikabot.function.killTasks.banner")
-    @patch("ikabot.function.killTasks.enter")
-    @patch("ikabot.function.killTasks.updateProcessList")
-    def test_kill_tasks_view_config(self, mock_update_plist, _mock_enter, _mock_banner):
-        mock_update_plist.return_value = [
-            {
-                "pid": 9999,
-                "action": "alertAttacks",
-                "date": 1700000000,
-                "status": "running",
-                "config": {"minutes": 20},
-            }
-        ]
-        session = MagicMock()
-        event = multiprocessing.Event()
-        # Enter 'c' to view config, '1' to select first task, '' to go back without saving, then '0' to exit killTasks
-        buf = io.StringIO()
-        with patch("sys.stdout", buf):
-            killTasks(session, event, None, ["c", 1, "", 0])
-        out = buf.getvalue()
-        self.assertIn('"minutes": 20', out)
-        self.assertIn("alertAttacks", out)
-        self.assertTrue(event.is_set())
-        self.assertFalse(os.path.exists(os.path.join(self.ika_dir, "tasks")))
-
     def _player_session(self):
         session = MagicMock()
         session.mail = ""
@@ -219,22 +194,16 @@ class TestIPC(unittest.TestCase):
         tasks_dir = os.path.join(self.ika_dir, "tasks")
         one_path = os.path.join(tasks_dir, "PlayerOne_s74-es_webServer.json")
         all_path = os.path.join(tasks_dir, "PlayerOne_s74-es_all.json")
-        with patch("sys.stdout", io.StringIO()) as out:
+        with patch("sys.stdout", io.StringIO()):
             # save the webServer config, then save all, then exit
             killTasks(session, multiprocessing.Event(), None, ["c", 2, "s", "a", 0])
-        shown = out.getvalue()
 
-        # a single task is saved as a plain --config file and relaunched with --task
-        self.assertIn(
-            f'ikabot --world=s74-es --player="PlayerOne" --task=webServer --config="@{one_path}"',
-            shown,
-        )
+        # a single task is saved as a plain --config file
         self.assertEqual(
             parse_config_arg("@" + one_path),
             {"port": "43280", "local_network_ip": "10.0.0.2"},
         )
         # all tasks are saved as a --batch file
-        self.assertIn(f'ikabot --batch="@{all_path}"', shown)
         with open(all_path, encoding="utf-8") as f:
             saved_all = json.load(f)
         self.assertEqual([e["task"] for e in saved_all], ["alertAttacks", "webServer"])

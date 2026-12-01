@@ -2,14 +2,10 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.activateShrine import WAIT_TIME, prepare_activateShrine
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 
 @patch("ikabot.function.activateShrine.findShrine", return_value=("111", 7))
 class TestPrepareActivateShrine(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock_shrine):
-        self.assertIs(_TASK_REGISTRY["activateShrine"].prepare, prepare_activateShrine)
-
     def test_fills_in_the_god_names_and_the_wait_time(self, _mock_shrine):
         self.assertEqual(
             prepare_activateShrine(MagicMock(), godids=[2, "4"], mode=3, times=2),

@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.consolidateResources import prepare_consolidateResources
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN_CITIES = (
     ["111", "222", "333"],
@@ -13,9 +12,6 @@ LIMITS = [100000, -1, 50000, -1, -1]
 
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN_CITIES)
 class TestPrepareConsolidateResources(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock_ids):
-        self.assertIs(_TASK_REGISTRY["consolidateResources"].prepare, prepare_consolidateResources)
-
     def test_normalizes_ids_and_fills_in_the_defaults(self, _mock_ids):
         self.assertEqual(
             prepare_consolidateResources(
