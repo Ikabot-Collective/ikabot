@@ -123,6 +123,8 @@ def donate_wood(session, table, wine_city, earliest_wakeup_time):
 def stay_online_30_mins(session, table, wine_city, earliest_wakeup_time):
     # collect if possible, otherwise earliest wake time is 31 mins from now, then it will be collected in the next pass
     for r in table:
+        if "textLineThrough" in r:  # already collected
+            continue
         if "task_amount_23" in r:  # stay online for 30 mins
             if is_collectable(r):
                 session.post(
