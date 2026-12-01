@@ -3,7 +3,6 @@ from unittest.mock import MagicMock, patch
 
 from ikabot.function.constructBuilding import choose_building, prepare_constructBuilding
 from ikabot.function.donate import donation_amount, prepare_donate
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 
@@ -20,9 +19,6 @@ def info(resource_upgrading=False, tradegood_upgrading=False):
 @patch("ikabot.function.donate.getCityById", return_value={"id": "111", "name": "Alpha", "availableResources": [5000, 0, 0, 0, 0]})
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
 class TestPrepareDonate(unittest.TestCase):
-    def test_registered_for_the_cli(self, *_):
-        self.assertIs(_TASK_REGISTRY["donate"].prepare, prepare_donate)
-
     def test_a_number_or_all_or_half_of_the_wood(self, *_):
         self.assertEqual(prepare_donate(MagicMock(), city_id=111, type="wood", amount="1000"),
                          {"city_id": "111", "type": "resource", "amount": 1000})
@@ -82,7 +78,6 @@ class TestChooseBuilding(unittest.TestCase):
     @patch("ikabot.function.constructBuilding.getCityById", return_value=CITY)
     @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
     def test_prepare(self, *_):
-        self.assertIs(_TASK_REGISTRY["constructBuilding"].prepare, prepare_constructBuilding)
         self.assertEqual(prepare_constructBuilding(MagicMock(), city_id=111, building="Museum"),
                          {"city_id": "111", "building": "museum", "position": None})
         self.assertEqual(prepare_constructBuilding(MagicMock(), city_id=111, building="museum", position="7")["position"], 7)

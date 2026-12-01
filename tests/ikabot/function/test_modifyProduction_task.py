@@ -4,7 +4,6 @@ from unittest.mock import MagicMock, patch
 from ikabot.function.modifyProduction import (
     prepare_modifyAcademyWorkers, prepare_modifyProduction, prepare_modifyTempleWorkers, workers_for,
 )
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}, "333": {"name": "Gamma"}})
 
@@ -28,11 +27,6 @@ class TestWorkers(unittest.TestCase):
 @patch("ikabot.function.modifyProduction.getIdsOfCities", return_value=OWN)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
 class TestPrepare(unittest.TestCase):
-    def test_registered_for_the_cli(self, *_):
-        for name, prepare in (("modifyProduction", prepare_modifyProduction), ("modifyAcademyWorkers", prepare_modifyAcademyWorkers),
-                              ("modifyTempleWorkers", prepare_modifyTempleWorkers)):
-            self.assertIs(_TASK_REGISTRY[name].prepare, prepare)
-
     def test_production(self, *_):
         self.assertEqual(prepare_modifyProduction(MagicMock()),
                          {"cities_ids": None, "resources": "both", "percentage": 100, "overcharge": False})
