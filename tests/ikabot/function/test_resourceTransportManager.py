@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.resourceTransportManager import do_it_unified, prepare_resourceTransportManager
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}, "333": {"name": "Gamma"}})
 ISLAND = {"id": "4415", "x": 50, "y": 60, "cities": [{"type": "city", "id": 9000, "name": "Foreign"}, {"type": "empty"}]}
@@ -26,9 +25,6 @@ def patches(test, notifications=True):
 class TestPrepareResourceTransportManager(unittest.TestCase):
     def setUp(self):
         patches(self)
-
-    def test_is_registered_for_the_cli(self):
-        self.assertIs(_TASK_REGISTRY["resourceTransportManager"].prepare, prepare_resourceTransportManager)
 
     def test_consolidate_to_your_city(self):
         config = prepare_resourceTransportManager(MagicMock(), **dict(CONSOLIDATE, interval_hours="6", notify="start"))

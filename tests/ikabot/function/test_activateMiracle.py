@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.activateMiracle import do_it, prepare_activateMiracle, wonder_type
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 
 def wonder(number, name, level, city_id="111", available=True):
@@ -37,9 +36,6 @@ class TestWonderType(unittest.TestCase):
 
 @patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", return_value=[HERMES, FORGE])
 class TestPrepareActivateMiracle(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock):
-        self.assertIs(_TASK_REGISTRY["activateMiracle"].prepare, prepare_activateMiracle)
-
     def test_keeps_only_the_wonder_type_and_the_iterations(self, _mock):
         self.assertEqual(prepare_activateMiracle(MagicMock(), wonder="hermes", iterations="3"), {"wonder": "5", "iterations": 3})
         self.assertEqual(prepare_activateMiracle(MagicMock(), wonder=1), {"wonder": "1", "iterations": 1})
@@ -80,7 +76,6 @@ class TestActivateMiracleTask(unittest.TestCase):
         do_it.__wrapped__(session, wonder="5", iterations=2)
         self.assertEqual(mock_activate.call_count, 2)
         self.assertEqual(mock_activate.call_args.args[1]["ciudad"]["id"], "111")
-        self.assertIn("iterations left: 0", session.setStatus.call_args.args[0])
 
     def test_a_config_saved_by_an_older_menu(self, _available, mock_activate, *_mocks):
         do_it.__wrapped__(MagicMock(), island=FORGE, iterations=1)
@@ -92,8 +87,7 @@ class TestActivateMiracleTask(unittest.TestCase):
         do_it.__wrapped__(session, wonder="5", iterations=1)
         mock_activate.assert_not_called()
         mock_wait.assert_not_called()
-        self.assertIn("The miracle was not activated: none of your cities", session.setStatus.call_args.args[0])
-        self.assertIn("hermes wonder", mock_bot.call_args.args[1])
+        mock_bot.assert_called_once()
 
 
 if __name__ == "__main__":

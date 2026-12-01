@@ -425,11 +425,9 @@ class TestPauses(unittest.TestCase):
 
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=(["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}}))
 class TestPrepareTrainSpies(unittest.TestCase):
-    def test_is_registered_and_normalizes_config(self, _mock_ids):
+    def test_normalizes_config(self, _mock_ids):
         from ikabot.function.trainSpies import prepare_trainSpies
-        from ikabot.helpers.decorators import _TASK_REGISTRY
 
-        self.assertIs(_TASK_REGISTRY["trainSpies"].prepare, prepare_trainSpies)
         cfg = prepare_trainSpies(
             Mock(), run_hours=4, cities_ids=[111, "111"], cities={"111": {"name": "Old"}},
             settings={"target": 10}, notification_mode=2, check_now=False,

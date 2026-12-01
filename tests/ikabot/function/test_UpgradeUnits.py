@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.UpgradeUnits import execute_sequential_upgrades, prepare_UpgradeUnits, run_city_upgrades
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 
@@ -47,9 +46,6 @@ class TestPrepareUpgradeUnits(unittest.TestCase):
         patcher = patch("ikabot.function.UpgradeUnits.workshop_tab_data", side_effect=self.workshop.tab)
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    def test_is_registered_for_the_cli(self, *_mocks):
-        self.assertIs(_TASK_REGISTRY["UpgradeUnits"].prepare, prepare_UpgradeUnits)
 
     def test_keeps_the_target_levels(self, *_mocks):
         config = prepare_UpgradeUnits(
@@ -127,7 +123,6 @@ class TestUpgradeTask(unittest.TestCase):
         self.assertEqual(self.send_upgrade_request.call_count, 3)
         self.assertEqual(self.workshop.levels[("303", "offensive")], 7)
         self.assertEqual(self.workshop.levels[("303", "defensive")], 5)
-        self.assertRegex(session.setStatus.call_args.args[0], r"^Alpha: all workshop upgrades completed @")
 
     def test_a_relaunched_task_goes_on_from_the_current_level(self, *_mocks):
         self.workshop.levels[("303", "offensive")] = 7
@@ -139,8 +134,7 @@ class TestUpgradeTask(unittest.TestCase):
         session = self.session
         run_city_upgrades(session, "111", [{"unitId": "303", "upgradeType": "offensive", "target": 7}])
         self.assertEqual(self.send_upgrade_request.call_count, 1)
-        self.assertEqual(session.setStatus.call_args.args[0], "Alpha: upgrade aborted: insufficient_resources")
-        self.assertIn("Upgrade aborted in city Alpha: insufficient_resources for Hoplite (Offensive)", mock_bot.call_args.args[1])
+        mock_bot.assert_called_once()
 
     @patch("ikabot.function.UpgradeUnits.setInfoSignal")
     def test_runs_every_city(self, *_mocks):

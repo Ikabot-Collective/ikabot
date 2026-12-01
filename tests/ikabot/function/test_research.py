@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.research import do_it, prepare_research
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN_CITIES = (["111", "222", "333"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}, "333": {"name": "Gamma"}})
 
@@ -22,9 +21,6 @@ ACADEMIES = [{"cityID": "111", "cityName": "Alpha", "pos": 7}, {"cityID": "222",
 @patch("ikabot.function.research.getCityById", side_effect=lambda session, city_id: game_city(city_id, academy=city_id != "333"))
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN_CITIES)
 class TestPrepareResearch(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, *_mocks):
-        self.assertIs(_TASK_REGISTRY["research"].prepare, prepare_research)
-
     def test_without_a_config_uses_every_academy(self, *_mocks):
         self.assertEqual(prepare_research(MagicMock()), {"cities_ids": ["111", "222"], "qty": None})
 

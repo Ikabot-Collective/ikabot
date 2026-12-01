@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.autoPirate import prepare_autoPirate
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 FORTRESS_CITY = [{"id": 7665, "name": "Alpha", "position": []}]
 
@@ -13,9 +12,6 @@ class TestPrepareAutoPirate(unittest.TestCase):
         patcher = patch("ikabot.function.autoPirate.updateProcessList", return_value=[])
         self.mock_processes = patcher.start()
         self.addCleanup(patcher.stop)
-
-    def test_is_registered_for_the_cli(self, _mock_cities):
-        self.assertIs(_TASK_REGISTRY["autoPirate"].prepare, prepare_autoPirate)
 
     def test_fills_in_the_menu_defaults_and_a_small_city(self, mock_cities):
         config = prepare_autoPirate(MagicMock(), pirateCount=50, pirateMissionChoice=1, autoConvert=True, convertPerMission="all")

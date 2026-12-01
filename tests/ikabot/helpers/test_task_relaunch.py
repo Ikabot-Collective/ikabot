@@ -55,7 +55,6 @@ MENU = {
                             "automatic": False, "info": "Process: Experiments"},
     "research (old menu, automatic)": {"mode": "experiment_multi", "cities": [{"cityID": "111", "cityName": "Alpha", "pos": 7}],
                                        "info": "Process: Experiments (automatic)"},
-    # a loginDaily started from the menu before this change: full cities and the long names
     "activateMiracle": {"wonder": "5", "iterations": 3},
     # activateMiracle started from an older menu, which saved the whole island
     "activateMiracle (old menu)": {"island": HERMES, "iterations": 3},

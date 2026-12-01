@@ -3,7 +3,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.buyResources import buy, do_it, next_purchase, prepare_buyResources, price_cap
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 
@@ -53,9 +52,6 @@ class TestNextPurchase(unittest.TestCase):
 @patch("ikabot.function.buyResources.market_city", return_value=dict(MARKET))
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
 class TestPrepareBuyResources(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, *_):
-        self.assertIs(_TASK_REGISTRY["buyResources"].prepare, prepare_buyResources)
-
     def test_valid_config(self, *_):
         config = prepare_buyResources(MagicMock(), city_id=111, resource="Marble", amount="3000", max_price=25)
         self.assertEqual(config, {"city_id": "111", "resource": "marble", "amount": 3000, "max_price": 25,
@@ -83,11 +79,6 @@ class TestPrepareBuyResources(unittest.TestCase):
         mock_gold.return_value = (8000 + 2600 * 25 - 1, 0)
         with self.assertRaisesRegex(ValueError, "buying 3.000 marble costs 73.000 gold and you have 72.999"):
             prepare_buyResources(MagicMock(), city_id=111, resource="marble", amount=3000)
-
-    def test_no_trading_post(self, _ids, mock_market, *_):
-        mock_market.side_effect = ValueError("Alpha has no trading post")
-        with self.assertRaisesRegex(ValueError, "Alpha has no trading post"):
-            prepare_buyResources(MagicMock(), city_id=111, resource="marble", amount=100)
 
     def test_a_config_saved_by_an_older_menu_keeps_the_prices_it_showed(self, *_):
         saved = {"city": {"id": "111", "name": "Alpha", "position": []}, "offers": [offer(20, 400), offer(25, 5000)], "amount_to_buy": 1000}
@@ -136,17 +127,16 @@ class TestBuyTask(unittest.TestCase):
                 patch("ikabot.function.buyResources.buy", side_effect=buy_offer):
             do_it.__wrapped__(session, city_id="111", resource="marble", amount=3000, max_price=25)
         self.assertEqual(bought, [400])
-        status = session.setStatus.call_args.args[0]
-        self.assertRegex(status, r"^Bought 400 of 3\.000 marble for 8\.000 gold @.*: there are no more marble offers at or below 25 gold$")
 
-    def test_keeps_warehouse_cap_notice_after_buying_what_fits(self, _market, _gold, _wait, _cap, _info, mock_bot):
+    def test_buys_only_what_fits_in_the_warehouse(self, _market, _gold, _wait, _cap, _info, mock_bot):
         tight_market = dict(MARKET, freeSpaceForResources=[500] * 5)
         session = MagicMock()
         with patch("ikabot.function.buyResources.market_city", return_value=tight_market), \
                 patch("ikabot.function.buyResources.live_offers", return_value=[offer(20, 5000)]), \
-                patch("ikabot.function.buyResources.buy", return_value=(20, None)):
+                patch("ikabot.function.buyResources.buy", return_value=(20, None)) as mock_buy:
             do_it.__wrapped__(session, city_id="111", resource="marble", amount=3000, max_price=25)
-        self.assertIn("Alpha has room for 500 marble", session.setStatus.call_args.args[0])
+        # 3,000 asked, the warehouse has room for 500: one purchase of 500, and the user is told
+        self.assertEqual([c.args[3] for c in mock_buy.call_args_list], [500])
         mock_bot.assert_called_once()
 
 

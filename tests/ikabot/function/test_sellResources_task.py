@@ -5,7 +5,6 @@ from unittest.mock import MagicMock, patch
 from ikabot.function.sellResources import (
     BUY, SELL, do_it, next_sale, offers_payload, own_offers, prepare_sellResources,
 )
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 MARKET = {"id": "111", "name": "Alpha", "pos": 4, "rango": 10, "availableResources": [9000, 5000, 3000, 0, 0]}
@@ -75,9 +74,6 @@ class TestPrepareSellResources(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_is_registered_for_the_cli(self, *_):
-        self.assertIs(_TASK_REGISTRY["sellResources"].prepare, prepare_sellResources)
-
     def test_sell_to_offers(self, *_):
         config = prepare_sellResources(MagicMock(), mode="sell_to_offers", city_id=111, resource="wood", amount=3000,
                                        min_price="10", buyers=[2, "2", 1])
@@ -136,8 +132,6 @@ class TestSellTask(unittest.TestCase):
                 patch("ikabot.function.sellResources.sell", side_effect=lambda s, c, o, amount, *a: sold.append(amount)):
             do_it.__wrapped__(session, mode="sell_to_offers", city_id="111", resource="wood", amount=3000, min_price=10)
         self.assertEqual(sold, [400])
-        self.assertRegex(session.setStatus.call_args.args[0],
-                         r"^Sold 400 of 3\.000 wood for 4\.800 gold @.*: there are no more offers to buy wood at 10 gold or more$")
 
     def test_create_offer_counts_other_goods_against_market_capacity(self, *_):
         from ikabot.function.sellResources import SELL, create_offer

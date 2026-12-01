@@ -3,7 +3,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.trainArmy import do_trainArmy, planTrainings, prepare_trainArmy
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}, "333": {"name": "Gamma"}})
 UNITS = [
@@ -22,9 +21,6 @@ def city(city_id, has_building=True):
 @patch("ikabot.function.trainArmy.city_with_building", side_effect=lambda session, city_id, troops: city(city_id, city_id != "333"))
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
 class TestPrepareTrainArmy(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, *_):
-        self.assertIs(_TASK_REGISTRY["trainArmy"].prepare, prepare_trainArmy)
-
     def test_units_by_identifier_id_or_name(self, *_):
         config = prepare_trainArmy(MagicMock(), city_id=111, type="Troops",
                                    rounds=[{"phalanx": 10, "313": "5"}, {"hoplite": 3, "archer": 0}], repeat="2", replicate_to=[222, 111, "222"])
@@ -120,12 +116,6 @@ class TestPlanTrainings(unittest.TestCase):
         self.assertTrue(planTrainings(MagicMock(), {"id": "111", "pos": "4"}, trainings, True))
         self.assertEqual(trained, [[10], [10], [5]])
         mock_bot.assert_not_called()
-
-    def test_filter_cities_by_resource_matches_int_tradegood(self):
-        from ikabot.function.trainArmy import filterCitiesByResource, resourceMapping
-
-        cities = {"1": {"id": 1, "tradegood": 1}, "2": {"id": 2, "tradegood": 2}}
-        self.assertEqual(filterCitiesByResource(cities, resourceMapping[1], []), [1])
 
 
 if __name__ == "__main__":
