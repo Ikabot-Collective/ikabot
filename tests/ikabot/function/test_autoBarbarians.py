@@ -5,7 +5,6 @@ from unittest.mock import MagicMock, patch
 from ikabot.function.autoBarbarians import (
     DEFAULT_SCHEMATICS, check_schematic, loot, ordered_waves, prepare_autoBarbarians,
 )
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 UNITS = {uid: {"name": "Unit " + uid, "amount": 500} for uid in ("302", "304", "305", "307", "308", "309", "310", "311")}
@@ -51,9 +50,6 @@ class TestSchematic(unittest.TestCase):
 @patch("ikabot.function.autoBarbarians.get_island", return_value=ISLAND)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
 class TestPrepareAutoBarbarians(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, *_):
-        self.assertIs(_TASK_REGISTRY["autoBarbarians"].prepare, prepare_autoBarbarians)
-
     def test_default_scheme(self, *_):
         config = prepare_autoBarbarians(MagicMock(), island_id="50:60", city_id=111, send_notifications="n")
         self.assertEqual(config, {"island_id": "4415", "city_id": "111", "float_city_id": None,

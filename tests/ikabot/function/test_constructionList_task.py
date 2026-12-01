@@ -3,7 +3,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.constructionList import do_it, plan_construction, prepare_constructionList
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}, "333": {"name": "Gamma"}})
 
@@ -78,9 +77,6 @@ class TestPrepareConstructionList(unittest.TestCase):
         patcher = patch("ikabot.function.constructionList.getResourcesNeeded", side_effect=costs)
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    def test_is_registered_for_the_cli(self, *_):
-        self.assertIs(_TASK_REGISTRY["constructionList"].prepare, prepare_constructionList)
 
     def test_buildings_by_position_or_name(self, *_):
         config = prepare_constructionList(

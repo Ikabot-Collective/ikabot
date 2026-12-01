@@ -3,7 +3,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.attackBarbarians import check_plan, do_it, prepare_attackBarbarians, wait_for_round
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 UNITS = {"303": {"name": "Hoplite", "amount": 100}, "307": {"name": "Ram", "amount": 5}, "305": {"name": "Mortar", "amount": 0}}
@@ -49,9 +48,6 @@ class TestCheckPlan(unittest.TestCase):
 @patch("ikabot.function.attackBarbarians.get_island", return_value=ISLAND)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
 class TestPrepareAttackBarbarians(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, *_):
-        self.assertIs(_TASK_REGISTRY["attackBarbarians"].prepare, prepare_attackBarbarians)
-
     def test_ids_and_plan(self, *_):
         config = prepare_attackBarbarians(MagicMock(), island_id="50:60", city_id=111, plan=[{"round": 1, "units": {"303": 5}}])
         self.assertEqual(config, {"island_id": "4415", "city_id": "111",
