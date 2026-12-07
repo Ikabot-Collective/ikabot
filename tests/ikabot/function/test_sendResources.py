@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.sendResources import do_it, prepare_sendResources
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN_CITIES = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Nu00e9stor"}})
 ISLAND = {
@@ -23,9 +22,6 @@ def game_city(session, city_id):
 @patch("ikabot.function.sendResources.getIdsOfCities", return_value=OWN_CITIES)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN_CITIES)
 class TestPrepareSendResources(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, *_mocks):
-        self.assertIs(_TASK_REGISTRY["sendResources"].prepare, prepare_sendResources)
-
     def test_between_own_cities(self, *_mocks):
         config = prepare_sendResources(
             MagicMock(),

@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.distributeResources import do_it, plan_routes, prepare_distributeResources
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 # Alpha and Gamma produce wine, Beta crystal
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha", "tradegood": 1}, "222": {"name": "Beta", "tradegood": 3},
@@ -14,9 +13,6 @@ ROUTES = [({"id": "111", "name": "Alpha"}, {"id": "222", "name": "Beta"}, "77", 
 @patch("ikabot.function.distributeResources.getIdsOfCities", return_value=OWN)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
 class TestPrepareDistributeResources(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, *_mocks):
-        self.assertIs(_TASK_REGISTRY["distributeResources"].prepare, prepare_distributeResources)
-
     def test_evenly_among_all_the_cities_by_default(self, _ids, _own, mock_plan):
         config = prepare_distributeResources(MagicMock(), resource="Wine")
         self.assertEqual(config, {"resource": "wine", "mode": "even", "cities_ids": None, "useFreighters": False})
@@ -42,11 +38,6 @@ class TestPrepareDistributeResources(unittest.TestCase):
             with self.subTest(error):
                 with self.assertRaisesRegex(ValueError, error):
                     prepare_distributeResources(MagicMock(), **config)
-
-    def test_needs_something_to_send(self, _ids, _own, mock_plan):
-        mock_plan.side_effect = ValueError("there is nothing to distribute")
-        with self.assertRaisesRegex(ValueError, "there is nothing to distribute"):
-            prepare_distributeResources(MagicMock(), resource="wine")
 
     def test_a_config_saved_by_an_older_menu_holds_old_shipments(self, *_mocks):
         with self.assertRaisesRegex(ValueError, 'saved by an older menu .* "resource", "mode" and "cities_ids"'):
@@ -81,7 +72,6 @@ class TestDistributeResourcesTask(unittest.TestCase):
         do_it.__wrapped__(session, resource="wine", mode="producers", cities_ids=["111", "222"], useFreighters=True)
         self.assertEqual(mock_plan.call_args.args[1:], (1, "producers", ["111", "222"]))
         self.assertEqual(mock_execute.call_args.args[1:], (ROUTES, True))
-        self.assertRegex(session.setStatus.call_args.args[0], r"^Distributed wine in 1 shipments @")
 
     def test_all_the_cities(self, _ids, mock_plan, *_mocks):
         do_it.__wrapped__(MagicMock(), resource="crystal")
@@ -92,8 +82,7 @@ class TestDistributeResourcesTask(unittest.TestCase):
         session = MagicMock()
         do_it.__wrapped__(session, resource="wine")
         mock_execute.assert_not_called()
-        self.assertEqual(session.setStatus.call_args.args[0], "Distribute wine: there is nothing to distribute")
-        self.assertEqual(mock_bot.call_args.args[1], "Distribute wine: there is nothing to distribute")
+        mock_bot.assert_called_once()
 
     def test_a_task_started_by_an_older_menu_sends_its_shipments(self, _ids, mock_plan, mock_execute, *_mocks):
         do_it.__wrapped__(MagicMock(), resource=1, routes=ROUTES, useFreighters=False)

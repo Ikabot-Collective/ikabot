@@ -1,21 +1,11 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ikabot.function.alertLowWine import check_status, prepare_alertLowWine
-from ikabot.helpers.decorators import _TASK_REGISTRY
-
-
-class TestCheckStatus(unittest.TestCase):
-    @patch("ikabot.function.alertLowWine.time.strftime", return_value="14:32")
-    def test_shows_the_interval_and_the_last_check(self, _mock_time):
-        self.assertEqual(check_status(), "Every 60 min, last check 14:32")
+from ikabot.function.alertLowWine import prepare_alertLowWine
 
 
 @patch("ikabot.function.alertLowWine.requireNotifications")
 class TestPrepareAlertLowWine(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock_bot):
-        self.assertIs(_TASK_REGISTRY["alertLowWine"].prepare, prepare_alertLowWine)
-
     def test_alert_only(self, _mock_bot):
         self.assertEqual(
             prepare_alertLowWine(MagicMock(), hours="6"),

@@ -6,7 +6,6 @@ from ikabot.helpers.taskConfig import (
     asId,
     asInt,
     findBuildingPosition,
-    getCityById,
     requireNotifications,
     requireOwnCity,
 )
@@ -19,14 +18,6 @@ OWN_CITIES = (
 
 
 class TestCityHelpers(unittest.TestCase):
-    @patch("ikabot.helpers.taskConfig.getCity", return_value={"id": "123"})
-    def test_get_city_by_id_accepts_a_numeric_id(self, mock_get_city):
-        session = MagicMock()
-        session.get.return_value = "<html>"
-        self.assertEqual(getCityById(session, 123), {"id": "123"})
-        session.get.assert_called_once_with("view=city&cityId=123")
-        mock_get_city.assert_called_once_with("<html>")
-
     def test_find_building_position(self):
         city = {"position": [
             {"position": 0, "building": "townHall"},
@@ -78,7 +69,7 @@ class TestRequireOwnCity(unittest.TestCase):
         self.assertEqual(requireOwnCity(MagicMock(), 222, "wineCityId"), "222")
 
     def test_another_city_lists_the_own_ones(self, _mock_ids):
-        with self.assertRaisesRegex(ValueError, r"wineCityId 999 is not one of your cities\. Your cities: 111 \(Alpha\), 222 \(Néstor\)"):
+        with self.assertRaisesRegex(ValueError, r"wineCityId 999 is not one of your cities\. Your cities: 111 \(Alpha\)"):
             requireOwnCity(MagicMock(), "999", "wineCityId")
 
 

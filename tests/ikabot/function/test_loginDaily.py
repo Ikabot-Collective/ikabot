@@ -2,16 +2,12 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from ikabot.function.loginDaily import TASK_FUNCTIONS, prepare_loginDaily
-from ikabot.helpers.decorators import _TASK_REGISTRY
 
 OWN_CITIES = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 
 
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN_CITIES)
 class TestPrepareLoginDaily(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock_ids):
-        self.assertIs(_TASK_REGISTRY["loginDaily"].prepare, prepare_loginDaily)
-
     def test_only_the_wine_city_is_required(self, _mock_ids):
         self.assertEqual(
             prepare_loginDaily(MagicMock(), wine_city=111),

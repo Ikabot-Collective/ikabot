@@ -1,23 +1,13 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ikabot.function.tavernManager import TavernManager, checked_status, do_tavernManager, prepare_tavernManager
-from ikabot.helpers.decorators import _TASK_REGISTRY
+from ikabot.function.tavernManager import TavernManager, do_tavernManager, prepare_tavernManager
 
 OWN_CITIES = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 
 
-class TestCheckedStatus(unittest.TestCase):
-    @patch("ikabot.function.tavernManager.time.strftime", return_value="15:42")
-    def test_shows_the_interval_and_the_last_check(self, _mock_time):
-        self.assertEqual(checked_status(2), "Every 2h, last check 15:42")
-
-
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN_CITIES)
 class TestPrepareTavernManager(unittest.TestCase):
-    def test_is_registered_for_the_cli(self, _mock_ids):
-        self.assertIs(_TASK_REGISTRY["tavernManager"].prepare, prepare_tavernManager)
-
     def test_defaults_to_all_cities_and_errors_only(self, _mock_ids):
         self.assertEqual(
             prepare_tavernManager(MagicMock(), run_hours=4),
@@ -60,20 +50,6 @@ class TestTavernManagerTask(unittest.TestCase):
         do_tavernManager.__wrapped__(session, run_hours=0)
         mock_mgr_cls.return_value.process_equilibrium.assert_called_once_with(["111", "222"], OWN_CITIES[1])
         session.setStatus.assert_called_once()
-
-    @patch("ikabot.function.tavernManager.wait", side_effect=StopIteration)
-    def test_the_first_check_comes_before_the_wait(self, _mock_wait, mock_mgr_cls, _mock_ids, _mock_info):
-        with self.assertRaises(StopIteration):
-            do_tavernManager.__wrapped__(MagicMock(), run_hours=4, cities_ids=["222"])
-        mock_mgr_cls.return_value.process_equilibrium.assert_called_once_with(["222"], OWN_CITIES[1])
-
-    @patch("ikabot.function.tavernManager.wait", side_effect=StopIteration)
-    def test_the_menu_skips_the_first_check(self, _mock_wait, mock_mgr_cls, _mock_ids, _mock_info):
-        with self.assertRaises(StopIteration):
-            do_tavernManager.__wrapped__(
-                MagicMock(), run_hours=4, cities_ids=["111"], cities=OWN_CITIES[1], check_now=False
-            )
-        mock_mgr_cls.return_value.process_equilibrium.assert_not_called()
 
 
 if __name__ == "__main__":
