@@ -1,0 +1,50 @@
+name: Sync wiki
+
+# docs/wiki is the source of the wiki: each file there is a wiki page with the same name
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'docs/wiki/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-wiki
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Clone the wiki
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" wiki
+
+    - name: Copy the pages
+      run: |
+        # pages deleted from docs/wiki are deleted from the wiki too; other wiki files (images) stay
+        find wiki -maxdepth 1 -type f -name '*.md' -delete
+        find docs/wiki -maxdepth 1 -type f -name '*.md' ! -name README.md -exec cp {} wiki/ \;
+
+    - name: Push the changes
+      working-directory: wiki
+      run: |
+        git add -A
+        if git diff --cached --quiet; then
+          echo "The wiki is already up to date"
+          exit 0
+        fi
+        git status --short
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git commit -m "Sync from ${GITHUB_SHA::7}: $(git -C .. log -1 --format=%s)"
+        git push
