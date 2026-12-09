@@ -2,7 +2,14 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ikabot.function.constructionList import do_it, plan_construction, prepare_constructionList
+from ikabot.function.constructionList import (
+    _buildConstructionSteps,
+    do_it,
+    getBuildingsToExpand,
+    getResourcesNeeded,
+    plan_construction,
+    prepare_constructionList,
+)
 
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}, "333": {"name": "Gamma"}})
 
@@ -34,6 +41,10 @@ def fake_costs(costs_per_level, last_level=30):
         building["levelsAvailable"] = levels
         building["constructionTime"] = 60 * levels
         building["constructionTimes"] = [60] * levels
+        building["constructionDetails"] = [
+            {"level": level, "time": 60, "costs": list(costs_per_level)}
+            for level in range(current + 1, current + levels + 1)
+        ]
         if building["building"] == "architect":
             reducers[2] += levels
         return [amount * levels for amount in costs_per_level]
@@ -68,6 +79,120 @@ class TestPlanConstruction(unittest.TestCase):
             plan = plan_construction(MagicMock(), city(), [{"position": 3, "upgradeTo": 20}])[0]
         self.assertEqual((plan["requested"], plan["building"]["upgradeTo"]), (20, 8))
 
+    def test_get_resources_needed_keeps_per_level_costs_within_the_requested_range(
+        self,
+    ):
+        html = """
+            <th class="costs"><img src="wood.png"/></th>
+            <th class="costs"><img src="marble.png"/></th>
+            <th class="costs"><img src="time.png"/></th>
+            <td class="level">1</td>
+            <td class="costs"><div>10</div></div></td>
+            <td class="costs"><div>2</div></div></td>
+            <td class="costs">1m</td>
+            <td class="level">2</td>
+            <td class="costs"><div>20</div></div></td>
+            <td class="costs"><div>5</div></div></td>
+            <td class="costs">2m</td>
+            <td class="level">3</td>
+            <td class="costs"><div>999</div></div></td>
+            <td class="costs"><div>999</div></div></td>
+            <td class="costs">3m</td>
+        """
+        building_data = {"building": "warehouse"}
+        city_data = {"id": "111"}
+        session = MagicMock()
+        session.getSessionData.return_value = {"reduccion_inv_max": True}
+
+        with patch(
+            "ikabot.function.constructionList._getBuildingHelpTable", return_value=html
+        ), patch(
+            "ikabot.function.constructionList.checkhash",
+            side_effect=["wood", "marble", "wood", "marble"],
+        ), patch(
+            "ikabot.function.constructionList._parseConstructionTime",
+            side_effect=[60, 120],
+        ):
+            total = getResourcesNeeded(
+                session, city_data, building_data, 0, 2, [0, 0, 0, 0, 0]
+            )
+
+        self.assertEqual(total, [30, 0, 7, 0, 0])
+        self.assertEqual(
+            building_data["constructionDetails"],
+            [
+                {"level": 1, "time": 60, "costs": [10, 0, 2, 0, 0]},
+                {"level": 2, "time": 120, "costs": [20, 0, 5, 0, 0]},
+            ],
+        )
+
+
+class TestConstructionStepOrdering(unittest.TestCase):
+    def setUp(self):
+        self.buildings = [
+            {
+                "position": 4,
+                "name": "A",
+                "level": 0,
+                "isBusy": False,
+                "upgradeTo": 2,
+                "constructionDetails": [
+                    {"level": 1, "time": 60, "costs": [10, 0, 0, 0, 0]},
+                    {"level": 2, "time": 120, "costs": [50, 0, 0, 0, 0]},
+                    {"level": 3, "time": 1, "costs": [1, 0, 0, 0, 0]},
+                ],
+            },
+            {
+                "position": 7,
+                "name": "B",
+                "level": 0,
+                "isBusy": False,
+                "upgradeTo": 2,
+                "constructionDetails": [
+                    {"level": 1, "time": 60, "costs": [5, 0, 0, 0, 0]},
+                    {"level": 2, "time": 90, "costs": [15, 0, 0, 0, 0]},
+                ],
+            },
+        ]
+
+    def test_orders_all_levels_by_time_with_stable_ties(self):
+        self.assertEqual(
+            _buildConstructionSteps(self.buildings, 2),
+            [
+                {"position": 4, "level": 1},
+                {"position": 7, "level": 1},
+                {"position": 7, "level": 2},
+                {"position": 4, "level": 2},
+            ],
+        )
+
+    def test_orders_each_level_by_sum_of_its_resources(self):
+        self.assertEqual(
+            _buildConstructionSteps(self.buildings, 3),
+            [
+                {"position": 7, "level": 1},
+                {"position": 4, "level": 1},
+                {"position": 7, "level": 2},
+                {"position": 4, "level": 2},
+            ],
+        )
+
+    def test_building_selection_returns_the_selected_order(self):
+        inputs = iter(["1", "2", 11])
+        with patch(
+            "ikabot.function.constructionList.getCity", return_value=city()
+        ), patch("ikabot.function.constructionList.banner"), patch(
+            "ikabot.function.constructionList.read",
+            side_effect=lambda *a, **k: next(inputs),
+        ):
+            buildings, ordering = getBuildingsToExpand(MagicMock(), "111")
+
+        self.assertEqual(ordering, 2)
+        self.assertEqual(
+            [(building["position"], building["upgradeTo"]) for building in buildings],
+            [(0, 11)],
+        )
+
 
 @patch("ikabot.function.constructionList.getCityById", side_effect=lambda session, city_id: city())
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
@@ -91,6 +216,33 @@ class TestPrepareConstructionList(unittest.TestCase):
                           {"position": 3, "upgradeTo": 9, "transport": {"origins": {"marble": ["222"]}, "useFreighters": False, "useRounding": True}}],
             "transport": {"origins": {"wood": ["222", "333"]}, "useFreighters": True, "useRounding": True},
         })
+
+    def test_preserves_an_explicit_sorted_construction_queue(self, *_):
+        steps = [
+            {"position": 0, "level": 11},
+            {"position": 3, "level": 8},
+            {"position": 0, "level": 12},
+            {"position": 3, "level": 9},
+        ]
+        config = prepare_constructionList(
+            MagicMock(),
+            city_id=111,
+            buildings=[
+                {"position": 3, "upgradeTo": 9},
+                {"position": 0, "upgradeTo": 12},
+            ],
+            construction_steps=steps,
+        )
+        self.assertEqual(config["construction_steps"], steps)
+
+    def test_rejects_an_incomplete_explicit_construction_queue(self, *_):
+        with self.assertRaisesRegex(ValueError, "missing planned building levels"):
+            prepare_constructionList(
+                MagicMock(),
+                city_id=111,
+                buildings=[{"position": 3, "upgradeTo": 9}],
+                construction_steps=[{"position": 3, "level": 8}],
+            )
 
     def test_rejects_what_cannot_be_built(self, *_):
         bad = [
@@ -156,6 +308,85 @@ class TestConstructionTask(unittest.TestCase):
         # 500 wood and no marble: only wood is sent, from the city chosen for wood
         self.assertEqual(sent, [({0: ["222"]}, [500, 0, 0, 0, 0])])
         self.assertEqual(expanded, [(3, 9, True), (0, 13, True)])
+
+    def test_sorted_steps_change_only_the_execution_order(self, *_):
+        costs, _ = fake_costs([300, 0, 100, 0, 0])
+
+        def costs_with_durations(
+            session, city_data, building_data, current, final, reducers, reduction=0.0
+        ):
+            result = costs(
+                session, city_data, building_data, current, final, reducers, reduction
+            )
+            level_durations = {
+                0: {11: 120, 12: 60, 13: 180},
+                3: {8: 60, 9: 120},
+            }[building_data["position"]]
+            for detail in building_data["constructionDetails"]:
+                detail["time"] = level_durations[detail["level"]]
+            building_data["constructionTimes"] = [
+                level_durations[detail["level"]]
+                for detail in building_data["constructionDetails"]
+            ]
+            building_data["constructionTime"] = sum(building_data["constructionTimes"])
+            return result
+
+        steps = [
+            {"position": 0, "level": 11},
+            {"position": 3, "level": 8},
+            {"position": 0, "level": 12},
+            {"position": 3, "level": 9},
+            {"position": 0, "level": 13},
+        ]
+        sent, expanded = [], []
+
+        def expand_step(
+            session, city_id, building_data, wait_resources, queue, delay_before=True
+        ):
+            expanded.append(
+                (building_data["position"], building_data["upgradeTo"], list(queue))
+            )
+            queue.pop(0)
+
+        with patch(
+            "ikabot.function.constructionList.getResourcesNeeded",
+            side_effect=costs_with_durations,
+        ), patch(
+            "ikabot.function.constructionList.threading.Thread", SyncThread
+        ), patch(
+            "ikabot.function.constructionList.sendResourcesNeeded",
+            side_effect=lambda session, city_id, origins, missing, *a: sent.append(
+                ({i: [c["id"] for c in cs] for i, cs in origins.items()}, missing)
+            ),
+        ), patch(
+            "ikabot.function.constructionList.expandBuilding", side_effect=expand_step
+        ):
+            do_it.__wrapped__(
+                MagicMock(),
+                city_id="111",
+                transport={"origins": {"wood": ["222"], "sulfur": ["333"]}},
+                buildings=[
+                    {"position": 3, "upgradeTo": 9},
+                    {"position": 0, "upgradeTo": 13},
+                ],
+                construction_steps=steps,
+            )
+
+        self.assertEqual(sent, [({0: ["222"]}, [500, 0, 0, 0, 0])])
+        self.assertEqual(
+            [(position, level) for position, level, _ in expanded],
+            [(0, 11), (3, 8), (0, 12), (3, 9), (0, 13)],
+        )
+        self.assertEqual(
+            [queue for _, _, queue in expanded],
+            [
+                [120, 60, 60, 120, 180],
+                [60, 60, 120, 180],
+                [60, 120, 180],
+                [120, 180],
+                [180],
+            ],
+        )
 
 
 if __name__ == "__main__":

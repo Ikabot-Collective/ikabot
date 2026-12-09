@@ -228,7 +228,14 @@ def waitForConstruction(session, city_id, final_lvl, construction_queue=None):
     return city
 
 
-def expandBuilding(session, cityId, building, waitForResources, construction_queue=None):
+def expandBuilding(
+    session,
+    cityId,
+    building,
+    waitForResources,
+    construction_queue=None,
+    delay_before=True,
+):
     """
     Parameters
     ----------
@@ -236,6 +243,10 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
     cityId : int
     building : dict
     waitForResources : bool
+    construction_queue : list[int] or None
+        durations of the remaining construction levels, used for the completion estimate
+    delay_before : bool
+        waits briefly before the first upgrade of this building to avoid racing resource shipments
     """
     current_level = building["level"]
     if building["isBusy"]:
@@ -243,9 +254,10 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
     levels_to_upgrade = building["upgradeTo"] - current_level
     position = building["position"]
     upgradeTo = building["upgradeTo"]
-    time.sleep(
-        random.randint(5, 15)
-    )  # to avoid race conditions with sendResourcesNeeded
+    if delay_before:
+        time.sleep(
+            random.randint(5, 15)
+        )  # to avoid race conditions with sendResourcesNeeded
 
     for lv in range(levels_to_upgrade):
         city = waitForConstruction(session, cityId, upgradeTo, construction_queue)
@@ -432,6 +444,8 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
     session : ikabot.web.session.Session
     city : dict
     building : dict
+        updated with levelsAvailable, constructionTime, constructionTimes and constructionDetails
+        constructionDetails stores time and costs for each requested level
     current_level : int
     final_level : int
     simulated_reducers : list[int]
@@ -440,7 +454,9 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
 
     Returns
     -------
-    costs_per_material : dict[int, int]
+    costs_per_material : list[int]
+        aggregate cost for the requested level range
+
     """
     html_costs = _getBuildingHelpTable(session, city, building["building"])
 
@@ -501,6 +517,7 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
     final_costs = [0] * len(materials_names)
     construction_time = 0
     construction_times = []
+    construction_details = []
     levels_to_upgrade = 0
     for match in matches:
         lv = re.search(r'"level">(\d+)</td>', match).group(1)
@@ -523,6 +540,7 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
         costs = re.findall(r'<td class="costs"><div.*>([\d,\.\s\xa0]*)</div></div></td>', match)
         # delete blank spaces (\xa0) in costs
         costs = [value.replace('\xa0', '').replace(' ', '') for value in costs]
+        level_costs = [0] * len(materials_names)
 
         for i in range(len(costs)):
             # get hash from CDN images to identify the resource type
@@ -550,8 +568,18 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
             real_cost = Decimal(cost) * (final_multiplier / investigation_multiplier)
 
             # Always round up to ensure we never fall short by 1 unit (prevents wasted transports or failed upgrades)
-            final_costs[resource_index] += math.ceil(real_cost)
+            rounded_cost = math.ceil(real_cost)
+            final_costs[resource_index] += rounded_cost
+            level_costs[resource_index] += rounded_cost
 
+        # keep per-level values for sorting without changing the aggregate totals
+        construction_details.append(
+            {
+                "level": lv,
+                "time": level_time,
+                "costs": level_costs,
+            }
+        )
 
         if building["building"] == "carpentering":
             costs_reductions[0] = min(50, costs_reductions[0] + 1)
@@ -569,6 +597,7 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
     building["levelsAvailable"] = levels_to_upgrade
     building["constructionTime"] = construction_time
     building["constructionTimes"] = construction_times
+    building["constructionDetails"] = construction_details
     return final_costs
 
 
@@ -761,7 +790,9 @@ def getBuildingsToExpand(session, cityId):
 
     Returns
     -------
-    buildings : list of dict
+    (buildings, ordering) : tuple
+        buildings: selected buildings with their target levels
+        ordering: 1 for current priority, 2 for shortest time, 3 for lowest resource cost
     """
     html = session.get(city_url + cityId)
     city = getCity(html)
@@ -798,6 +829,13 @@ def getBuildingsToExpand(session, cityId):
     if len(selected_building_ids) == 0 or 0 in selected_building_ids:
         return None
 
+    print("\nHow should the construction steps be ordered?")
+    print("(1) Current priority (default)")
+    print("(2) Shortest construction time")
+    print("(3) Lowest resource cost")
+    selected_order = read(min=1, max=3, digit=True, empty=True, default=1)
+    selected_order = 1 if selected_order == "" else int(selected_order)
+
     selected_buildings = []
     for building_id in selected_building_ids:
         building = buildings[building_id - 1]
@@ -815,7 +853,72 @@ def getBuildingsToExpand(session, cityId):
         building["upgradeTo"] = final_level
         selected_buildings.append(building)
 
-    return selected_buildings
+    return selected_buildings, selected_order
+
+
+def _buildConstructionSteps(buildings, ordering):
+    """Build the fixed per-level queue used by the non-default construction orders.
+
+    Parameters
+    ----------
+    buildings : list[dict]
+        selected buildings, including constructionDetails from getResourcesNeeded
+    ordering : int
+        2 sorts by duration; 3 sorts by the sum of each level's resource costs
+
+    Returns
+    -------
+    steps : list[dict]
+        ordered {"position", "level"} entries ready to be saved in the task config
+    """
+    steps = []
+    for building_index, building in enumerate(buildings):
+        current_level = int(building["level"]) + int(bool(building.get("isBusy")))
+        final_level = int(building["upgradeTo"])
+        details_by_level = {
+            detail["level"]: detail
+            for detail in building.get("constructionDetails", [])
+        }
+        for level in range(current_level + 1, final_level + 1):
+            detail = details_by_level.get(level)
+            if detail is None:
+                raise ValueError(
+                    "Could not calculate construction data for {} at level {}".format(
+                        building["name"], level
+                    )
+                )
+            step = {
+                "position": int(building["position"]),
+                "level": level,
+                "duration": detail["time"],
+                "cost": sum(detail["costs"]),
+                "building_index": building_index,
+            }
+            steps.append(step)
+
+    # resolve ties by the original building priority, then by ascending level
+    if ordering == 2:
+        steps.sort(
+            key=lambda step: (
+                step["duration"] is None,
+                step["duration"] if step["duration"] is not None else 0,
+                step["building_index"],
+                step["level"],
+            )
+        )
+    elif ordering == 3:
+        steps.sort(
+            key=lambda step: (
+                step["cost"],
+                step["building_index"],
+                step["level"],
+            )
+        )
+    else:
+        raise ValueError("construction ordering must be 2 or 3")
+
+    return [{"position": step["position"], "level": step["level"]} for step in steps]
+
 
 @cache
 def checkhash(url):
@@ -895,6 +998,63 @@ def plan_construction(session, city, buildings, time_reduction=0.0):
     return plans
 
 
+def _validateConstructionSteps(steps, plans, name="construction_steps"):
+    """Validate that a saved queue contains each planned level exactly once.
+
+    Parameters
+    ----------
+    steps : list[dict]
+        ordered {"position", "level"} entries
+    plans : list[dict]
+        validated per-building construction plans
+    name : str
+        config field name used in validation errors
+
+    Returns
+    -------
+    checked : list[dict]
+        normalized queue preserving the supplied order
+    """
+    if not isinstance(steps, (list, tuple)) or not steps:
+        raise ValueError("{} must be a non-empty list".format(name))
+
+    expected = set()
+    for plan in plans:
+        building = plan["building"]
+        current_level = int(building["level"]) + int(bool(building["isBusy"]))
+        expected.update(
+            (int(building["position"]), level)
+            for level in range(current_level + 1, int(building["upgradeTo"]) + 1)
+        )
+
+    checked = []
+    actual = set()
+    for index, step in enumerate(steps):
+        item_name = "{}[{}]".format(name, index)
+        if not isinstance(step, dict):
+            raise ValueError("{} must be an object".format(item_name))
+        position = asInt(step.get("position"), item_name + ".position", minimum=0)
+        level = asInt(step.get("level"), item_name + ".level", minimum=1)
+        key = (position, level)
+        if key not in expected:
+            raise ValueError(
+                "{} refers to an unplanned building level {} at position {}".format(
+                    item_name, level, position
+                )
+            )
+        if key in actual:
+            raise ValueError("{} repeats building level {}".format(item_name, key))
+        actual.add(key)
+        checked.append({"position": position, "level": level})
+
+    if actual != expected:
+        missing = sorted(expected - actual)
+        raise ValueError(
+            "{} is missing planned building levels: {}".format(name, missing)
+        )
+    return checked
+
+
 def buildings_list(city):
     return ", ".join(
         "{} = {} ({}, level {})".format(b["position"], b["name"], b["building"], b["level"])
@@ -971,9 +1131,20 @@ def config_from_saved(buildings, shipments, expand_overall):
     }
 
 
-def prepare_constructionList(session, city_id=None, buildings=None, transport=None, expand=True, city_name=None,
-                             shipments=None, expand_overall=None, wait_resources=None, construction_queue=None,
-                             total_time=None):
+def prepare_constructionList(
+    session,
+    city_id=None,
+    buildings=None,
+    transport=None,
+    expand=True,
+    city_name=None,
+    shipments=None,
+    expand_overall=None,
+    wait_resources=None,
+    construction_queue=None,
+    total_time=None,
+    construction_steps=None,
+):
     """Checks the config of a constructionList task started from the CLI
     Parameters
     ----------
@@ -989,6 +1160,8 @@ def prepare_constructionList(session, city_id=None, buildings=None, transport=No
         false only sends the resources
     city_name, shipments, expand_overall, wait_resources, construction_queue, total_time :
         saved by older menus
+    construction_steps : list[dict] or None
+        optional fixed [{"position", "level"}] execution order; omitted configs retain current priority
 
     Returns
     -------
@@ -1024,15 +1197,39 @@ def prepare_constructionList(session, city_id=None, buildings=None, transport=No
         if own_transport is not None:
             item["transport"] = own_transport
         checked.append(item)
-    for plan in plan_construction(session, city, checked):
+    plans = plan_construction(session, city, checked)
+    for plan in plans:
         if plan["building"]["upgradeTo"] < plan["requested"]:
             raise ValueError("{} can only be expanded up to level {}".format(plan["building"]["name"], plan["building"]["upgradeTo"]))
-    return {"city_id": city_id, "buildings": checked, "transport": transport, "expand": expand}
+    # validate the optional execution queue without changing the building order
+    if construction_steps is not None:
+        construction_steps = _validateConstructionSteps(construction_steps, plans)
+    config = {
+        "city_id": city_id,
+        "buildings": checked,
+        "transport": transport,
+        "expand": expand,
+    }
+    if construction_steps is not None:
+        config["construction_steps"] = construction_steps
+    return config
 
 
 @task("constructionList", prepare=prepare_constructionList)
-def do_it(session, city_id=None, buildings=None, transport=None, expand=True, city_name=None, shipments=None,
-          expand_overall=None, wait_resources=None, construction_queue=None, total_time=None):
+def do_it(
+    session,
+    city_id=None,
+    buildings=None,
+    transport=None,
+    expand=True,
+    city_name=None,
+    shipments=None,
+    expand_overall=None,
+    wait_resources=None,
+    construction_queue=None,
+    total_time=None,
+    construction_steps=None,
+):
     """Sends the resources the upgrades lack and expands the buildings one after another
     Parameters
     ----------
@@ -1042,6 +1239,8 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, ci
         {"position", "upgradeTo", "transport" (optional)}
     transport : dict or None
     expand : bool
+    construction_steps : list[dict] or None
+        fixed [{"position", "level"}] execution order; resource planning and shipments remain in buildings order
     city_name, shipments, expand_overall, wait_resources, construction_queue, total_time :
         saved by older menus; the task works them out again
     """
@@ -1050,9 +1249,22 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, ci
         buildings, transport, expand = saved["buildings"], saved["transport"], saved["expand"]
     city = getCityById(session, city_id)
     chronos_level, time_reduction = getChronosForgeReduction(session, city)
+    # keep resource planning in the submitted building order; saved steps only affect execution
     plans = plan_construction(session, city, buildings, time_reduction or 0.0)
 
-    construction_queue = [duration for plan in plans for duration in plan["times"]]
+    if construction_steps is not None:
+        construction_steps = _validateConstructionSteps(construction_steps, plans)
+        durations = {
+            (int(plan["building"]["position"]), detail["level"]): detail["time"]
+            for plan in plans
+            for detail in plan["building"].get("constructionDetails", [])
+        }
+        construction_queue = [
+            durations.get((step["position"], step["level"])) or 0
+            for step in construction_steps
+        ]
+    else:
+        construction_queue = [duration for plan in plans for duration in plan["times"]]
     total_time = sum(construction_queue) + max(0, int(city.get("endUpgradeTime", 0)) - int(time.time()))
     session.setStatus(
         "{}: queued {} upgrades | all done {}".format(
@@ -1090,8 +1302,31 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, ci
 
     try:
         if expand:
-            for plan in plans:
-                expandBuilding(session, str(city_id), plan["building"], len(threads) > 0, construction_queue)
+            if construction_steps is None:
+                for plan in plans:
+                    expandBuilding(
+                        session,
+                        str(city_id),
+                        plan["building"],
+                        len(threads) > 0,
+                        construction_queue,
+                    )
+            else:
+                delayed_positions = set()
+                for step in construction_steps:
+                    current_city = getCityById(session, city_id)
+                    building = dict(current_city["position"][step["position"]])
+                    building["upgradeTo"] = step["level"]
+                    delay_before = step["position"] not in delayed_positions
+                    delayed_positions.add(step["position"])
+                    expandBuilding(
+                        session,
+                        str(city_id),
+                        building,
+                        len(threads) > 0,
+                        construction_queue,
+                        delay_before,
+                    )
         else:
             for t in threads:
                 t.join()
@@ -1126,9 +1361,10 @@ def constructionList(session, event, stdin_fd, predetermined_input):
     print("In which city do you want to expand buildings?")
     city = chooseCity(session)
     cityId = city["id"]
-    buildings = getBuildingsToExpand(session, cityId)
-    if buildings is None or len(buildings) == 0:
+    selected = getBuildingsToExpand(session, cityId)
+    if selected is None or len(selected[0]) == 0:
         return None
+    buildings, construction_order = selected
 
     chronos_level, time_reduction = getChronosForgeReduction(session, city)
     if time_reduction is None:
@@ -1286,16 +1522,31 @@ def constructionList(session, event, stdin_fd, predetermined_input):
     if not buildings:
         return None
 
+    construction_steps = None
+    if construction_order in (2, 3):
+        steps = _buildConstructionSteps(buildings, construction_order)
+        if steps:
+            construction_steps = steps
+
     # the task works out the costs, what is missing and the times again when it starts: the
     # config keeps the buildings, their levels and where their resources come from
-    return {
+    result = {
         "session": session,
         "city_id": str(cityId),
         "buildings": [
-            dict({"position": building["position"], "upgradeTo": building["upgradeTo"]},
-                 **({"transport": building["transport"]} if building.get("transport") else {}))
+            dict(
+                {"position": building["position"], "upgradeTo": building["upgradeTo"]},
+                **(
+                    {"transport": building["transport"]}
+                    if building.get("transport")
+                    else {}
+                ),
+            )
             for building in buildings
         ],
         "transport": None,
         "expand": expand_overall,
     }
+    if construction_steps is not None:
+        result["construction_steps"] = construction_steps
+    return result
