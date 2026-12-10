@@ -588,6 +588,95 @@ def generateTableHTML(process_list):
     return table_html
 
 
+# Injected into the proxied game page, next to custom_script. The military advisor
+# lets you show one type of movement at a time (a click on a filter icon re-renders
+# the table for that type). This lets you show several: Ctrl (or Cmd) + click adds or
+# removes a type, a plain click shows only that type as before, and the "all" icon
+# shows everything again. The game is kept on "all" so every row is rendered, and the
+# rows are shown or hidden here. Active icons are fully opaque and the others are
+# greyed out like the game does. The selection is kept in localStorage, so it survives
+# reloads (the game reloads the page after a recall).
+movements_filter_script = r"""
+<script>
+(function(){
+  var STORE = 'ikabotMoveActive';
+  var FS = '#militaryMovementsFleetMovementsFilters';
+  var active = null;   // Set of active data-filter types (null until first seen)
+  var SELF = false;    // true while we click the "all" icon ourselves
+
+  function filterEls(){ return [].slice.call(document.querySelectorAll(FS + ' .missionFilter')); }
+  function allTypes(){
+    return filterEls().map(function(f){ return f.getAttribute('data-filter'); })
+                      .filter(function(t){ return t && t !== 'all'; });
+  }
+  function rows(){ return [].slice.call(document.querySelectorAll('table.military_event_table tbody tr')); }
+  function rowType(tr){
+    var i = tr.querySelector('.mission_icon');
+    return i ? ([].slice.call(i.classList).filter(function(c){ return c !== 'mission_icon'; })[0] || null) : null;
+  }
+  function load(){ try { var s = JSON.parse(localStorage.getItem(STORE)); return Array.isArray(s) ? s : null; } catch(e){ return null; } }
+  function save(){ try { localStorage.setItem(STORE, JSON.stringify(Array.from(active))); } catch(e){} }
+
+  function paint(){
+    var all = allTypes(), showAll = all.every(function(t){ return active.has(t); });
+    filterEls().forEach(function(f){
+      var t = f.getAttribute('data-filter');
+      var lit = (t === 'all') ? showAll : (!showAll && active.has(t));
+      f.style.opacity = lit ? '1' : '0.3';
+    });
+  }
+  function applyRows(){
+    rows().forEach(function(tr){ var t = rowType(tr); if (t) tr.style.display = active.has(t) ? '' : 'none'; });
+  }
+  function keepAll(){
+    // keep the game rendering every row; only act if it dropped onto a single type
+    var sel = document.querySelector(FS + ' .missionFilter.selected');
+    if (!sel || sel.getAttribute('data-filter') !== 'all'){
+      var a = document.querySelector(FS + ' .missionFilter[data-filter="all"]');
+      if (a){ SELF = true; a.click(); SELF = false; }
+    }
+  }
+  function init(){
+    var all = allTypes();
+    if (!all.length) return false;
+    if (active === null){
+      var s = load();
+      active = new Set((s && s.length) ? s.filter(function(t){ return all.indexOf(t) !== -1; }) : all);
+      if (!active.size) all.forEach(function(t){ active.add(t); });
+    }
+    return true;
+  }
+
+  document.addEventListener('click', function(e){
+    if (SELF) return;
+    var el = e.target && e.target.nodeType === 1 ? e.target : (e.target ? e.target.parentElement : null);
+    var f = el && el.closest ? el.closest(FS + ' .missionFilter') : null;
+    if (!f) return;
+    if (!init()) return;
+    e.stopImmediatePropagation(); e.preventDefault();
+    var t = f.getAttribute('data-filter'), all = allTypes();
+    if (t === 'all'){ active = new Set(all); }
+    else if (e.ctrlKey || e.metaKey){ active.has(t) ? active.delete(t) : active.add(t); if (!active.size) active.add(t); }
+    else { active = new Set([t]); }
+    save(); keepAll(); paint(); applyRows();
+  }, true);
+
+  var pending = false;
+  function schedule(){
+    if (pending) return; pending = true;
+    setTimeout(function(){ pending = false; if (init()){ keepAll(); paint(); applyRows(); } }, 120);
+  }
+  // documentElement, not body: this script runs in the head, where body is still null
+  new MutationObserver(schedule).observe(document.documentElement, {childList: true, subtree: true});
+  schedule();
+  // The game can re-render the table with style-only changes the observer does not
+  // see, so re-apply the saved selection now and then (all three calls are idempotent).
+  setInterval(function(){ if (init()){ keepAll(); paint(); applyRows(); } }, 1500);
+})();
+</script>
+"""
+
+
 # use double curly brackets for custom script because it's an fstring
 custom_script = f"""
 <script> 
@@ -617,7 +706,7 @@ window.onload = function() {{
 }}
 
 </style>
-"""
+""" + movements_filter_script
 
 tab_menu = """
 <ul class="tabmenu">

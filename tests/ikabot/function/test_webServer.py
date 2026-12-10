@@ -6,7 +6,7 @@ import os
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../')))
 
-from ikabot.function.webServer import derived_port, get_env_port
+from ikabot.function.webServer import custom_script, derived_port, get_env_port, movements_filter_script
 
 
 @patch('ikabot.function.webServer.print')
@@ -67,6 +67,19 @@ class TestDerivedPort(unittest.TestCase):
             first = int(derived_port(self.session))
         with patch('ikabot.function.webServer.is_port_in_use', side_effect=[True, True, False]):
             self.assertEqual(int(derived_port(self.session)), first + 2)
+
+
+class TestCustomScript(unittest.TestCase):
+    """Test the script the web server injects into the game page"""
+
+    def test_the_movement_filter_is_injected_once(self):
+        """The multi-select of the movement filters is part of the injected script"""
+        self.assertEqual(custom_script.count(movements_filter_script), 1)
+
+    def test_the_movement_filter_reads_the_game_markup(self):
+        """The filter works on the filter icons and the table rows of the military advisor"""
+        for name in ('#militaryMovementsFleetMovementsFilters', '.missionFilter', 'military_event_table', 'mission_icon'):
+            self.assertIn(name, movements_filter_script)
 
 
 if __name__ == '__main__':
