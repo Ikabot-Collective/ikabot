@@ -52,6 +52,7 @@ _DEFAULT_TIME_UNITS = {
     "S": 1, "s": 1,
 }
 
+# by server: the sessions of one process may play in different languages
 _time_units = {}
 
 
@@ -66,16 +67,16 @@ def getTimeUnits(session):
     units : dict[str, int]
         abbreviation -> seconds, e.g. {"j": 86400, "h": 3600, ...} on a French server
     """
-    if not _time_units:
+    units = _time_units.get(session.servidor)
+    if units is None:
         try:
             match = re.search(r'"timeunits"\s*:\s*\{\s*"short"\s*:\s*(\{[^{}]*\})', session.get())
             names = json.loads(match.group(1))
-            _time_units.update(
-                {names[unit]: seconds for unit, seconds in _UNIT_SECONDS.items() if names.get(unit)}
-            )
+            units = {names[unit]: seconds for unit, seconds in _UNIT_SECONDS.items() if names.get(unit)}
+            _time_units[session.servidor] = units
         except Exception:
             session.logger.warning("Could not read the time units of the game", exc_info=True)
-    return _time_units or _DEFAULT_TIME_UNITS
+    return units or _DEFAULT_TIME_UNITS
 
 
 def _parseConstructionTime(row, units=_DEFAULT_TIME_UNITS):

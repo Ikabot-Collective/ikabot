@@ -284,6 +284,16 @@ class TestConstructionTimeUnits(unittest.TestCase):
                 page = '..."timeunits":{"short":%s},"language":"xx"...' % json.dumps(dict(zip(names, labels)))
                 self.assertEqual(self._read(page, text), seconds)
 
+    def test_each_server_language_has_its_own_units(self):
+        # the menu serves the command line for several accounts, which may play in different languages
+        construction._time_units.clear()
+        self.addCleanup(construction._time_units.clear)
+        for server, day in (("fr", "j"), ("de", "T")):
+            session = Mock(servidor=server)
+            names = {"year": "Y", "month": "M", "day": day, "hour": "h", "minute": "m", "second": "s"}
+            session.get.return_value = '"timeunits":{"short":%s}' % json.dumps(names)
+            self.assertEqual(construction.getTimeUnits(session)[day], 86400)
+
     def test_unreadable_page_keeps_the_usual_letters(self):
         self.assertEqual(self._read("<html></html>", "1j 9h"), 86400 + 9 * 3600)
         self.assertEqual(self._read("<html></html>", "1D 9h"), 86400 + 9 * 3600)
