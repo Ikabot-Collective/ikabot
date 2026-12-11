@@ -32,7 +32,53 @@ from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
 from ikabot.function.sendResources import RESOURCE_KEYS
 
 
-def _parseConstructionTime(row):
+# seconds of each unit of a duration of the game
+_UNIT_SECONDS = {
+    "year": 365 * 86400,
+    "month": 30 * 86400,
+    "day": 86400,
+    "hour": 3600,
+    "minute": 60,
+    "second": 1,
+}
+# used when the game page can't be read. Case matters: "m" is a minute, "M" a month.
+# "j" is the French day and "A" the Spanish year.
+_DEFAULT_TIME_UNITS = {
+    "A": 365 * 86400, "Y": 365 * 86400, "y": 365 * 86400,
+    "M": 30 * 86400,
+    "D": 86400, "d": 86400, "j": 86400,
+    "H": 3600, "h": 3600,
+    "m": 60,
+    "S": 1, "s": 1,
+}
+
+_time_units = {}
+
+
+def getTimeUnits(session):
+    """Returns the units of the durations, as the game writes them in the language of the server
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+
+    Returns
+    -------
+    units : dict[str, int]
+        abbreviation -> seconds, e.g. {"j": 86400, "h": 3600, ...} on a French server
+    """
+    if not _time_units:
+        try:
+            match = re.search(r'"timeunits"\s*:\s*\{\s*"short"\s*:\s*(\{[^{}]*\})', session.get())
+            names = json.loads(match.group(1))
+            _time_units.update(
+                {names[unit]: seconds for unit, seconds in _UNIT_SECONDS.items() if names.get(unit)}
+            )
+        except Exception:
+            session.logger.warning("Could not read the time units of the game", exc_info=True)
+    return _time_units or _DEFAULT_TIME_UNITS
+
+
+def _parseConstructionTime(row, units=_DEFAULT_TIME_UNITS):
     cells = re.findall(r'<td class="costs">(.*?)</td>', row, re.DOTALL)
     if not cells:
         return None
@@ -44,18 +90,11 @@ def _parseConstructionTime(row):
 
     values = re.findall(r'title=["\']([^"\']+)', cell)
     values.append(re.sub(r"<[^>]+>", " ", html.unescape(cell)))
-    # case matters: "25m 34s" are minutes but "1M 7D" is one month and "1A 3M" one year (A, Spanish "anio").
+    # the longest first: an abbreviation may start like another one
+    pattern = r"(\d+)\s*({})".format("|".join(map(re.escape, sorted(units, key=len, reverse=True))))
     # The game rounds long times to two units, so months and years are approximate anyway.
-    units = {
-        "A": 365 * 86400, "Y": 365 * 86400, "y": 365 * 86400,
-        "M": 30 * 86400,
-        "D": 86400, "d": 86400,
-        "H": 3600, "h": 3600,
-        "m": 60,
-        "S": 1, "s": 1,
-    }
     for value in values:
-        parts = re.findall(r"(\d+)\s*([AYyMDdHhmSs])", value)
+        parts = re.findall(pattern, value)
         if parts:
             return sum(int(amount) * units[unit] for amount, unit in parts)
     return None
@@ -502,6 +541,7 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
     construction_time = 0
     construction_times = []
     levels_to_upgrade = 0
+    time_units = getTimeUnits(session)
     for match in matches:
         lv = re.search(r'"level">(\d+)</td>', match).group(1)
         lv = int(lv)
@@ -512,7 +552,7 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
             break
 
         levels_to_upgrade += 1
-        level_time = _parseConstructionTime(match)
+        level_time = _parseConstructionTime(match, time_units)
         if level_time is not None:
             # The help table shows base times, apply the Chronoforge of the city.
             # Keep full durations otherwise: optional speedups may be unavailable or rejected.
