@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import json
+import re
 import traceback
 
 from ikabot.config import *
@@ -41,15 +42,31 @@ def study(session, studies, num_study):
     session.post(url)
 
 
+def city_crystal(session, city_id):
+    """Crystal of a city, read from the response that opens it, so another process switching
+    the account's current city can not mix in another city's resources.
+
+    Returns
+    -------
+    crystal : int or None
+        None when the page came back showing another city
+    """
+    html = session.get(city_url + str(city_id))
+    shown = re.search(r"currentCityId:\s*(\d+)", html)
+    city = getCity(html)
+    if shown is None or shown.group(1) != str(city_id) or str(city["id"]) != str(city_id):
+        return None
+    return int(city["availableResources"][3])
+
+
 def experiment(session, experiments, automatic):
     while experiments["qty"] > 0:
         if automatic is True: experiments["qty"] = 999999
         # Validate if material is still there..oterwhise log it and send it via bot
-        session.get("view=city&cityId={}".format(experiments["cityID"]), noIndex=True)
-        data = session.get("view=updateGlobalData&ajax=1", noIndex=True)
-        json_data = json.loads(data, strict=False)
-        json_data = json_data[0][1]["headerData"]
-        current_glass = int(json_data["currentResources"]["3"])
+        current_glass = city_crystal(session, experiments["cityID"])
+        if current_glass is None:
+            time.sleep(60)  # another process switched the city: read it again
+            continue
 
         if current_glass < 300000:
             if automatic is False:
@@ -126,6 +143,7 @@ def experiment_multi(session, cities):
         done = []
         skipped_crystal = []
         skipped_cooldown = []
+        recheck = []
         all_done = True
         next_ready_time = float('inf')
         now = time.time()
@@ -145,11 +163,12 @@ def experiment_multi(session, cities):
                 continue
 
             # API checks
-            session.get("view=city&cityId={}".format(city["cityID"]), noIndex=True)
-            data = session.get("view=updateGlobalData&ajax=1", noIndex=True)
-            json_data = json.loads(data, strict=False)
-            json_data = json_data[0][1]["headerData"]
-            current_glass = int(json_data["currentResources"]["3"])
+            current_glass = city_crystal(session, city["cityID"])
+            if current_glass is None:
+                # another process switched the city: read it again in a minute
+                recheck.append(city['cityName'])
+                next_ready_time = min(next_ready_time, now + 60)
+                continue
 
             if current_glass < 300000:
                 skipped_crystal.append(f"{city['cityName']} ({addThousandSeparator(current_glass)})")
@@ -181,6 +200,8 @@ def experiment_multi(session, cities):
                 parts.append(f"No crystal: {', '.join(skipped_crystal)}")
             if skipped_cooldown:
                 parts.append(f"Cooldown: {', '.join(skipped_cooldown)}")
+            if recheck:
+                parts.append(f"Rechecking: {', '.join(recheck)}")
         else:
             if done:
                 parts.append(f"Done: {len(done)}")
@@ -188,6 +209,8 @@ def experiment_multi(session, cities):
                 parts.append(f"No crystal: {len(skipped_crystal)}")
             if skipped_cooldown:
                 parts.append(f"Cooldown: {len(skipped_cooldown)}")
+            if recheck:
+                parts.append(f"Rechecking: {len(recheck)}")
         summary = " | ".join(parts) if parts else "No experiments possible"
         session.setStatus(f"{summary} @{getDateTime()}")
 
