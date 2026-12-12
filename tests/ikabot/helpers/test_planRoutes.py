@@ -5,7 +5,7 @@ import os
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../')))
 
-from ikabot.helpers.planRoutes import splitCargoBetweenFleets
+from ikabot.helpers.planRoutes import executeRoutes, splitCargoBetweenFleets
 
 
 class TestSplitCargoBetweenFleets(unittest.TestCase):
@@ -93,6 +93,60 @@ class TestSplitCargoBetweenFleets(unittest.TestCase):
 
         self.assertEqual(tradeShipCargo, [0, 0, 0, 0, 0])
         self.assertEqual(freighterCargo, [10000, 0, 0, 0, 0])
+
+
+class TestExecuteRoutes(unittest.TestCase):
+    """A route which can't send anything must not hold back the others"""
+
+    def run_routes(self, stock, routes, restock=None):
+        cities = {
+            city_id: {"id": city_id, "name": city_id, "availableResources": list(resources),
+                      "freeSpaceForResources": [10**6] * 5}
+            for city_id, resources in stock.items()
+        }
+        sent, waits = [], []
+
+        def send(session, origin, destination, island, ships, cargo, freighters):
+            sent.append((origin, list(cargo)))
+            for i, amount in enumerate(cargo):
+                cities[origin]["availableResources"][i] -= amount
+
+        def wait(seconds):
+            waits.append(seconds)
+            restock(cities)
+
+        with patch("ikabot.helpers.planRoutes.getShipCapacity", return_value=(500, 5000)), \
+                patch("ikabot.helpers.planRoutes.waitForArrival", return_value=100), \
+                patch("ikabot.helpers.planRoutes.getCity", side_effect=lambda html: dict(cities[html])), \
+                patch("ikabot.helpers.planRoutes.city_url", ""), \
+                patch("ikabot.helpers.planRoutes.sendGoods", side_effect=send), \
+                patch("ikabot.helpers.planRoutes.wait", side_effect=wait), \
+                patch("ikabot.helpers.planRoutes.time.sleep"):
+            session = Mock()
+            session.get.side_effect = lambda url: url
+            executeRoutes(session, [(cities[o], cities[d], "1", *cargo) for o, d, cargo in routes])
+        return sent, waits
+
+    def test_the_other_routes_go_while_one_has_nothing_to_send(self):
+        def restock(cities):
+            cities["empty"]["availableResources"][0] = 100
+
+        sent, waits = self.run_routes(
+            {"empty": [0] * 5, "full": [0, 0, 200, 0, 0], "dest": [0] * 5},
+            [("empty", "dest", [100, 0, 0, 0, 0]), ("full", "dest", [0, 0, 200, 0, 0])],
+            restock,
+        )
+        self.assertEqual(sent, [("full", [0, 0, 200, 0, 0]), ("empty", [100, 0, 0, 0, 0])])
+        # it only waits when no route can send anything
+        self.assertEqual(waits, [3600])
+
+    def test_a_route_with_enough_sends_everything_without_waiting(self):
+        sent, waits = self.run_routes(
+            {"full": [900, 0, 0, 0, 0], "dest": [0] * 5}, [("full", "dest", [900, 0, 0, 0, 0])]
+        )
+        self.assertEqual(sent, [("full", [900, 0, 0, 0, 0])])
+        self.assertEqual(waits, [])
+
 
 
 if __name__ == '__main__':

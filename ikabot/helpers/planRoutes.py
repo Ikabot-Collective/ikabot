@@ -6,6 +6,7 @@ import math
 import random
 import re
 import time
+from collections import deque
 from decimal import *
 
 from ikabot.config import *
@@ -110,72 +111,85 @@ def executeRoutes(session, routes, useFreighters=False):
         a list of tuples, each of which represent a route. A route is defined like so : (originCity,destinationCity,islandId,wood,wine,marble,crystal,sulfur). originCity and destintionCity should be passed as City objects
     """
     ship_capacity, freighter_capacity = getShipCapacity(session)
-    for route in routes:
-        (origin_city, destination_city, island_id, *toSend) = route
+    pending = deque((origin, destination, island, list(toSend)) for (origin, destination, island, *toSend) in routes)
+    # how many routes in a row could not send anything
+    blocked = 0
+    while pending:
+        (origin_city, destination_city, island_id, toSend) = pending[0]
+        if sum(toSend) <= 0:
+            pending.popleft()
+            continue
         destination_city_id = destination_city["id"]
 
-        while sum(toSend) > 0:
-            session.setStatus(
-                f' Sending {toSend[0]}W, {toSend[1]}V, {toSend[2]}M, {toSend[3]}C, {toSend[4]}S | {origin_city["name"]} ---> {destination_city["name"]} '
-            )
-            ships_available = waitForArrival(session, useFreighters)
-            if useFreighters is False:
-                storageCapacityInShips = ships_available * ship_capacity
-            else:
-                storageCapacityInShips = ships_available * freighter_capacity
+        session.setStatus(
+            f' Sending {toSend[0]}W, {toSend[1]}V, {toSend[2]}M, {toSend[3]}C, {toSend[4]}S | {origin_city["name"]} ---> {destination_city["name"]} '
+        )
+        ships_available = waitForArrival(session, useFreighters)
+        if useFreighters is False:
+            storageCapacityInShips = ships_available * ship_capacity
+        else:
+            storageCapacityInShips = ships_available * freighter_capacity
 
-            html = session.get(city_url + str(origin_city["id"]))
-            origin_city = getCity(html)
-            html = session.get(city_url + str(destination_city_id))
-            destination_city = getCity(html)
-            foreign = str(destination_city["id"]) != str(destination_city_id)
+        html = session.get(city_url + str(origin_city["id"]))
+        origin_city = getCity(html)
+        html = session.get(city_url + str(destination_city_id))
+        destination_city = getCity(html)
+        pending[0] = (origin_city, destination_city, island_id, toSend)
+        foreign = str(destination_city["id"]) != str(destination_city_id)
+        if foreign is False:
+            storageCapacityInCity = destination_city["freeSpaceForResources"]
+
+        send = []
+        for i in range(len(toSend)):
             if foreign is False:
-                storageCapacityInCity = destination_city["freeSpaceForResources"]
-
-            send = []
-            for i in range(len(toSend)):
-                if foreign is False:
-                    min_val = min(
-                        origin_city["availableResources"][i],
-                        toSend[i],
-                        storageCapacityInShips,
-                        storageCapacityInCity[i],
-                    )
-                else:
-                    min_val = min(
-                        origin_city["availableResources"][i],
-                        toSend[i],
-                        storageCapacityInShips,
-                    )
-                send.append(min_val)
-                storageCapacityInShips -= send[i]
-                toSend[i] -= send[i]
-
-            resources_to_send = sum(send)
-            if resources_to_send == 0:
-                # no space available
-                # wait an hour and try again
-                wait(60 * 60)
-                continue
-
-            if useFreighters is False:
-                available_ships = int(
-                    math.ceil((Decimal(resources_to_send) / Decimal(ship_capacity)))
+                min_val = min(
+                    origin_city["availableResources"][i],
+                    toSend[i],
+                    storageCapacityInShips,
+                    storageCapacityInCity[i],
                 )
             else:
-                available_ships = int(
-                    math.ceil((Decimal(resources_to_send) / Decimal(freighter_capacity)))
+                min_val = min(
+                    origin_city["availableResources"][i],
+                    toSend[i],
+                    storageCapacityInShips,
                 )
-            sendGoods(
-                session,
-                origin_city["id"],
-                destination_city_id,
-                island_id,
-                available_ships,
-                send,
-                useFreighters,
+            min_val = max(0, min_val)
+            send.append(min_val)
+            storageCapacityInShips -= send[i]
+
+        resources_to_send = sum(send)
+        if resources_to_send == 0:
+            # no space available: the other routes may carry other resources. When none can, wait an hour and
+            # try again
+            pending.rotate(-1)
+            blocked += 1
+            if blocked >= len(pending):
+                wait(60 * 60)
+                blocked = 0
+            continue
+        blocked = 0
+        for i in range(len(toSend)):
+            toSend[i] -= send[i]
+
+        if useFreighters is False:
+            available_ships = int(
+                math.ceil((Decimal(resources_to_send) / Decimal(ship_capacity)))
             )
-            time.sleep(random.randint(5, 15))
+        else:
+            available_ships = int(
+                math.ceil((Decimal(resources_to_send) / Decimal(freighter_capacity)))
+            )
+        sendGoods(
+            session,
+            origin_city["id"],
+            destination_city_id,
+            island_id,
+            available_ships,
+            send,
+            useFreighters,
+        )
+        time.sleep(random.randint(5, 15))
 
 
 def splitCargoBetweenFleets(session, toSend):
