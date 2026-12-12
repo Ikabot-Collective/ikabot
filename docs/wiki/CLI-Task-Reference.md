@@ -15,7 +15,6 @@ Settings without a default are required. City ids can be listed with `ikabot --c
 | [`autoPirate`](#autopirate) | Auto-Pirate | yes |
 | [`buyResources`](#buyresources) | Marketplace > Buy resources | yes |
 | [`constructionList`](#constructionlist) | Construction list | yes |
-| [`constructBuilding`](#constructbuilding) | Construct building | yes |
 | [`consolidateResources`](#consolidateresources) | Consolidate resources | yes |
 | [`distributeResources`](#distributeresources) | Distribute resources | yes |
 | [`dumpWorld`](#dumpworld) | Dump / Monitor world > Dump & Search world | no |
@@ -246,62 +245,163 @@ Status: `Buying 3.000 marble for Alpha: waiting for free ships` while no ship is
 
 ## constructionList
 
-Expands buildings of a city one after another, and can send the resources they lack from your other cities. When it starts, the task works out what every upgrade costs (with your research and the cost reducers of the city, also the ones it is going to expand) and what the city lacks for each, with the resources it has at that moment.
-
-### Finding a building's position
-
-Each building is given by its `position`, the number of its place in the city, which the game does not show. Two ways to give it:
-
-- **By name**, without the number: the technical name (`"warehouse"`, `"townHall"`) or the name the game shows in your language (`"Depósito"`). With a name, the task takes the first building of the city with that name, so use the number when the city has several of them, as it often happens with warehouses.
-- **By number**: ask the task for the list. Give a name that does not exist, for example `"?"`; the task does not start, and its error lists every building of the city with its position, technical name and level:
-
-```bash
-ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"position": "?", "upgradeTo": 1}]}'
-```
-`buildings[0] '?' is not a building of Alpha. Buildings: 0 = Town Hall (townHall, level 22), 1 = Trading Port (port, level 9), 3 = Warehouse (warehouse, level 12), 10 = Warehouse (warehouse, level 10), ...`
+Builds and expands the buildings of a city, one level after another, and can send the resources they lack from your other cities. An empty place gets a new building, which is then expanded up to the level asked. When it starts, the task works out what every level costs (with your research and the cost reducers of the city, also the ones it is going to expand), in the order the levels will be built, and what the city lacks for each, with the resources it has at that moment.
 
 ### Settings
 
 | Setting | Type | Default | Values |
 |---|---|---|---|
 | `city_id` | city id | — | One of your cities. |
-| `buildings` | list | — | The upgrades, in order: `{"position": ..., "upgradeTo": level}`. `position` is the building's position in the city, its technical name (`warehouse`) or its name in the game; with a name, the first building with that name. |
+| `buildings` | list | — | What to build, in order. See [Buildings](#buildings). |
 | `transport` | object | `null` | Where the missing resources come from, for every building: `{"origins": {"marble": [2222], "wood": [3333, 4444]}, "useFreighters": false, "useRounding": true}`. With `null`, nothing is sent. |
 | `expand` | yes/no | `true` | `false` only sends the resources. |
+| `order` | text | `priority` | In which order the levels are built. See [Order](#order). |
 
-A building can have its own `transport`, which replaces the top one for it. Only the resources that building lacks are sent, from the cities listed for each resource, in that order. `useRounding` rounds the amounts up (to 100, 500 or 1,000) without taking more than each city has; `useFreighters` sends with freighters.
+### Buildings
 
-When the resources are sent, the task waits for them before each level. A building that cannot be expanded that far, or that is already at the level, stops the task before it starts, and so does an unknown building (its error lists the city's buildings, see [Finding a building's position](#finding-a-buildings-position)).
+Each item of `buildings` is one building and the level it should reach (`upgradeTo`):
+
+| Item | What it does |
+|---|---|
+| `{"position": 3, "upgradeTo": 15}` | The building at position 3 up to level 15. |
+| `{"position": "townHall", "upgradeTo": 15}` | The same, by name: the technical name or the name the game shows in your language (`"Intendencia"`). With several buildings of that kind, the first one that is not already in the list. |
+| `{"position": 7, "building": "museum", "upgradeTo": 5}` | Position 7 is empty: a museum is built there and expanded up to level 5. On a place that already has a building, `building` must be that building. |
+| `{"building": "warehouse", "upgradeTo": 10}` | No position: the city's warehouse up to level 10. If the city has none, or all its warehouses are already in the list, a new one is built in the first free place for it. Write the item twice for two warehouses. |
+| `{"building": "warehouse", "upgradeTo": 10, "new": true}` | Always builds a new warehouse, even if the city has one. |
+
+`building` takes the technical name (`museum`), the name in the game or the building's id. A building that is already at the level is left out, so the same list works as a **template** for any city: the city ends with those buildings at those levels at least. A list where everything is done does not start.
+
+A building can have its own `transport`, which replaces the top one for it. Only the resources that building lacks are sent, from the cities listed for each resource, in that order. `useRounding` rounds the amounts up (to 100, 500 or 1,000) without taking more than each city has; `useFreighters` sends with freighters. When resources are sent, the task waits for them before each level.
+
+These stop the task before it starts, with an error that says why: a building that cannot be expanded that far, an unknown building (the error lists the buildings the city can build), a building that cannot go in that place (the error lists the free places for it), and a city without free places for a new one. Buildings a city can only have once are checked by the game: a second one is rejected when the task gets to it, and the task goes on with the rest.
+
+### Order
+
+| `order` | The levels are built |
+|---|---|
+| `priority` | In the order of the list: each building up to its level before the next one. |
+| `time` | Shortest levels first, mixing the buildings of the list. |
+| `cost` | Cheapest levels first, mixing the buildings of the list. All resources are added up: one crystal counts as one wood. |
+
+With `time` and `cost`, the levels of one building are still built one after the other (level 3 before level 4). The task works out the order when it starts, from the levels the city has then, so a saved config keeps working while the construction goes on. The costs and the resources to send follow that order: a cost reducer (carpenter, architect, ...) only lowers the costs of the levels built after it.
+
+### Finding a building's position
+
+The game does not show the number of each place. Ask the task for the list: give a name that does not exist, for example `"?"`. The task does not start, and its error lists every place of the city, the empty ones with their kind (`land`, `shore`, `wall`, ...):
+
+```bash
+ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"position": "?", "upgradeTo": 1}]}'
+```
+`buildings[0].position '?' is not a building of Alpha. Places: 0 = Town Hall (townHall, level 22), 1 = Trading Port (port, level 9), 2 = empty (shore), 3 = Warehouse (warehouse, level 12), 4 = empty (land), ...`
+
+To see what the city can build, give an unknown building:
+
+```bash
+ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"building": "?", "upgradeTo": 1}]}'
+```
+`buildings[0]: '?' cannot be built in Alpha. Buildings: branchOffice = Trading Post, tavern = Tavern, museum = Museum, academy = Academy, ...`
+
+### Examples
+
+On Windows PowerShell, put the config in a file and use `--config=@file.json` (see [Writing the config](Command-Line-Tasks#writing-the-config)).
+
+**Expand buildings the city has:**
 
 ```bash
 # the town hall to 23, then the warehouse at position 10 to 15
 ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"position": "townHall", "upgradeTo": 23}, {"position": 10, "upgradeTo": 15}]}'
-# the same, sending the missing marble from 2222 and the missing wood from 3333
-ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"position": "townHall", "upgradeTo": 23}], "transport": {"origins": {"marble": [2222], "wood": [3333]}}}'
 ```
 
-Status: `Alpha: queued 9 upgrades | all done Nov 28 03:10` when it starts, then `Alpha: Warehouse -> level 11 , ends Nov 27 21:40 , all done Nov 28 03:10` for each level.
-
-## constructBuilding
-
-Builds a new building, once, in a free place of a city. The task checks what can be built when it starts.
-
-| Setting | Type | Default | Values |
-|---|---|---|---|
-| `city_id` | city id | — | One of your cities. |
-| `building` | text | — | The building: its technical name (`museum`), its name in the game or its id. |
-| `position` | number | first free place | A free place of the city for that kind of building. |
-
-The city must be able to pay for it. An unknown building lists the ones the city can build; without enough resources, the error says what is missing:
-`building 'theatre' cannot be built in Alpha. Buildings: branchOffice = Trading Post, tavern = Tavern, museum = Museum, ...`
-`Alpha lacks resources to build Palace: 8.000 Wood (has 1.000), 1.700 Marble (has 300)`
+**Build new buildings:**
 
 ```bash
-# a museum in the first free place
-ikabot --task=constructBuilding --config='{"city_id": 1111, "building": "museum"}'
+# a tavern in the empty place 7, up to level 5
+ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"position": 7, "building": "tavern", "upgradeTo": 5}]}'
+# a museum in the first free place, up to level 3
+ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"building": "museum", "upgradeTo": 3}]}'
 ```
 
-Status: the game's answer, e.g. `Alpha: Museum at position 7: ... @2026-11-28_12-10-05`. From the menu, the answer is shown on screen as before.
+**Send the resources the buildings lack:**
+
+```bash
+# the missing marble from 2222 and the missing wood from 3333, rounded up
+ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"position": "townHall", "upgradeTo": 23}], "transport": {"origins": {"marble": [2222], "wood": [3333]}}}'
+# only send what is missing, without building
+ikabot --task=constructionList --config='{"city_id": 1111, "buildings": [{"position": "townHall", "upgradeTo": 23}], "transport": {"origins": {"marble": [2222]}}, "expand": false}'
+```
+
+**Choose the order:**
+
+```bash
+# shortest levels first
+ikabot --task=constructionList --config='{"city_id": 1111, "order": "time", "buildings": [{"position": "townHall", "upgradeTo": 15}, {"position": 3, "upgradeTo": 12}]}'
+# cheapest levels first
+ikabot --task=constructionList --config='{"city_id": 1111, "order": "cost", "buildings": [{"position": "townHall", "upgradeTo": 15}, {"position": 3, "upgradeTo": 12}]}'
+```
+
+**A template for a new city.** Several buildings to create and expand, in a file (`new_city.json`):
+
+```json
+{
+  "city_id": 1111,
+  "order": "time",
+  "buildings": [
+    {"building": "warehouse", "upgradeTo": 10},
+    {"building": "warehouse", "upgradeTo": 10},
+    {"building": "academy", "upgradeTo": 8},
+    {"building": "tavern", "upgradeTo": 6},
+    {"building": "museum", "upgradeTo": 4},
+    {"building": "carpentering", "upgradeTo": 5},
+    {"building": "port", "upgradeTo": 5},
+    {"position": "townHall", "upgradeTo": 10}
+  ],
+  "transport": {"origins": {"wood": [2222], "marble": [3333], "crystal": [4444]}, "useFreighters": false}
+}
+```
+
+```bash
+ikabot --task=constructionList --config=@new_city.json
+```
+
+The first `warehouse` expands the warehouse of the city (or builds one), the second one builds another; the others are built in free places, or expanded if the city already has them; what is already at its level is left out.
+
+**The same template for several cities**, one task per city (each city builds on its own) with [`--batch`](Command-Line-Tasks#starting-several-tasks) (`new_cities.json`):
+
+```json
+[
+  {"task": "constructionList", "config": {"city_id": 1111, "order": "time", "buildings": [{"building": "warehouse", "upgradeTo": 10}, {"building": "academy", "upgradeTo": 8}, {"building": "tavern", "upgradeTo": 6}]}},
+  {"task": "constructionList", "config": {"city_id": 5555, "order": "time", "buildings": [{"building": "warehouse", "upgradeTo": 10}, {"building": "academy", "upgradeTo": 8}, {"building": "tavern", "upgradeTo": 6}]}}
+]
+```
+
+```bash
+ikabot --batch=@new_cities.json
+```
+
+Do not start two construction tasks for the same city: the city builds one thing at a time, and both would wait for each other's levels.
+
+### Status and saved config
+
+Status: `Alpha: queued 9 upgrades | all done Nov 28 03:10` when it starts, then `Alpha: Warehouse -> level 11 , ends Nov 27 21:40 , all done Nov 28 03:10` for each level, and `Alpha: Museum at position 7 waits for resources` while a new building waits for its shipment.
+
+The config the task keeps (and that [Saving the config of a running task](Command-Line-Tasks#saving-the-config-of-a-running-task) exports) has the position and the technical name of every building, and only what was left to build when it started. Relaunched later, it goes on from the levels the city has then:
+
+```json
+{"city_id": "1111", "buildings": [{"position": 5, "building": "academy", "upgradeTo": 8}, {"position": 3, "building": "warehouse", "upgradeTo": 10}], "transport": null, "expand": true, "order": "time"}
+```
+
+### From the menu
+
+Construction list lists the places of the city by position, the empty ones included; Enter exits. Choose several, separated by commas (`7, 0, 3`). For an empty place the menu lists what can be built there (green: the city can pay for level 1), then it asks up to which level, as for the others. With two or more buildings it asks for the order:
+
+```
+In which order do you want to build the levels?
+(1) In the order of the list (default)
+(2) Shortest construction time first
+(3) Lowest resource cost first (all resources count the same)
+```
+
+Then, for each building, it shows what it costs and lacks and asks where to bring the missing resources from, as before.
 
 ## consolidateResources
 

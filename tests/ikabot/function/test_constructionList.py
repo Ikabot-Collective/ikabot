@@ -257,3 +257,44 @@ class TestConstructionTimeUnits(unittest.TestCase):
             with self.subTest(text=text):
                 row = '<td class="costs"><div>1</div></td><td class="costs">{}</td>'.format(text)
                 self.assertEqual(construction._parseConstructionTime(row), seconds)
+
+    def _read(self, page, text):
+        construction._time_units.clear()
+        self.addCleanup(construction._time_units.clear)
+        session = Mock()
+        session.get.return_value = page
+        row = '<td class="costs"><div>1</div></td><td class="costs">{}</td>'.format(text)
+        return construction._parseConstructionTime(row, construction.getTimeUnits(session))
+
+    def test_units_are_the_ones_of_the_game_page(self):
+        day = 86400
+        # the French labels are the ones of a French server, the others are samples of other alphabets,
+        # of letters which mean something else elsewhere (Turkish "d" is a minute) and of longer labels
+        for labels, text, seconds in (
+            (("A", "M", "j", "h", "m", "s"), "4j 2h", 4 * day + 2 * 3600),
+            (("J", "M", "T", "h", "m", "s"), "1T 5h", day + 5 * 3600),
+            (("A", "M", "G", "o", "m", "s"), "2G 3o", 2 * day + 3 * 3600),
+            (("\u0413", "M", "\u0434", "\u0447", "\u043c", "\u0441"), "3\u0434 4\u0447", 3 * day + 4 * 3600),
+            (("R", "M", "d", "g", "m", "s"), "1d 7g", day + 7 * 3600),
+            (("Y", "A", "G", "s", "d", "sn"), "5s 12d", 5 * 3600 + 12 * 60),
+            (("Y", "A", "G", "sa", "d", "s"), "5sa 9s", 5 * 3600 + 9),
+        ):
+            with self.subTest(text=text):
+                names = ("year", "month", "day", "hour", "minute", "second")
+                page = '..."timeunits":{"short":%s},"language":"xx"...' % json.dumps(dict(zip(names, labels)))
+                self.assertEqual(self._read(page, text), seconds)
+
+    def test_each_server_language_has_its_own_units(self):
+        # the menu serves the command line for several accounts, which may play in different languages
+        construction._time_units.clear()
+        self.addCleanup(construction._time_units.clear)
+        for server, day in (("fr", "j"), ("de", "T")):
+            session = Mock(servidor=server)
+            names = {"year": "Y", "month": "M", "day": day, "hour": "h", "minute": "m", "second": "s"}
+            session.get.return_value = '"timeunits":{"short":%s}' % json.dumps(names)
+            self.assertEqual(construction.getTimeUnits(session)[day], 86400)
+
+    def test_unreadable_page_keeps_the_usual_letters(self):
+        self.assertEqual(self._read("<html></html>", "1j 9h"), 86400 + 9 * 3600)
+        self.assertEqual(self._read("<html></html>", "1D 9h"), 86400 + 9 * 3600)
+
