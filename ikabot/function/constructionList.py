@@ -268,7 +268,7 @@ def waitForConstruction(session, city_id, final_lvl, construction_queue=None):
     return city
 
 
-def expandBuilding(session, cityId, building, waitForResources, construction_queue=None):
+def expandBuilding(session, cityId, building, waitForResources, construction_queue=None, delay_before=True):
     """
     Parameters
     ----------
@@ -276,6 +276,14 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
     cityId : int
     building : dict
     waitForResources : bool
+    construction_queue : list[int] or None
+    delay_before : bool
+        waits a little first, so that the shipments of the task leave before
+
+    Returns
+    -------
+    expanded : bool
+        False if a level could not be started
     """
     current_level = building["level"]
     if building["isBusy"]:
@@ -283,9 +291,10 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
     levels_to_upgrade = building["upgradeTo"] - current_level
     position = building["position"]
     upgradeTo = building["upgradeTo"]
-    time.sleep(
-        random.randint(5, 15)
-    )  # to avoid race conditions with sendResourcesNeeded
+    if delay_before:
+        time.sleep(
+            random.randint(5, 15)
+        )  # to avoid race conditions with sendResourcesNeeded
 
     for lv in range(levels_to_upgrade):
         city = waitForConstruction(session, cityId, upgradeTo, construction_queue)
@@ -309,7 +318,7 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
             msg += "The building could not be completed due to lack of resources.\n"
             msg += "Missed {:d} levels".format(levels_to_upgrade - lv)
             sendToBot(session, msg)
-            return
+            return False
 
         url = "action=UpgradeExistingBuilding&actionRequest={}&cityId={}&position={:d}&level={}&activeTab=tabSendTransporter&backgroundView=city&currentCityId={}&templateView={}&ajax=1".format(
             actionRequest,
@@ -329,7 +338,7 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
             )
             sendToBot(session, msg)
             sendToBot(session, resp)
-            return
+            return False
         if construction_queue:
             construction_queue.pop(0)
 
@@ -344,6 +353,7 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
         city["cityName"], building["name"], building["level"]
     )
     sendToBotDebug(session, msg, debugON_constructionList)
+    return True
 
 
 def getCostsReducers(city):
@@ -465,25 +475,17 @@ def getChronosForgeReduction(session, city):
     return level, _chronos_forge_reductions.get(level)
 
 
-def getResourcesNeeded(session, city, building, current_level, final_level, simulated_reducers=None, time_reduction=0.0):
-    """
+def research_cost_factor(session, city):
+    """What is left of the costs after the resource saving studies, e.g. 0.86 with the three of them
     Parameters
     ----------
     session : ikabot.web.session.Session
     city : dict
-    building : dict
-    current_level : int
-    final_level : int
-    simulated_reducers : list[int]
-    time_reduction : float
-        fraction of the construction time removed by the Chronoforge
 
     Returns
     -------
-    costs_per_material : dict[int, int]
+    factor : float
     """
-    html_costs = _getBuildingHelpTable(session, city, building["building"])
-
     # if the user has all the resource saving studies, we save that in the session data (one less request)
     sessionData = session.getSessionData()
     if "reduccion_inv_max" in sessionData:
@@ -517,15 +519,26 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
             sessionData["reduccion_inv_max"] = True
             session.setSessionData(sessionData)
 
-    # calculate cost reductions
     costs_reduction /= 100
-    costs_reduction = 1 - costs_reduction
+    return 1 - costs_reduction
 
-    # get buildings that reduce the cost of upgrades
-    if simulated_reducers is None:
-        costs_reductions = getCostsReducers(city)
-    else:
-        costs_reductions = simulated_reducers
+
+def level_table(session, city, building_type):
+    """The costs and the base time of every level of a building, from its help page. The game
+    shows the costs with the studies already applied, but without the cost reducers
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    city : dict
+    building_type : str
+        technical name of the building, eg. townHall
+
+    Returns
+    -------
+    levels : dict[int, dict]
+        level -> {"costs": list[int], "time": seconds or None}
+    """
+    html_costs = _getBuildingHelpTable(session, city, building_type)
 
     # get the type of resources that this upgrade will cost (wood, marble, etc)
     resources_types = re.findall(
@@ -537,78 +550,101 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
         r'<td class="level">\d+</td>(?:\s+<td class="costs">.*?</td>)+', html_costs
     )
 
-    # calculate the cost of the entire upgrade, taking into account all the possible reductions
+    time_units = getTimeUnits(session)
+    levels = {}
+    for match in matches:
+        lv = int(re.search(r'"level">(\d+)</td>', match).group(1))
+        costs = re.findall(r'<td class="costs"><div.*>([\d,\.\s\xa0]*)</div></div></td>', match)
+        # delete blank spaces (\xa0) in costs
+        costs = [value.replace('\xa0', '').replace(' ', '') for value in costs]
+        level_costs = [0] * len(materials_names)
+        for i in range(len(costs)):
+            # get hash from CDN images to identify the resource type
+            resource_type = checkhash("https:" + resources_types[i] + ".png")
+            resource_index = materials_names_tec.index(resource_type)
+            cost = costs[i].replace(",", "").replace(".", "")
+            level_costs[resource_index] += 0 if cost == "" else int(cost)
+        levels[lv] = {"costs": level_costs, "time": _parseConstructionTime(match, time_units)}
+    return levels
+
+
+def level_cost(costs, research_factor, reducers):
+    """What a level costs in the city
+    Parameters
+    ----------
+    costs : list[int]
+        the costs of the help table, with the studies already applied
+    research_factor : float
+        from research_cost_factor
+    reducers : list[int]
+        levels of the cost reducers (carpenter, winery, architect, optician, fireworker)
+
+    Returns
+    -------
+    costs : list[int]
+    """
+    investigation_multiplier = Decimal(str(research_factor))
+    final = []
+    for i, cost in enumerate(costs):
+        building_reduction = Decimal(reducers[i]) / Decimal(100)
+        final_multiplier = investigation_multiplier - building_reduction
+        # Apply the direct proportion without trying to guess the hidden base cost.
+        # Always round up to ensure we never fall short by 1 unit (prevents wasted transports or failed upgrades)
+        final.append(math.ceil(Decimal(cost) * (final_multiplier / investigation_multiplier)))
+    return final
+
+
+def raise_reducer(reducers, building_type):
+    """A cost reducer that gets a level lowers the costs of what is built after it"""
+    if building_type in REDUCERS:
+        i = REDUCERS.index(building_type)
+        reducers[i] = min(50, reducers[i] + 1)
+
+
+def getResourcesNeeded(session, city, building, current_level, final_level, simulated_reducers=None, time_reduction=0.0):
+    """
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    city : dict
+    building : dict
+    current_level : int
+    final_level : int
+    simulated_reducers : list[int]
+        updated with the levels of the building, if it is a cost reducer
+    time_reduction : float
+        fraction of the construction time removed by the Chronoforge
+
+    Returns
+    -------
+    costs_per_material : list[int]
+    """
+    levels = level_table(session, city, building["building"])
+    factor = research_cost_factor(session, city)
+    reducers = getCostsReducers(city) if simulated_reducers is None else simulated_reducers
+
     final_costs = [0] * len(materials_names)
-    construction_time = 0
     construction_times = []
     levels_to_upgrade = 0
-    time_units = getTimeUnits(session)
-    for match in matches:
-        lv = re.search(r'"level">(\d+)</td>', match).group(1)
-        lv = int(lv)
-
+    for lv in sorted(levels):
         if lv <= current_level:
             continue
         if lv > final_level:
             break
-
         levels_to_upgrade += 1
-        level_time = _parseConstructionTime(match, time_units)
+        level_time = levels[lv]["time"]
         if level_time is not None:
             # The help table shows base times, apply the Chronoforge of the city.
             # Keep full durations otherwise: optional speedups may be unavailable or rejected.
-            level_time = int(round(level_time * (1 - time_reduction)))
-            construction_time += level_time
-            construction_times.append(level_time)
-        # get the costs for the current level
-        costs = re.findall(r'<td class="costs"><div.*>([\d,\.\s\xa0]*)</div></div></td>', match)
-        # delete blank spaces (\xa0) in costs
-        costs = [value.replace('\xa0', '').replace(' ', '') for value in costs]
-
-        for i in range(len(costs)):
-            # get hash from CDN images to identify the resource type
-            resource_type = checkhash("https:" + resources_types[i] + ".png")
-
-            for j in range(len(materials_names_tec)):
-                name = materials_names_tec[j]
-                if resource_type == name:
-                    resource_index = j
-                    break
-
-            # get the cost of the current resource type
-            cost = costs[i]
-            cost = cost.replace(",", "").replace(".", "")
-            cost = 0 if cost == "" else int(cost)
-
-            # calculate all the reductions
-            investigation_multiplier = Decimal(str(costs_reduction))
-            building_reduction = Decimal(costs_reductions[resource_index]) / Decimal(100)
-
-            # Calculate the final multiplier
-            final_multiplier = investigation_multiplier - building_reduction
-
-            # Apply the direct proportion without trying to guess the hidden base cost
-            real_cost = Decimal(cost) * (final_multiplier / investigation_multiplier)
-
-            # Always round up to ensure we never fall short by 1 unit (prevents wasted transports or failed upgrades)
-            final_costs[resource_index] += math.ceil(real_cost)
-
-
-        if building["building"] == "carpentering":
-            costs_reductions[0] = min(50, costs_reductions[0] + 1)
-        elif building["building"] == "vineyard":
-            costs_reductions[1] = min(50, costs_reductions[1] + 1)
-        elif building["building"] == "architect":
-            costs_reductions[2] = min(50, costs_reductions[2] + 1)
-        elif building["building"] == "optician":
-            costs_reductions[3] = min(50, costs_reductions[3] + 1)
-        elif building["building"] == "fireworker":
-            costs_reductions[4] = min(50, costs_reductions[4] + 1)
+            construction_times.append(int(round(level_time * (1 - time_reduction))))
+        costs = level_cost(levels[lv]["costs"], factor, reducers)
+        final_costs = [total + cost for total, cost in zip(final_costs, costs)]
+        raise_reducer(reducers, building["building"])
 
     # the help table ends at the building's last level: the caller decides what to do when
     # fewer levels than asked are left
     building["levelsAvailable"] = levels_to_upgrade
-    building["constructionTime"] = construction_time
+    building["constructionTime"] = sum(construction_times)
     building["constructionTimes"] = construction_times
     return final_costs
 
@@ -793,71 +829,6 @@ def sendResourcesMenu(session, city_id, missing):
     return origins, expand_flag
 
 
-def getBuildingsToExpand(session, cityId):
-    """
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    cityId : int
-
-    Returns
-    -------
-    buildings : list of dict
-    """
-    html = session.get(city_url + cityId)
-    city = getCity(html)
-
-    banner()
-    # show the buildings available to expand (ignore empty spaces)
-    print("Which buildings do you want to expand? Separate numbers with commas (7, 1, 3, 5, ...)\n")
-    print("(0)\t\texit")
-    buildings = [
-        building for building in city["position"] if building["name"] != "empty"
-    ]
-    for i in range(len(buildings)):
-        building = buildings[i]
-
-        level = building["level"]
-
-        if building["isMaxLevel"] is True:
-            color = bcolors.BLACK
-        elif building["canUpgrade"] is True:
-            color = bcolors.GREEN
-        else:
-            color = bcolors.RED
-        if level < 10:
-            level = " " + str(level)
-        else:
-            level = str(level)
-        if building["isBusy"]:
-            level = level + "+"
-        print("({:d})\tlv:{}\t{}{}{}".format(i + 1, level, color, building["name"], bcolors.ENDC))
-
-    selected_building_ids = read().split(",")
-    selected_building_ids = [int(id.strip()) for id in selected_building_ids if id.strip().isdigit()]
-
-    if len(selected_building_ids) == 0 or 0 in selected_building_ids:
-        return None
-
-    selected_buildings = []
-    for building_id in selected_building_ids:
-        building = buildings[building_id - 1]
-
-        current_level = int(building["level"])
-        # if the building is being expanded, add 1 level
-        if building["isBusy"]:
-            current_level += 1
-
-        banner()
-        print("building:{}".format(building["name"]))
-        print("current level:{}".format(current_level))
-
-        final_level = read(min=current_level, msg="increase to level:")
-        building["upgradeTo"] = final_level
-        selected_buildings.append(building)
-
-    return selected_buildings
-
 @cache
 def checkhash(url):
     m = hashlib.md5()
@@ -892,67 +863,458 @@ def busy_reducers(city):
     return reducers
 
 
-def plan_construction(session, city, buildings, time_reduction=0.0):
-    """Works out, in order, what each upgrade costs, what the city lacks for it and how long
-    it takes, as the menu does: each upgrade spends from what the previous ones left, and a
-    cost reducer that is expanded lowers the costs of the next ones
+ORDERS = ("priority", "time", "cost")
+
+
+def order_value(value, name="order"):
+    """priority (the order of the list), time (shortest levels first) or cost (cheapest levels first)"""
+    text = "priority" if value is None else str(value).strip().lower()
+    if text in ("1", "2", "3"):
+        return ORDERS[int(text) - 1]
+    if text == "list":
+        return "priority"
+    if text not in ORDERS:
+        raise ValueError("{} must be one of {}, got {!r}".format(name, ", ".join(ORDERS), value))
+    return text
+
+
+def parseBuildingCosts(html_block):
+    costs = [0] * len(materials_names)
+    resource_map = {
+        "wood": 0,
+        "wine": 1,
+        "marble": 2,
+        "crystal": 3,
+        "glass": 3,
+        "sulfur": 4,
+    }
+    matches = re.findall(
+        r'<li\s+class="(\w+)[^"]*"[^>]*\s+title="[^"]*?:\s*([\d\s\xa0\.]+)"', html_block
+    )
+    for res_type, amount_str in matches:
+        if res_type not in resource_map:
+            continue
+        idx = resource_map[res_type]
+        amount_str = amount_str.replace("\xa0", "").replace(" ", "").replace(".", "")
+        try:
+            costs[idx] = int(amount_str)
+        except ValueError:
+            pass
+    return costs
+
+
+def splitBuildingBlocks(html):
+    blocks = []
+    pattern = r'<li class="building (\w+)[^"]*">((?:(?!<li class="building ).)+)</li>'
+    for match in re.finditer(pattern, html, re.DOTALL):
+        blocks.append({"type": match.group(1), "html": match.group(2)})
+    return blocks
+
+
+def ground_options(session, city, position):
+    """The buildings the game offers for a free place of the city
     Parameters
     ----------
     session : ikabot.web.session.Session
     city : dict
-    buildings : list[dict]
-        {"position", "upgradeTo"}
-    time_reduction : float
-        fraction of the construction time removed by the Chronoforge
+    position : int
 
     Returns
     -------
-    plans : list[dict]
-        {"building" (the city's building with upgradeTo, capped at its last level),
-        "requested", "costs", "missing", "times"}
+    (buildings, action_request) : tuple
+        buildings: {"building" (technical name), "name", "buildingId", "costs" (of level 1),
+        "canAfford"}, empty if the place is locked; action_request: the one the game sent last
     """
-    resources = list(city["availableResources"])
-    reducers = busy_reducers(city)
-    plans = []
-    for wanted in buildings:
-        building = dict(city["position"][int(wanted["position"])], upgradeTo=int(wanted["upgradeTo"]))
-        current_level = building["level"] + (1 if building["isBusy"] else 0)
-        current_reducers = list(reducers)
-        costs = getResourcesNeeded(
-            session, city, building, current_level, building["upgradeTo"], current_reducers, time_reduction
+    params = {
+        "view": "buildingGround",
+        "cityId": city["id"],
+        "position": position,
+        "backgroundView": "city",
+        "currentCityId": city["id"],
+        "actionRequest": actionRequest,
+        "ajax": "1",
+    }
+    parsed_response = json.loads(session.post(params=params, noIndex=True), strict=False)
+    action_request = actionRequest
+    try:
+        update_global = [item for item in parsed_response if item[0] == "updateGlobalData"]
+        if update_global:
+            action_request = update_global[0][1].get("actionRequest", actionRequest)
+    except Exception:
+        pass
+
+    # a locked place (e.g. one that needs a research) sends no content
+    content = parsed_response[1][1]
+    if content == "":
+        return [], action_request
+    buildings = []
+    for block in splitBuildingBlocks(content[1]):
+        info_match = re.search(
+            r'<div title="(.+?)"\s*class="buildingimg .+?"\s*onclick="ajaxHandlerCall\(\'.*?buildingId=(\d+)&',
+            block["html"],
         )
-        requested = building["upgradeTo"]
-        building["upgradeTo"] = min(requested, current_level + building["levelsAvailable"])
-        missing = [max(0, costs[i] - resources[i]) for i in range(len(resources))]
-        resources = [max(0, resources[i] - costs[i]) for i in range(len(resources))]
-        reducers = current_reducers
-        plans.append({
-            "building": building,
-            "requested": requested,
-            "costs": costs,
-            "missing": missing,
-            "times": list(building.get("constructionTimes", [])),
-        })
-    return plans
+        if not info_match:
+            continue
+        costs = parseBuildingCosts(block["html"])
+        buildings.append(
+            {
+                "building": block["type"],
+                "name": info_match.group(1),
+                "buildingId": info_match.group(2),
+                "costs": costs,
+                "canAfford": all(costs[i] <= city["availableResources"][i] for i in range(len(materials_names))),
+            }
+        )
+    return buildings, action_request
 
 
-def buildings_list(city):
+def buildable_buildings(session, city):
+    """The buildings that can be built in the free places of the city
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    city : dict
+
+    Returns
+    -------
+    (buildings, action_request) : tuple
+        buildings: {"building" (technical name), "name", "buildingId", "type" (the kind of
+        place), "costs", "canAfford"}; action_request: the one the game sent last
+    """
+    free_spaces = [place for place in city["position"] if place["building"] == "empty"]
+    buildings = []
+    seen_ids = set()
+    current_action_request = actionRequest
+    # different buildings can be built in different areas
+    for type_space in ["sea", "land", "shore", "wall", "dockyard"]:
+        # the first unlocked place of each kind is enough: they all offer the same buildings
+        for free_space in [place for place in free_spaces if place["type"] == type_space]:
+            options, current_action_request = ground_options(session, city, free_space["position"])
+            if not options:
+                continue
+            for option in options:
+                if option["buildingId"] in seen_ids:
+                    continue
+                seen_ids.add(option["buildingId"])
+                buildings.append(dict(option, type=type_space))
+            break
+    return buildings, current_action_request
+
+
+def free_places(city, building):
+    """The free places of the city where ``building`` can go"""
+    return [
+        position_id
+        for position_id in city["position"]
+        if position_id["building"] == "empty"
+        and position_id["type"] == building["type"]
+    ]
+
+
+def missing_text(city, building):
+    """What the city lacks to build it, e.g. "1.200 Marble (has 300)\""""
     return ", ".join(
-        "{} = {} ({}, level {})".format(b["position"], b["name"], b["building"], b["level"])
-        for b in city["position"] if b["name"] != "empty"
+        "{} {} (has {})".format(addThousandSeparator(cost - city["availableResources"][i]), materials_names[i],
+                                addThousandSeparator(city["availableResources"][i]))
+        for i, cost in enumerate(building["costs"])
+        if cost > city["availableResources"][i]
     )
 
 
-def building_position(city, value, name):
-    """The position of a building of the city, given its position, its technical name
-    (townHall) or its name in the game; the first one when there are several"""
-    text = str(value).strip().lower()
-    for building in city["position"]:
-        if building["name"] == "empty":
+def game_feedback(response):
+    """The message the game answered with, and whether it is a rejection"""
+    try:
+        data = json.loads(response, strict=False)
+    except (TypeError, ValueError):
+        return None, False
+    for item in data:
+        if isinstance(item, list) and item and item[0] == "provideFeedback":
+            for feedback in item[1]:
+                if feedback.get("text"):
+                    return feedback["text"], feedback.get("type") == 11
+    return None, False
+
+
+def build_new(session, city_id, target, wait_for_resources, construction_queue=None, delay_before=True):
+    """Starts a new building in a free place, when the city builds nothing else
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    city_id : str
+    target : dict
+        {"position", "building", "name"}
+    wait_for_resources : bool
+        resources are on their way: wait for them when the city lacks some
+    construction_queue : list[int] or None
+    delay_before : bool
+
+    Returns
+    -------
+    built : bool
+    """
+    position = target["position"]
+    if delay_before:
+        time.sleep(random.randint(5, 15))  # to avoid race conditions with sendResourcesNeeded
+    waited = False
+    while True:
+        city = waitForConstruction(session, city_id, 1, construction_queue)
+        place = city["position"][position]
+        if place["building"] == target["building"]:
+            # already started, e.g. by hand
+            return True
+        if place["building"] != "empty":
+            sendToBot(session, "{}: {} cannot be built at position {:d}, it holds {}".format(
+                city["name"], target["name"], position, place["name"]))
+            return False
+        options, action_request = ground_options(session, city, position)
+        option = next((o for o in options if o["building"] == target["building"]), None)
+        if option is None:
+            sendToBot(session, "{}: {} cannot be built at position {:d} anymore".format(city["name"], target["name"], position))
+            return False
+        if option["canAfford"]:
+            break
+        seconds = 0
+        if wait_for_resources:
+            if not waited:
+                # the shipments may not have left yet
+                time.sleep(60)
+                waited = True
+            seconds = getMinimumWaitingTime(session)
+        if seconds == 0:
+            msg = "City:{}\n".format(city["name"])
+            msg += "Building:{}\n".format(option["name"])
+            msg += "The building could not be built due to lack of resources: {}".format(missing_text(city, option))
+            sendToBot(session, msg)
+            return False
+        session.setStatus("{}: {} at position {:d} waits for resources".format(city["name"], option["name"], position))
+        wait(seconds + 5)
+
+    params = {
+        "action": "BuildNewBuilding",
+        "cityId": city["id"],
+        "position": position,
+        "building": option["buildingId"],
+        "backgroundView": "city",
+        "currentCityId": city["id"],
+        "templateView": "buildingGround",
+        "actionRequest": action_request,
+        "ajax": "1",
+    }
+    response = session.post(params=params, noIndex=True)
+    feedback, _ = game_feedback(response)
+    city = getCity(session.get(city_url + city_id))
+    if city["position"][position]["building"] == "empty":
+        sendToBot(session, "{}: {} was not built at position {:d}: {}".format(
+            city["name"], option["name"], position, feedback or "the game did not start it"))
+        return False
+    if construction_queue:
+        construction_queue.pop(0)
+    msg = "{}: {} is being built at position {:d}.".format(city["name"], option["name"], position)
+    sendToBotDebug(session, msg, debugON_constructionList)
+    return True
+
+
+def place_text(place):
+    if place["building"] == "empty":
+        return "empty ({})".format(place.get("type", "?"))
+    return "{} ({}, level {})".format(place["name"], place["building"], place["level"])
+
+
+def buildings_list(city):
+    return ", ".join("{} = {}".format(place["position"], place_text(place)) for place in city["position"])
+
+
+def _is_kind(building, text):
+    return text in (str(building["building"]).lower(), str(building.get("name", "")).lower())
+
+
+def resolve_targets(session, city, items, name="buildings"):
+    """The place each item of the list is about, and what is left to build there
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    city : dict
+    items : list[dict]
+        {"position": a place (0, 1, ...) or a building of the city (technical name or name in the
+        game), "building": what to build in an empty place, or without position the kind of
+        building to expand (or build, if the city has none left), "upgradeTo": level,
+        "new": build another one even if the city has one, "transport": optional}
+    name : str
+        config key, for the error messages
+
+    Returns
+    -------
+    (targets, done) : tuple
+        targets: {"position", "building", "name", "new", "level" (counting the one being built),
+        "upgradeTo", "item" (its index), "transport"}, the new ones also with "buildingId",
+        "costs" and "canAfford" of their first level; done: the items already at their level
+    """
+    if not isinstance(items, (list, tuple)) or not items:
+        raise ValueError('{} must be a list like [{{"position": 4, "upgradeTo": 20}}, {{"building": "warehouse", "upgradeTo": 10}}]. '
+                         'Places of {}: {}'.format(name, city["name"], buildings_list(city)))
+    offers = None
+    used = set()
+    targets = []
+    done = []
+    for i, item in enumerate(items):
+        item_name = "{}[{}]".format(name, i)
+        if not isinstance(item, dict):
+            raise ValueError("{} must be an object, got {!r}".format(item_name, item))
+        upgrade_to = asInt(item.get("upgradeTo"), item_name + ".upgradeTo", minimum=1)
+        new = asBool(item.get("new", False), item_name + ".new")
+        position = item.get("position")
+        kind = item.get("building")
+        kind_text = None if kind is None or not str(kind).strip() else str(kind).strip().lower()
+        if position is None and kind_text is None:
+            raise ValueError('{} needs "position" or "building"'.format(item_name))
+
+        place = None
+        if position is not None:
+            text = str(position).strip().lower()
+            if text.isdigit():
+                place_index = int(text)
+                if place_index >= len(city["position"]):
+                    raise ValueError("{}.position: {} has places 0 to {}".format(item_name, city["name"], len(city["position"]) - 1))
+                place = city["position"][place_index]
+                if place["building"] != "empty" and kind_text is not None and not _is_kind(place, kind_text):
+                    raise ValueError("{}: position {} holds {}, not {}".format(item_name, place_index, place["name"], kind))
+            else:
+                place = next((b for b in city["position"]
+                              if b["building"] != "empty" and b["position"] not in used and _is_kind(b, text)), None)
+                if place is None:
+                    raise ValueError("{}.position {!r} is not a building of {}. Places: {}".format(
+                        item_name, position, city["name"], buildings_list(city)))
+        elif not new:
+            place = next((b for b in city["position"]
+                          if b["building"] != "empty" and b["position"] not in used and _is_kind(b, kind_text)), None)
+        if place is not None and place["position"] in used:
+            raise ValueError("{}: the place {} is already in the list".format(item_name, place["position"]))
+
+        if place is None or place["building"] == "empty":
+            if kind_text is None:
+                raise ValueError('{}: position {} is empty, add "building" with what to build there'.format(item_name, place["position"]))
+            if offers is None:
+                offers, _ = buildable_buildings(session, city)
+            offer = next((o for o in offers if kind_text in (o["building"].lower(), o["name"].lower(), str(o["buildingId"]))), None)
+            if offer is None:
+                raise ValueError("{}: {!r} cannot be built in {}. Buildings: {}".format(
+                    item_name, kind, city["name"], ", ".join("{} = {}".format(o["building"], o["name"]) for o in offers) or "none"))
+            places = [p for p in free_places(city, offer) if p["position"] not in used]
+            if place is None:
+                if not places:
+                    raise ValueError("{}: {} has no free place for {}".format(item_name, city["name"], offer["name"]))
+                place = places[0]
+            elif place.get("type") != offer["type"]:
+                raise ValueError("{}: {} cannot go at position {}. Free places for it: {}".format(
+                    item_name, offer["name"], place["position"], ", ".join(str(p["position"]) for p in places) or "none"))
+            target = {"position": int(place["position"]), "building": offer["building"], "name": offer["name"], "new": True,
+                      "level": 0, "buildingId": offer["buildingId"], "costs": offer["costs"], "canAfford": offer["canAfford"]}
+        else:
+            target = {"position": int(place["position"]), "building": place["building"], "name": place["name"], "new": False,
+                      "level": place["level"] + (1 if place["isBusy"] else 0)}
+        used.add(target["position"])
+        target.update(upgradeTo=upgrade_to, item=i, transport=item.get("transport"))
+        if upgrade_to <= target["level"]:
+            done.append("{} is already at level {}".format(target["name"], target["level"]))
             continue
-        if text in (str(building["position"]), str(building["building"]).lower(), str(building["name"]).lower()):
-            return int(building["position"])
-    raise ValueError("{} {!r} is not a building of {}. Buildings: {}".format(name, value, city["name"], buildings_list(city)))
+        targets.append(target)
+    return targets, done
+
+
+def order_steps(steps, order):
+    """The levels in the order they will be built. The levels of one building always go up one
+    by one: a building keeps the turns it gets in the order, with its levels in ascending order"""
+    if order == "time":
+        ordered = sorted(steps, key=lambda s: (s["time"] is None, s["time"] or 0, s["target"], s["level"]))
+    elif order == "cost":
+        ordered = sorted(steps, key=lambda s: (sum(s["table_costs"]), s["target"], s["level"]))
+    else:
+        ordered = sorted(steps, key=lambda s: (s["target"], s["level"]))
+    turns = {}
+    for i, step in enumerate(ordered):
+        turns.setdefault(step["target"], []).append(i)
+    result = list(ordered)
+    for indexes in turns.values():
+        for i, step in zip(indexes, sorted((ordered[i] for i in indexes), key=lambda s: s["level"])):
+            result[i] = step
+    return result
+
+
+def plan_steps(session, city, targets, order="priority", time_reduction=0.0, cache=None):
+    """Works out the levels to build, in the order they will be built, and for each one what it
+    costs and what the city lacks for it: each level spends from what the previous ones left,
+    and a cost reducer lowers the costs of the levels built after it
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    city : dict
+    targets : list[dict]
+        from resolve_targets
+    order : str
+        priority, time or cost
+    time_reduction : float
+        fraction of the construction time removed by the Chronoforge
+    cache : dict
+        the help tables and the studies, to reuse them in another call
+
+    Returns
+    -------
+    plan : dict
+        {"steps": [{"target" (index), "level", "time", "costs", "missing"}] in the order they
+        will be built, "targets": [{"requested", "upgradeTo" (capped at the last level),
+        "costs", "missing", "times"}] in the order of targets}
+    """
+    cache = {} if cache is None else cache
+    tables = cache.setdefault("tables", {})
+    if "factor" not in cache:
+        cache["factor"] = research_cost_factor(session, city)
+    steps = []
+    summaries = []
+    for index, target in enumerate(targets):
+        if target["building"] not in tables:
+            tables[target["building"]] = level_table(session, city, target["building"])
+        levels = tables[target["building"]]
+        wanted = [lv for lv in sorted(levels) if target["level"] < lv <= target["upgradeTo"]]
+        summaries.append({
+            "requested": target["upgradeTo"],
+            "upgradeTo": wanted[-1] if wanted else target["level"],
+            "costs": [0] * len(materials_names),
+            "missing": [0] * len(materials_names),
+            "times": [],
+        })
+        for lv in wanted:
+            level_time = levels[lv]["time"]
+            if level_time is not None:
+                # Keep full durations: optional speedups may be unavailable or rejected.
+                level_time = int(round(level_time * (1 - time_reduction)))
+            steps.append({"target": index, "level": lv, "time": level_time, "table_costs": levels[lv]["costs"]})
+
+    steps = order_steps(steps, order)
+    resources = list(city["availableResources"])
+    reducers = busy_reducers(city)
+    for step in steps:
+        costs = level_cost(step.pop("table_costs"), cache["factor"], reducers)
+        step["costs"] = costs
+        step["missing"] = [max(0, costs[i] - resources[i]) for i in range(len(resources))]
+        resources = [max(0, resources[i] - costs[i]) for i in range(len(resources))]
+        raise_reducer(reducers, targets[step["target"]]["building"])
+        summary = summaries[step["target"]]
+        summary["costs"] = [a + b for a, b in zip(summary["costs"], costs)]
+        summary["missing"] = [a + b for a, b in zip(summary["missing"], step["missing"])]
+        if step["time"] is not None:
+            summary["times"].append(step["time"])
+    return {"steps": steps, "targets": summaries}
+
+
+def step_runs(steps):
+    """Consecutive levels of the same building go together: [{"target", "from", "upgradeTo"}]"""
+    runs = []
+    for step in steps:
+        if runs and runs[-1]["target"] == step["target"]:
+            runs[-1]["upgradeTo"] = step["level"]
+        else:
+            runs.append({"target": step["target"], "from": step["level"], "upgradeTo": step["level"]})
+    return runs
 
 
 def transport_config(session, value, city_id, name):
@@ -1012,22 +1374,53 @@ def config_from_saved(buildings, shipments, expand_overall):
     }
 
 
-def prepare_constructionList(session, city_id=None, buildings=None, transport=None, expand=True, city_name=None,
-                             shipments=None, expand_overall=None, wait_resources=None, construction_queue=None,
-                             total_time=None):
+def _prepare(session, city_id, buildings, transport, expand, order):
+    """(config, city, targets) of a constructionList config, checked"""
+    if city_id is None:
+        raise ValueError("city_id is needed")
+    city_id = requireOwnCity(session, city_id, "city_id")
+    expand = asBool(expand, "expand")
+    order = order_value(order)
+    transport = transport_config(session, transport, city_id, "transport")
+    city = getCityById(session, city_id)
+    targets, done = resolve_targets(session, city, buildings)
+    if not targets:
+        raise ValueError("nothing to build in {}: {}".format(city["name"], ", ".join(done)))
+    checked = []
+    for target in targets:
+        item = {"position": target["position"], "building": target["building"], "upgradeTo": target["upgradeTo"]}
+        own_transport = transport_config(session, target["transport"], city_id, "buildings[{}].transport".format(target["item"]))
+        if own_transport is not None:
+            item["transport"] = own_transport
+        checked.append(item)
+    plan = plan_steps(session, city, targets, order)
+    for target, summary in zip(targets, plan["targets"]):
+        if summary["upgradeTo"] < summary["requested"]:
+            raise ValueError("{} can only be expanded up to level {}".format(target["name"], summary["upgradeTo"]))
+    config = {"city_id": city_id, "buildings": checked, "transport": transport, "expand": expand, "order": order}
+    return config, city, targets
+
+
+def prepare_constructionList(session, city_id=None, buildings=None, transport=None, expand=True, order="priority",
+                             city_name=None, shipments=None, expand_overall=None, wait_resources=None,
+                             construction_queue=None, total_time=None):
     """Checks the config of a constructionList task started from the CLI
     Parameters
     ----------
     session : ikabot.web.session.Session
     city_id : int or str
     buildings : list[dict]
-        expanded one after another: {"position": position, technical name or name in the game,
-        "upgradeTo": level, "transport": optional, like the top one}
+        built or expanded one after another: {"position": a place or a building of the city,
+        "building": what to build in an empty place (without position: the kind of building
+        to expand, or to build if the city has none left), "upgradeTo": level, "new": optional,
+        "transport": optional, like the top one}. The ones already at their level are left out
     transport : dict
         for every building without its own: {"origins": {"marble": [city ids], ...},
         "useFreighters": false, "useRounding": true}; null sends nothing
     expand : bool
         false only sends the resources
+    order : str
+        priority (the order of the list), time (shortest levels first) or cost (cheapest first)
     city_name, shipments, expand_overall, wait_resources, construction_queue, total_time :
         saved by older menus
 
@@ -1038,51 +1431,23 @@ def prepare_constructionList(session, city_id=None, buildings=None, transport=No
     if shipments is not None or construction_queue is not None or city_name is not None:
         saved = config_from_saved(buildings, shipments, expand_overall)
         buildings, transport, expand = saved["buildings"], saved["transport"], saved["expand"]
-    if city_id is None:
-        raise ValueError("city_id is needed")
-    city_id = requireOwnCity(session, city_id, "city_id")
-    expand = asBool(expand, "expand")
-    transport = transport_config(session, transport, city_id, "transport")
-    city = getCityById(session, city_id)
-    if not isinstance(buildings, (list, tuple)) or not buildings:
-        raise ValueError('buildings must be a list like [{{"position": 4, "upgradeTo": 20}}]. Buildings of {}: {}'.format(
-            city["name"], buildings_list(city)))
-    checked = []
-    for i, wanted in enumerate(buildings):
-        name = "buildings[{}]".format(i)
-        if not isinstance(wanted, dict):
-            raise ValueError("{} must be an object, got {!r}".format(name, wanted))
-        position = building_position(city, wanted.get("position", wanted.get("building")), name)
-        if any(b["position"] == position for b in checked):
-            raise ValueError("{}: the building at position {} is already in the list".format(name, position))
-        building = city["position"][position]
-        current = building["level"] + (1 if building["isBusy"] else 0)
-        target = asInt(wanted.get("upgradeTo"), name + ".upgradeTo", minimum=1)
-        if target <= current:
-            raise ValueError("{}: {} is already at level {}".format(name, building["name"], current))
-        item = {"position": position, "upgradeTo": target}
-        own_transport = transport_config(session, wanted.get("transport"), city_id, name + ".transport")
-        if own_transport is not None:
-            item["transport"] = own_transport
-        checked.append(item)
-    for plan in plan_construction(session, city, checked):
-        if plan["building"]["upgradeTo"] < plan["requested"]:
-            raise ValueError("{} can only be expanded up to level {}".format(plan["building"]["name"], plan["building"]["upgradeTo"]))
-    return {"city_id": city_id, "buildings": checked, "transport": transport, "expand": expand}
+    config, _, _ = _prepare(session, city_id, buildings, transport, expand, order)
+    return config
 
 
 @task("constructionList", prepare=prepare_constructionList)
-def do_it(session, city_id=None, buildings=None, transport=None, expand=True, city_name=None, shipments=None,
-          expand_overall=None, wait_resources=None, construction_queue=None, total_time=None):
-    """Sends the resources the upgrades lack and expands the buildings one after another
+def do_it(session, city_id=None, buildings=None, transport=None, expand=True, order="priority", city_name=None,
+          shipments=None, expand_overall=None, wait_resources=None, construction_queue=None, total_time=None):
+    """Sends the resources the upgrades lack, and builds and expands the buildings in the chosen order
     Parameters
     ----------
     session : ikabot.web.session.Session
     city_id : str
     buildings : list[dict]
-        {"position", "upgradeTo", "transport" (optional)}
+        {"position", "building" (new ones), "upgradeTo", "transport" (optional)}
     transport : dict or None
     expand : bool
+    order : str
     city_name, shipments, expand_overall, wait_resources, construction_queue, total_time :
         saved by older menus; the task works them out again
     """
@@ -1090,10 +1455,21 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, ci
         saved = config_from_saved(buildings, shipments, expand_overall)
         buildings, transport, expand = saved["buildings"], saved["transport"], saved["expand"]
     city = getCityById(session, city_id)
+    try:
+        targets, done = resolve_targets(session, city, buildings)
+        order = order_value(order)
+    except ValueError as e:
+        msg = "{}: nothing was built: {}".format(city["name"], e)
+        session.setStatus(msg)
+        sendToBot(session, msg)
+        return
+    if not targets:
+        session.setStatus("{}: nothing to build: {}".format(city["name"], ", ".join(done)))
+        return
     chronos_level, time_reduction = getChronosForgeReduction(session, city)
-    plans = plan_construction(session, city, buildings, time_reduction or 0.0)
+    plan = plan_steps(session, city, targets, order, time_reduction or 0.0)
 
-    construction_queue = [duration for plan in plans for duration in plan["times"]]
+    construction_queue = [step["time"] or 0 for step in plan["steps"]]
     total_time = sum(construction_queue) + max(0, int(city.get("endUpgradeTime", 0)) - int(time.time()))
     session.setStatus(
         "{}: queued {} upgrades | all done {}".format(
@@ -1101,29 +1477,29 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, ci
         )
     )
     info = "\nUpgrade building\n"
-    building_log_name = plans[0]["building"]["name"] if len(plans) == 1 else "Multiple buildings"
+    building_log_name = targets[0]["name"] if len(targets) == 1 else "Multiple buildings"
     info = info + "City: {}\nBuilding: {}".format(city["name"], building_log_name)
     setInfoSignal(session, info)
-    for plan in plans:
-        if plan["building"]["upgradeTo"] < plan["requested"]:
+    for target, summary in zip(targets, plan["targets"]):
+        if summary["upgradeTo"] < summary["requested"]:
             sendToBot(session, "{}: {} can only be expanded up to level {}".format(
-                city["name"], plan["building"]["name"], plan["building"]["upgradeTo"]))
+                city["name"], target["name"], summary["upgradeTo"]))
 
-    # the resources each upgrade lacks, from the cities chosen for it
+    # the resources each building lacks, from the cities chosen for it
     threads = []
-    for wanted, plan in zip(buildings, plans):
-        shipping = wanted.get("transport") or transport
-        if not shipping or sum(plan["missing"]) == 0:
+    for target, summary in zip(targets, plan["targets"]):
+        shipping = target["transport"] or transport
+        if not shipping or sum(summary["missing"]) == 0:
             continue
         origins = {}
         for i, key in enumerate(RESOURCE_KEYS):
-            if plan["missing"][i] > 0 and shipping["origins"].get(key):
+            if summary["missing"][i] > 0 and shipping["origins"].get(key):
                 origins[i] = [getCityById(session, origin) for origin in shipping["origins"][key]]
         if not origins:
             continue
         t = threading.Thread(
             target=sendResourcesNeeded,
-            args=(session, str(city_id), origins, plan["missing"], shipping.get("useFreighters", False),
+            args=(session, str(city_id), origins, summary["missing"], shipping.get("useFreighters", False),
                   shipping.get("useRounding", True)),
         )
         t.start()
@@ -1131,8 +1507,29 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, ci
 
     try:
         if expand:
-            for plan in plans:
-                expandBuilding(session, str(city_id), plan["building"], len(threads) > 0, construction_queue)
+            failed = set()
+            for n, run in enumerate(step_runs(plan["steps"])):
+                if run["target"] in failed:
+                    continue
+                target = targets[run["target"]]
+                waiting = len(threads) > 0
+                delay = n == 0
+                if target["new"] and run["from"] == 1:
+                    if not build_new(session, str(city_id), target, waiting, construction_queue, delay):
+                        failed.add(run["target"])
+                        continue
+                    delay = False
+                    if run["upgradeTo"] == 1:
+                        continue
+                current = getCity(session.get(city_url + str(city_id)))
+                building = dict(current["position"][target["position"]], upgradeTo=run["upgradeTo"])
+                if building["building"] == "empty" or (building["building"] != target["building"] and not building["isBusy"]):
+                    sendToBot(session, "{}: position {:d} holds {} instead of {}".format(
+                        current["name"], target["position"], building["name"], target["name"]))
+                    failed.add(run["target"])
+                    continue
+                if not expandBuilding(session, str(city_id), building, waiting, construction_queue, delay):
+                    failed.add(run["target"])
         else:
             for t in threads:
                 t.join()
@@ -1141,16 +1538,113 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, ci
         sendToBot(session, msg)
 
 
-def _printUpgradeSummary(building, current_level, final_level, resourcesNeeded):
-    print("\nMaterials needed for {} (lv {:d} -> {:d}):".format(building["name"], current_level, final_level))
+def _printUpgradeSummary(target, final_level, resourcesNeeded, times):
+    print("\nMaterials needed for {} ({}lv {:d} -> {:d}):".format(
+        target["name"], "new, " if target["new"] else "", target["level"], final_level))
     for i, name in enumerate(materials_names):
         amount = resourcesNeeded[i]
         if amount == 0:
             continue
         print("- {}: {}".format(name, addThousandSeparator(max(0, amount))))
-    if building.get("constructionTimes"):
-        print("Construction time: {}".format(daysHoursMinutes(building["constructionTime"])))
+    if times:
+        print("Construction time: {}".format(daysHoursMinutes(sum(times))))
     print("")
+
+
+def _choose_new_building(session, city, place, chosen):
+    """Asks which building to build in an empty place; None skips it"""
+    options, _ = ground_options(session, city, place["position"])
+    if not options:
+        print("Nothing can be built at position {:d}.".format(place["position"]))
+        enter()
+        return None
+    banner()
+    print("Position {:d} ({}): what building do you want to build?\n".format(place["position"], place["type"]))
+    for i, option in enumerate(options, start=1):
+        color = bcolors.GREEN if option["canAfford"] else bcolors.RED
+        repeated = " (already chosen)" if option["building"] in chosen else ""
+        print("({:d}) {}{}{}{}".format(i, color, option["name"], bcolors.ENDC, repeated))
+    print(
+        "\n{}Green{} = can afford level 1 | {}Red{} = insufficient resources | (0) Skip".format(
+            bcolors.GREEN, bcolors.ENDC, bcolors.RED, bcolors.ENDC
+        )
+    )
+    selected = read(min=0, max=len(options))
+    if selected == 0:
+        return None
+    return options[selected - 1]
+
+
+def choose_places(session, cityId):
+    """Asks which places to build or expand and up to which level
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    cityId : int
+
+    Returns
+    -------
+    (city, targets) : tuple
+        targets as resolve_targets returns them; None if the user exits
+    """
+    html = session.get(city_url + cityId)
+    city = getCity(html)
+
+    banner()
+    print("Which places do you want to build or expand? Separate numbers with commas (7, 1, 3, 5, ...)\n")
+    print("(Enter)\texit")
+    for place in city["position"]:
+        if place["building"] == "empty":
+            print("({:d})\t\t{}empty ({}){}".format(place["position"], bcolors.STONE, place.get("type", "?"), bcolors.ENDC))
+            continue
+        level = place["level"]
+        if place["isMaxLevel"] is True:
+            color = bcolors.BLACK
+        elif place["canUpgrade"] is True:
+            color = bcolors.GREEN
+        else:
+            color = bcolors.RED
+        level = " " + str(level) if level < 10 else str(level)
+        if place["isBusy"]:
+            level = level + "+"
+        print("({:d})\tlv:{}\t{}{}{}".format(place["position"], level, color, place["name"], bcolors.ENDC))
+
+    selected = [text.strip() for text in str(read(empty=True)).split(",")]
+    selected = [int(text) for text in selected if text.isdigit() and int(text) < len(city["position"])]
+    if not selected:
+        return city, None
+
+    targets = []
+    for position in selected:
+        if any(target["position"] == position for target in targets):
+            continue
+        place = city["position"][position]
+        if place["building"] == "empty":
+            option = _choose_new_building(session, city, place, [t["building"] for t in targets if t["new"]])
+            if option is None:
+                continue
+            target = {"position": position, "building": option["building"], "name": option["name"], "new": True,
+                      "level": 0, "buildingId": option["buildingId"], "costs": option["costs"],
+                      "canAfford": option["canAfford"]}
+            banner()
+            print("building:{} (new, position {:d})".format(option["name"], position))
+            final_level = read(min=1, msg="build up to level:")
+        else:
+            current_level = int(place["level"])
+            # if the building is being expanded, add 1 level
+            if place["isBusy"]:
+                current_level += 1
+            target = {"position": position, "building": place["building"], "name": place["name"], "new": False,
+                      "level": current_level}
+            banner()
+            print("building:{}".format(place["name"]))
+            print("current level:{}".format(current_level))
+            final_level = read(min=current_level, msg="increase to level:")
+        if final_level <= target["level"]:
+            continue
+        target.update(upgradeTo=final_level, item=len(targets), transport=None)
+        targets.append(target)
+    return city, targets
 
 
 @configurator
@@ -1164,11 +1658,11 @@ def constructionList(session, event, stdin_fd, predetermined_input):
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
     banner()
-    print("In which city do you want to expand buildings?")
+    print("In which city do you want to build or expand buildings?")
     city = chooseCity(session)
     cityId = city["id"]
-    buildings = getBuildingsToExpand(session, cityId)
-    if buildings is None or len(buildings) == 0:
+    city, targets = choose_places(session, cityId)
+    if not targets:
         return None
 
     chronos_level, time_reduction = getChronosForgeReduction(session, city)
@@ -1178,44 +1672,13 @@ def constructionList(session, event, stdin_fd, predetermined_input):
     elif chronos_level > 0:
         print("\nChronoforge lv {:d}: construction times -{:.3f}%".format(chronos_level, time_reduction * 100))
 
-    #simulated resources
-    simulated_resources = list(city["availableResources"])
-    simulated_reducers = getCostsReducers(city)
-
-    for b in city["position"]:
-        if b["name"] != "empty" and b.get("isBusy", False):
-            if b["building"] == "carpentering":
-                simulated_reducers[0] = min(50, simulated_reducers[0] + 1)
-            elif b["building"] == "vineyard":
-                simulated_reducers[1] = min(50, simulated_reducers[1] + 1)
-            elif b["building"] == "architect":
-                simulated_reducers[2] = min(50, simulated_reducers[2] + 1)
-            elif b["building"] == "optician":
-                simulated_reducers[3] = min(50, simulated_reducers[3] + 1)
-            elif b["building"] == "fireworker":
-                simulated_reducers[4] = min(50, simulated_reducers[4] + 1)
-
-    # NewList - Only Accepted
-    confirmed_buildings = []
-    shipments = []
-    expand_overall = True
-
-    # Sequentially upgrade each building
-    for building in buildings:
-        current_level = building["level"]
-        if building["isBusy"]:
-            current_level += 1
-        final_level = building["upgradeTo"]
-
-        current_reducers = list(simulated_reducers)
-
-        # calculate the resources that are needed
-        resourcesNeeded = getResourcesNeeded(
-            session, city, building, current_level, final_level, current_reducers, time_reduction
-        )
-
-        levels_available = building["levelsAvailable"]
-        if levels_available < final_level - current_level:
+    # the help table ends at the building's last level
+    cache = {}
+    checked = []
+    for target in targets:
+        summary = plan_steps(session, city, [target], "priority", time_reduction, cache)["targets"][0]
+        levels_available = summary["upgradeTo"] - target["level"]
+        if levels_available < target["upgradeTo"] - target["level"]:
             print(
                 "This building only allows you to expand {:d} more levels".format(
                     levels_available
@@ -1223,31 +1686,46 @@ def constructionList(session, event, stdin_fd, predetermined_input):
             )
             msg = "Expand {:d} levels? [Y/n]:".format(levels_available)
             rta = read(msg=msg, values=["Y", "y", "N", "n", ""])
-            if rta.lower() == "n":
-                print(f"\nSkipping {building['name']}.\n")
+            if rta.lower() == "n" or levels_available == 0:
+                print(f"\nSkipping {target['name']}.\n")
                 continue
             # the task would otherwise try the levels the building does not have
-            final_level = current_level + levels_available
-            building["upgradeTo"] = final_level
+            target["upgradeTo"] = summary["upgradeTo"]
+        checked.append(target)
+    targets = checked
+    if not targets:
+        return None
 
-        if -1 in resourcesNeeded:
-            return None
+    order = "priority"
+    if len(targets) > 1:
+        print("\nIn which order do you want to build the levels?")
+        print("(1) In the order of the list (default)")
+        print("(2) Shortest construction time first")
+        print("(3) Lowest resource cost first (all resources count the same)")
+        selected_order = read(min=1, max=3, digit=True, empty=True)
+        order = ORDERS[int(selected_order or 1) - 1]
 
-        missing = [0] * len(materials_names)
-        for i in range(len(materials_names)):
-            if simulated_resources[i] < resourcesNeeded[i]:
-                missing[i] = resourcesNeeded[i] - simulated_resources[i]
+    confirmed_buildings = []
+    expand_overall = True
+
+    for i, target in enumerate(targets):
+        # what this building costs and lacks, as if the ones not asked yet are kept too
+        plan = plan_steps(session, city, confirmed_buildings + targets[i:], order, time_reduction, cache)
+        summary = plan["targets"][len(confirmed_buildings)]
+        resourcesNeeded = summary["costs"]
+        missing = summary["missing"]
+        final_level = summary["upgradeTo"]
 
         # show missing resources to the user
         if sum(missing) > 0:
-            _printUpgradeSummary(building, current_level, final_level, resourcesNeeded)
+            _printUpgradeSummary(target, final_level, resourcesNeeded, summary["times"])
 
             print("Missing:")
-            for i in range(len(materials_names)):
-                if missing[i] <= 0:
+            for r in range(len(materials_names)):
+                if missing[r] <= 0:
                     continue
-                name = materials_names[i].lower()
-                print("{} of {}".format(addThousandSeparator(missing[i]), name))
+                name = materials_names[r].lower()
+                print("{} of {}".format(addThousandSeparator(missing[r]), name))
             print("")
 
             # if the user wants, send the resources from the selected cities
@@ -1257,7 +1735,7 @@ def constructionList(session, event, stdin_fd, predetermined_input):
                 print("Proceed anyway? [Y/n]")
                 rta = read(values=["y", "Y", "n", "N", ""])
                 if rta.lower() == "n":
-                    print(f"\nSkipping {building['name']} due to user cancellation.\n")
+                    print(f"\nSkipping {target['name']} due to user cancellation.\n")
                     continue  # If it cancels, we skip it and it is NOT added to confirm_buildings
             else:
                 print("What type of ships do you want to use? (Default: Trade ships)")
@@ -1275,18 +1753,12 @@ def constructionList(session, event, stdin_fd, predetermined_input):
                 rta_round = read(values=["y", "Y", "n", "N", ""])
                 useRounding = rta_round.lower() != "n"
                 origins, current_expand = sendResourcesMenu(session, cityId, missing)
-                
+
                 if not current_expand:
                     expand_overall = False
-                
+
                 if origins:
-                    shipments.append({
-                        "origins": origins,
-                        "missing": missing,
-                        "useFreighters": useFreighters,
-                        "useRounding": useRounding
-                    })
-                    building["transport"] = {
+                    target["transport"] = {
                         "origins": {
                             RESOURCE_KEYS[int(resource)]: [str(origin["id"]) for origin in cities]
                             for resource, cities in origins.items()
@@ -1295,37 +1767,26 @@ def constructionList(session, event, stdin_fd, predetermined_input):
                         "useRounding": useRounding,
                     }
         else:
-            _printUpgradeSummary(building, current_level, final_level, resourcesNeeded)
+            _printUpgradeSummary(target, final_level, resourcesNeeded, summary["times"])
 
             print("You have enough materials")
             print("Proceed? [Y/n]")
             rta = read(values=["y", "Y", "n", "N", ""])
             if rta.lower() == "n":
-                print(f"\nSkipping {building['name']} due to user cancellation.\n")
+                print(f"\nSkipping {target['name']} due to user cancellation.\n")
                 continue  # If it cancels, we skip it and it is NOT added to confirm_buildings
 
-        # Save the approved building and deduct it from the simulator
-        confirmed_buildings.append(building)
-        simulated_reducers = current_reducers
-
-        for i in range(len(materials_names)):
-            if simulated_resources[i] < resourcesNeeded[i]:
-                simulated_resources[i] = 0
-            else:
-                simulated_resources[i] -= resourcesNeeded[i]
-
-    # Replace list
-    buildings = confirmed_buildings
-
-    total_time = sum(building["constructionTime"] for building in buildings)
-    active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
-    total_time += max(0, active_time)
-    if buildings:
-        print("\nTotal construction time: {}".format(daysHoursMinutes(total_time)))
+        confirmed_buildings.append(target)
 
     # every shipment belongs to a confirmed building: without buildings there is nothing to do
-    if not buildings:
+    if not confirmed_buildings:
         return None
+
+    plan = plan_steps(session, city, confirmed_buildings, order, time_reduction, cache)
+    total_time = sum(step["time"] or 0 for step in plan["steps"])
+    active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
+    total_time += max(0, active_time)
+    print("\nTotal construction time: {}".format(daysHoursMinutes(total_time)))
 
     # the task works out the costs, what is missing and the times again when it starts: the
     # config keeps the buildings, their levels and where their resources come from
@@ -1333,10 +1794,11 @@ def constructionList(session, event, stdin_fd, predetermined_input):
         "session": session,
         "city_id": str(cityId),
         "buildings": [
-            dict({"position": building["position"], "upgradeTo": building["upgradeTo"]},
-                 **({"transport": building["transport"]} if building.get("transport") else {}))
-            for building in buildings
+            dict({"position": target["position"], "building": target["building"], "upgradeTo": target["upgradeTo"]},
+                 **({"transport": target["transport"]} if target.get("transport") else {}))
+            for target in confirmed_buildings
         ],
         "transport": None,
         "expand": expand_overall,
+        "order": order,
     }
