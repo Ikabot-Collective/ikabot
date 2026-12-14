@@ -382,7 +382,7 @@ Do not start two construction tasks for the same city: the city builds one thing
 
 ### Status and saved config
 
-Status: `Alpha: queued 9 upgrades | all done Nov 28 03:10` when it starts, then `Alpha: Warehouse -> level 11 , ends Nov 27 21:40 , all done Nov 28 03:10` for each level, and `Alpha: Museum at position 7 waits for resources` while a new building waits for its shipment.
+Status: `Alpha: queued 9 upgrades | all done Nov 28 03:10` when it starts, then `Alpha: Warehouse -> level 11, ends Nov 27 21:40, all done Nov 28 03:10` for each level, and `Alpha: Museum at position 7 waits for resources` while a new building waits for its shipment.
 
 The config the task keeps (and that [Saving the config of a running task](Command-Line-Tasks#saving-the-config-of-a-running-task) exports) has the position and the technical name of every building, and only what was left to build when it started. Relaunched later, it goes on from the levels the city has then:
 

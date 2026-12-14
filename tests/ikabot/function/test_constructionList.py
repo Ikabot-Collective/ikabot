@@ -234,7 +234,7 @@ class TestConstructionSpeedupOptIn(unittest.TestCase):
                 self.assertEqual(speedup.call_count, expected_calls)
                 wait.assert_called_once_with(expected_wait)
                 self.assertTrue(session.setStatus.call_args_list[0].args[0].endswith(
-                    " , ends {} , all done {}".format(
+                    ", ends {}, all done {}".format(
                         construction._formatEndTime(1000 + remaining),
                         construction._formatEndTime(1000 + total),
                     )
