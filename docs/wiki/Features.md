@@ -20,8 +20,7 @@ Ikabot provides educational examples for account maintenance, city management, r
 | Feature | Description |
 |---|---|
 | Account status | Shows city information such as buildings, resources, wine duration, and other account data. |
-| Construction list | Plans building upgrades and can move resources automatically from selected cities when needed. |
-| Construct building | Builds or upgrades a selected building. |
+| Construction list | Builds new buildings in empty places and expands buildings up to the chosen levels, in the order of the list or the shortest or cheapest levels first, and can move resources automatically from selected cities when needed. |
 | Send resources | Sends resources from one city to another, including repeated trips when needed. |
 | Distribute resources | Distributes resources between cities, either evenly or from producer cities to non-producer cities. |
 | Consolidate resources | Moves excess resources from selected source cities into a destination city while keeping configured limits. |

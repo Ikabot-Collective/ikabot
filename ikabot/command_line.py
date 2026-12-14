@@ -19,7 +19,6 @@ from ikabot.function.autoBarbarians import autoBarbarians
 from ikabot.function.autoPirate import autoPirate
 from ikabot.function.buyResources import buyResources
 from ikabot.function.checkForUpdate import checkForUpdate
-from ikabot.function.constructBuilding import constructBuilding
 from ikabot.function.constructionList import constructionList
 from ikabot.function.decaptchaConf import decaptchaConf
 from ikabot.function.distributeResources import distributeResources
@@ -154,7 +153,7 @@ def menu(session, checkUpdate=True):
          1204: viewArmy,
          1205: trainSpies,
         13: shipMovements,
-        14: constructBuilding,
+        14: constructionList,
         15: update,
         16: webServer,
         17: autoPirate,
