@@ -6,6 +6,11 @@ import logging
 import logging.handlers
 import os
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 from ikabot.config import LOGS_DIRECTORY_FILE, DEFAULT_LOG_LEVEL
 
 UNKNOWN_PLAYER = "unknown"
@@ -28,8 +33,60 @@ class IkabotLogger(logging.Logger):
         super().__init__(*args, **kwargs)
 logging.setLoggerClass(IkabotLogger)    
 
+class SharedRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler for a log file that several ikabot processes write at once.
+
+    Each process has its own handler. When one of them rotates the file, the others still
+    hold the old file, now renamed or deleted, and a task forked from the menu inherits the
+    menu's handle. A plain RotatingFileHandler measures that old file, so every one of those
+    processes rotates again on its next record: the log is rotated each time a task starts
+    and the oldest file is lost every time. This handler first moves to the file currently
+    at the log path, and only rotates when that file is the one that is full. Where the
+    system allows it, a lock file keeps two processes from rotating at the same time.
+    """
+
+    _lockFile = None
+    _lockPid = None
+
+    def emit(self, record):
+        lock = self._processLock()
+        if lock is None:
+            return super().emit(record)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            return super().emit(record)
+        try:
+            super().emit(record)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _processLock(self):
+        if fcntl is None:
+            return None
+        # a forked task shares its parent's lock file, and so its lock: it opens its own
+        if self._lockPid != os.getpid():
+            try:
+                self._lockFile = open(self.baseFilename + ".lock", "a")
+            except OSError:
+                self._lockFile = None
+            self._lockPid = os.getpid()
+        return self._lockFile
+
+    def shouldRollover(self, record):
+        if self.stream is not None and not self._writesCurrentFile():
+            self.stream.close()
+            self.stream = None  # the parent class opens the file at the log path again
+        return super().shouldRollover(record)
+
+    def _writesCurrentFile(self):
+        try:
+            return os.path.samestat(os.fstat(self.stream.fileno()), os.stat(self.baseFilename))
+        except OSError:
+            return False
+
 # Create custom file logger
-rotatingFileHandler = logging.handlers.RotatingFileHandler(
+rotatingFileHandler = SharedRotatingFileHandler(
                 filename=LOGS_DIRECTORY_FILE,
                 encoding="utf-8",
                 maxBytes=10 * 1024 * 1024, #max logfile size is 10 MB
