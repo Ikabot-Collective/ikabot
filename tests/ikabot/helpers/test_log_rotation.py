@@ -84,7 +84,9 @@ def _write_lines(path, name, count):
 
 
 def test_several_processes_writing_at_once_lose_no_line(log_path):
-    processes = [multiprocessing.Process(target=_write_lines, args=(log_path, "p%d" % n, 150)) for n in range(4)]
+    # spawn leaves no forkserver behind: one started here would keep this test's environment for later tests
+    context = multiprocessing.get_context("spawn")
+    processes = [context.Process(target=_write_lines, args=(log_path, "p%d" % n, 150)) for n in range(4)]
     for process in processes:
         process.start()
     for process in processes:
