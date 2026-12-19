@@ -130,14 +130,13 @@ def executeRoutes(session, routes, useFreighters=False):
         else:
             storageCapacityInShips = ships_available * freighter_capacity
 
-        html = session.get(city_url + str(origin_city["id"]))
-        origin_city = getCity(html)
         html = session.get(city_url + str(destination_city_id))
-        destination_city = getCity(html)
-        pending[0] = (origin_city, destination_city, island_id, toSend)
-        foreign = str(destination_city["id"]) != str(destination_city_id)
+        fetched_destination = getCity(html)
+        foreign = str(fetched_destination["id"]) != str(destination_city_id)
         if foreign is False:
+            destination_city = fetched_destination
             storageCapacityInCity = destination_city["freeSpaceForResources"]
+        pending[0] = (origin_city, destination_city, island_id, toSend)
 
         send = []
         for i in range(len(toSend)):
