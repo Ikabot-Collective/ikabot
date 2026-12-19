@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.activateMiracle import do_it, prepare_activateMiracle, wonder_type
 
@@ -34,57 +34,57 @@ class TestWonderType(unittest.TestCase):
                     wonder_type(value)
 
 
-@patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", return_value=[HERMES, FORGE])
-class TestPrepareActivateMiracle(unittest.TestCase):
-    def test_keeps_only_the_wonder_type_and_the_iterations(self, _mock):
-        self.assertEqual(prepare_activateMiracle(MagicMock(), wonder="hermes", iterations="3"), {"wonder": "5", "iterations": 3})
-        self.assertEqual(prepare_activateMiracle(MagicMock(), wonder=1), {"wonder": "1", "iterations": 1})
+@patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[HERMES, FORGE])
+class TestPrepareActivateMiracle(unittest.IsolatedAsyncioTestCase):
+    async def test_keeps_only_the_wonder_type_and_the_iterations(self, _mock):
+        self.assertEqual(await prepare_activateMiracle(MagicMock(), wonder="hermes", iterations="3"), {"wonder": "5", "iterations": 3})
+        self.assertEqual(await prepare_activateMiracle(MagicMock(), wonder=1), {"wonder": "1", "iterations": 1})
 
-    def test_accepts_a_config_saved_by_an_older_menu(self, _mock):
-        self.assertEqual(prepare_activateMiracle(MagicMock(), island=HERMES, iterations=2), {"wonder": "5", "iterations": 2})
+    async def test_accepts_a_config_saved_by_an_older_menu(self, _mock):
+        self.assertEqual(await prepare_activateMiracle(MagicMock(), island=HERMES, iterations=2), {"wonder": "5", "iterations": 2})
 
-    def test_rejects_bad_values(self, _mock):
+    async def test_rejects_bad_values(self, _mock):
         with self.assertRaisesRegex(ValueError, "wonder is needed"):
-            prepare_activateMiracle(MagicMock())
+            await prepare_activateMiracle(MagicMock())
         with self.assertRaisesRegex(ValueError, "iterations must be at least 1, got 0"):
-            prepare_activateMiracle(MagicMock(), wonder=5, iterations=0)
+            await prepare_activateMiracle(MagicMock(), wonder=5, iterations=0)
 
-    def test_the_wonder_must_be_on_an_island_with_one_of_your_temples(self, _mock):
+    async def test_the_wonder_must_be_on_an_island_with_one_of_your_temples(self, _mock):
         with self.assertRaisesRegex(
             ValueError,
             "none of your cities with a temple is on an island with the ares wonder. "
             "Your wonders: hermes = Temple of Hermes \\(level 3\\), hephaistos = Hephaistos' Forge \\(level 2\\)",
         ):
-            prepare_activateMiracle(MagicMock(), wonder="ares")
+            await prepare_activateMiracle(MagicMock(), wonder="ares")
 
-    def test_without_temples(self, mock_available):
+    async def test_without_temples(self, mock_available):
         mock_available.return_value = []
         with self.assertRaisesRegex(ValueError, "None of your cities has a temple"):
-            prepare_activateMiracle(MagicMock(), wonder=5)
+            await prepare_activateMiracle(MagicMock(), wonder=5)
 
 
 @patch("ikabot.function.activateMiracle.setInfoSignal")
-@patch("ikabot.function.activateMiracle.sendToBot")
-@patch("ikabot.function.activateMiracle.sendToBotDebug")
-@patch("ikabot.function.activateMiracle.refresh_best_city")
-@patch("ikabot.function.activateMiracle.wait_for_miracle")
-@patch("ikabot.function.activateMiracle.activateMiracleHttpCall", return_value=[None, [None, ["ok"]]])
-@patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", return_value=[HERMES, FORGE])
-class TestActivateMiracleTask(unittest.TestCase):
-    def test_finds_the_island_and_activates_it_each_time(self, _available, mock_activate, mock_wait, _refresh, _debug, _bot, _info):
+@patch("ikabot.function.activateMiracle.sendToBot", new_callable=AsyncMock)
+@patch("ikabot.function.activateMiracle.sendToBotDebug", new_callable=AsyncMock)
+@patch("ikabot.function.activateMiracle.refresh_best_city", new_callable=AsyncMock)
+@patch("ikabot.function.activateMiracle.wait_for_miracle", new_callable=AsyncMock)
+@patch("ikabot.function.activateMiracle.activateMiracleHttpCall", new_callable=AsyncMock, return_value=[None, [None, ["ok"]]])
+@patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[HERMES, FORGE])
+class TestActivateMiracleTask(unittest.IsolatedAsyncioTestCase):
+    async def test_finds_the_island_and_activates_it_each_time(self, _available, mock_activate, mock_wait, _refresh, _debug, _bot, _info):
         session = MagicMock()
-        do_it.__wrapped__(session, wonder="5", iterations=2)
+        await do_it.__wrapped__(session, wonder="5", iterations=2)
         self.assertEqual(mock_activate.call_count, 2)
         self.assertEqual(mock_activate.call_args.args[1]["ciudad"]["id"], "111")
 
-    def test_a_config_saved_by_an_older_menu(self, _available, mock_activate, *_mocks):
-        do_it.__wrapped__(MagicMock(), island=FORGE, iterations=1)
+    async def test_a_config_saved_by_an_older_menu(self, _available, mock_activate, *_mocks):
+        await do_it.__wrapped__(MagicMock(), island=FORGE, iterations=1)
         self.assertEqual(mock_activate.call_args.args[1]["wonder"], "1")
 
-    def test_reports_a_wonder_that_is_no_longer_reachable(self, mock_available, mock_activate, mock_wait, _refresh, _debug, mock_bot, _info):
+    async def test_reports_a_wonder_that_is_no_longer_reachable(self, mock_available, mock_activate, mock_wait, _refresh, _debug, mock_bot, _info):
         mock_available.return_value = [FORGE]
         session = MagicMock()
-        do_it.__wrapped__(session, wonder="5", iterations=1)
+        await do_it.__wrapped__(session, wonder="5", iterations=1)
         mock_activate.assert_not_called()
         mock_wait.assert_not_called()
         mock_bot.assert_called_once()

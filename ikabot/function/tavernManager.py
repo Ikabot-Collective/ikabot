@@ -24,7 +24,7 @@ class TavernManager:
         self.notification_mode = notification_mode
         self._cache = {}
 
-    def _get_tavern_data(self, city, tavern, force_refresh=False):
+    async def _get_tavern_data(self, city, tavern, force_refresh=False):
         city_id = city['id']
         if not force_refresh and city_id in self._cache:
             return self._cache[city_id]
@@ -38,7 +38,7 @@ class TavernManager:
             'currentCityId': city_id,
             'ajax': '1',
         }
-        tavern_response = self.session.post(params=tavern_params)
+        tavern_response = await self.session.post(params=tavern_params)
 
         try:
             response_data = json.loads(tavern_response)
@@ -90,7 +90,7 @@ class TavernManager:
     def _wine_at_level(self, consumption_values, level):
         return next((w for l, w in consumption_values if l == level), 0)
 
-    def _apply_level(self, city, tavern, target_level, tavern_data):
+    async def _apply_level(self, city, tavern, target_level, tavern_data):
         params = {
             'action': 'CityScreen',
             'function': 'assignWinePerTick',
@@ -103,10 +103,10 @@ class TavernManager:
             'actionRequest': tavern_data['action_code'],
             'ajax': '1',
         }
-        self.session.post(params=params)
+        await self.session.post(params=params)
         self._cache.pop(city['id'], None)
 
-    def _get_town_hall_data(self, city_id, city_data):
+    async def _get_town_hall_data(self, city_id, city_data):
         town_hall_position = next(
             (b['position'] for b in city_data['position'] if b['building'] == 'townHall'),
             None
@@ -122,7 +122,7 @@ class TavernManager:
             'currentCityId': city_id,
             'ajax': '1',
         }
-        th_response = self.session.post(params=th_params)
+        th_response = await self.session.post(params=th_params)
 
         try:
             th_data = json.loads(th_response)
@@ -198,7 +198,7 @@ class TavernManager:
         except ValueError:
             return 0.0
 
-    def _optimize_for_satisfaction(self, city, tavern, tavern_data, current_satisfaction):
+    async def _optimize_for_satisfaction(self, city, tavern, tavern_data, current_satisfaction):
         sat_per_wine = tavern_data['sat_per_wine']
         current_level = tavern_data['current_level']
         consumption_values = tavern_data['consumption_values']
@@ -223,17 +223,17 @@ class TavernManager:
 
         current_wine = self._wine_at_level(consumption_values, current_level)
         new_wine = self._wine_at_level(consumption_values, optimal_level)
-        self._apply_level(city, tavern, optimal_level, tavern_data)
+        await self._apply_level(city, tavern, optimal_level, tavern_data)
         return f"L{current_level}({current_wine}/h)→L{optimal_level}({new_wine}/h)"
 
-    def process_equilibrium(self, cities_ids, cities):
+    async def process_equilibrium(self, cities_ids, cities):
         self._cache.clear()
         results = []
 
         for i, city_id in enumerate(cities_ids):
             # space out the cities, as modifyProduction does, instead of hitting the server back to back
             if i > 0:
-                wait(3, 4)
+                await wait(3, 4)
             city = cities[city_id]
             result = {
                 'name': city['name'],
@@ -244,7 +244,7 @@ class TavernManager:
             }
 
             try:
-                html = self.session.get(city_url + str(city_id))
+                html = await self.session.get(city_url + str(city_id))
                 city_data = getCity(html)
 
                 tavern = next(
@@ -257,7 +257,7 @@ class TavernManager:
                     results.append(result)
                     continue
 
-                th_data = self._get_town_hall_data(city_id, city_data)
+                th_data = await self._get_town_hall_data(city_id, city_data)
                 if not th_data:
                     result.update({'status': 'SKIP', 'note': 'Could not load town hall'})
                     results.append(result)
@@ -271,7 +271,7 @@ class TavernManager:
                     continue
                 result['pop'] = f"{current_pop}/{max_pop}"
 
-                tavern_data = self._get_tavern_data(city, tavern)
+                tavern_data = await self._get_tavern_data(city, tavern)
                 if not tavern_data or not tavern_data['action_code']:
                     result.update({'status': 'SKIP', 'note': 'Could not load tavern data'})
                     results.append(result)
@@ -287,7 +287,7 @@ class TavernManager:
                     else:
                         current_wine = self._wine_at_level(consumption_values, current_level)
                         new_wine = self._wine_at_level(consumption_values, max_level)
-                        self._apply_level(city, tavern, max_level, tavern_data)
+                        await self._apply_level(city, tavern, max_level, tavern_data)
                         result.update({
                             'status': 'CHANGED',
                             'note': f"L{current_level}({current_wine}/h)→L{max_level}({new_wine}/h) [MAX]",
@@ -317,7 +317,7 @@ class TavernManager:
                     results.append(result)
                     continue
 
-                change = self._optimize_for_satisfaction(city, tavern, tavern_data, total_satisfaction)
+                change = await self._optimize_for_satisfaction(city, tavern, tavern_data, total_satisfaction)
                 if change:
                     result.update({'status': 'CHANGED', 'note': change})
                 else:
@@ -326,7 +326,7 @@ class TavernManager:
             except Exception as e:
                 result.update({'status': 'ERROR', 'note': str(e)})
                 if self.notification_mode in (1, 2):
-                    sendToBot(self.session, f"❌ Tavern Equilibrium Error\n{city['name']}: {str(e)}")
+                    await sendToBot(self.session, f"❌ Tavern Equilibrium Error\n{city['name']}: {str(e)}")
 
             results.append(result)
 
@@ -335,14 +335,14 @@ class TavernManager:
             msg = "🍷 Tavern Equilibrium Changes\n\n"
             for r in changes:
                 msg += f"📍 {r['name']}: {r['note']}\n"
-            sendToBot(self.session, msg)
+            await sendToBot(self.session, msg)
 
         return results
 
-    def set_tavern_simple(self, city, percentage):
+    async def set_tavern_simple(self, city, percentage):
         city_id = city['id']
 
-        html = self.session.get(city_url + str(city_id))
+        html = await self.session.get(city_url + str(city_id))
         city_data = getCity(html)
 
         tavern = next(
@@ -354,7 +354,7 @@ class TavernManager:
             print(f"  {city['name']}: No tavern")
             return False
 
-        tavern_data = self._get_tavern_data(city, tavern, force_refresh=True)
+        tavern_data = await self._get_tavern_data(city, tavern, force_refresh=True)
         if not tavern_data or not tavern_data['action_code']:
             print(f"  {city['name']}: Could not load tavern data")
             return False
@@ -375,7 +375,7 @@ class TavernManager:
             print(f"  {city['name']}: already at L{current_level}({current_wine}/h)")
             return True
             
-        self._apply_level(city, tavern, target_level, tavern_data)
+        await self._apply_level(city, tavern, target_level, tavern_data)
         print(f"  {city['name']}: L{current_level}({current_wine}/h) → L{target_level}({new_wine}/h) ({percentage}%)")
         return True
 
@@ -420,7 +420,7 @@ from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asInt, requireOwnCity
 
 
-def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
+async def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
     """Checks the config of a tavernManager task (equilibrium mode) started from the CLI
     Parameters
     ----------
@@ -443,7 +443,7 @@ def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None, noti
     if cities_ids is not None:
         if not isinstance(cities_ids, (list, tuple)) or not cities_ids:
             raise ValueError("cities_ids must be a non-empty list of city ids or null, got {!r}".format(cities_ids))
-        cities_ids = list(dict.fromkeys(requireOwnCity(session, city_id, "cities_ids") for city_id in cities_ids))
+        cities_ids = list(dict.fromkeys([await requireOwnCity(session, city_id, "cities_ids") for city_id in cities_ids]))
     return {
         "run_hours": asInt(run_hours, "run_hours", minimum=0, maximum=24),
         "cities_ids": cities_ids,
@@ -452,7 +452,7 @@ def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None, noti
 
 
 @task("tavernManager", prepare=prepare_tavernManager)
-def do_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
+async def do_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
     """
     Parameters
     ----------
@@ -468,19 +468,19 @@ def do_tavernManager(session, run_hours, cities_ids=None, cities=None, notificat
         False when the configurator already ran the first check
     """
     mgr = TavernManager(session, notification_mode)
-    def run_check():
+    async def run_check():
         if cities is not None and cities_ids is not None:
-            return mgr.process_equilibrium(cities_ids, cities)
-        own_ids, own_cities = getIdsOfCities(session)
+            return await mgr.process_equilibrium(cities_ids, cities)
+        own_ids, own_cities = await getIdsOfCities(session)
         ids = [city_id for city_id in (cities_ids if cities_ids is not None else own_ids) if city_id in own_cities]
-        return mgr.process_equilibrium(ids, own_cities)
+        return await mgr.process_equilibrium(ids, own_cities)
 
     which = "{} cities".format(len(cities_ids)) if cities_ids is not None else "all cities"
     info = f"\nTavern Equilibrium: {which}, every {run_hours}h\n"
     setInfoSignal(session, info)
 
     if check_now:
-        run_check()
+        await run_check()
         if run_hours == 0:
             session.setStatus(f"Equilibrium check @{getDateTime()}")
             return
@@ -489,8 +489,8 @@ def do_tavernManager(session, run_hours, cities_ids=None, cities=None, notificat
         return
 
     while True:
-        wait(run_hours * 3600)
-        run_check()
+        await wait(run_hours * 3600)
+        await run_check()
         session.setStatus(checked_status(run_hours))
 
 
@@ -499,7 +499,7 @@ def checked_status(run_hours):
 
 
 @configurator
-def tavernManager(session, event, stdin_fd, predetermined_input):
+async def tavernManager(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -529,13 +529,13 @@ def tavernManager(session, event, stdin_fd, predetermined_input):
     print()
 
     if mode == 1:
-        _run_set_mode(session)
+        await _run_set_mode(session)
         return None
     else:
-        return _run_equilibrium_mode(session)
+        return await _run_equilibrium_mode(session)
 
 
-def _run_set_mode(session):
+async def _run_set_mode(session):
     print("=" * 60)
     print("SET TAVERN LEVELS")
     print("=" * 60)
@@ -554,9 +554,9 @@ def _run_set_mode(session):
     print()
 
     if city_choice == 1:
-        cities_to_process = [chooseCity(session)]
+        cities_to_process = [await chooseCity(session)]
     else:
-        cities_ids, cities = getIdsOfCities(session)
+        cities_ids, cities = await getIdsOfCities(session)
         cities_to_process = [cities[cid] for cid in cities_ids]
 
     print("Enter the consumption percentage (0-100%):")
@@ -580,7 +580,10 @@ def _run_set_mode(session):
 
     mgr = TavernManager(session)
     
-    success_count = sum(1 for city in cities_to_process if mgr.set_tavern_simple(city, percentage))
+    success_count = 0
+    for city in cities_to_process:
+        if await mgr.set_tavern_simple(city, percentage):
+            success_count += 1
 
     print()
     print(f"{bcolors.GREEN}✓ Complete!{bcolors.ENDC}")
@@ -589,7 +592,7 @@ def _run_set_mode(session):
     enter()
 
 
-def _run_equilibrium_mode(session):
+async def _run_equilibrium_mode(session):
     print("=" * 60)
     print("EQUILIBRIUM MODE")
     print("=" * 60)
@@ -625,13 +628,13 @@ def _run_equilibrium_mode(session):
 
     all_cities = city_choice != 1
     if city_choice == 1:
-        cities_ids, cities = ignoreCities(session, msg="Select cities:")
+        cities_ids, cities = await ignoreCities(session, msg="Select cities:")
         if not cities_ids:
             print("No cities selected.")
             enter()
             return None
     else:
-        cities_ids, cities = getIdsOfCities(session)
+        cities_ids, cities = await getIdsOfCities(session)
 
     print("Run mode:")
     print("0. Run once and exit")
@@ -650,22 +653,22 @@ def _run_equilibrium_mode(session):
 
     mgr = TavernManager(session, notification_mode)
 
-    def run_check():
-        results = mgr.process_equilibrium(cities_ids, cities)
+    async def run_check():
+        results = await mgr.process_equilibrium(cities_ids, cities)
         _print_results_table(results)
         return results
 
     if run_hours == 0:
         print(f"Processing {len(cities_ids)} cities...")
         print()
-        run_check()
+        await run_check()
         enter()
         return None
 
     print(f"Will check {len(cities_ids)} cities every {run_hours} hour(s)")
     print("Running first check...")
     print()
-    run_check()
+    await run_check()
     enter()
 
     return {

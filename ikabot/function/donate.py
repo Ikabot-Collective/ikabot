@@ -1,4 +1,3 @@
-from ikabot.helpers.decorators import configurator, task
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
@@ -7,6 +6,7 @@ import re
 
 from ikabot.config import *
 from ikabot.helpers.botComm import sendToBot
+from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import *
 from ikabot.helpers.gui import *
 from ikabot.helpers.pedirInfo import *
@@ -31,7 +31,7 @@ def _wood_counts(html):
     return tuple(int(re.sub(r'[^0-9]', '', value) or 0) for value in (needed, donated, on_inventory))
 
 
-def donation_info(session, city):
+async def donation_info(session, city):
     """The levels, the upgrades and the donations of the saw mill and the luxury good mine of
     the city's island
     Parameters
@@ -46,14 +46,14 @@ def donation_info(session, city):
         "needed", "donated"}, plus "islandId" and "woodOnInventory"
     """
     islandId = city["islandId"]
-    island = getIsland(session.get(island_url + islandId))
+    island = getIsland(await session.get(island_url + islandId))
     island_type = island["tipo"]
 
     # get resource information
     url = "view=resource&type=resource&islandId={0}&backgroundView=island&currentIslandId={0}&actionRequest={1}&ajax=1".format(
         islandId, actionRequest
     )
-    resp = json.loads(session.post(url), strict=False)
+    resp = json.loads(await session.post(url), strict=False)
     background = resp[0][1]["backgroundData"]
     needed, donated, _ = _wood_counts(resp[1][1][1])
     info = {
@@ -71,7 +71,7 @@ def donation_info(session, city):
     url = "view=tradegood&type={0}&islandId={1}&backgroundView=island&currentIslandId={1}&actionRequest={2}&ajax=1".format(
         island_type, islandId, actionRequest
     )
-    resp = json.loads(session.post(url), strict=False)
+    resp = json.loads(await session.post(url), strict=False)
     needed, donated, on_inventory = _wood_counts(resp[1][1][1])
     info["tradegood"] = {
         "name": tradegoods_names[int(island_type)],
@@ -107,7 +107,7 @@ def rejection(response):
     return None
 
 
-def prepare_donate(session, city_id=None, type=None, amount=None, show_results=False):
+async def prepare_donate(session, city_id=None, type=None, amount=None, show_results=False):
     """Checks the config of a donate task started from the CLI
     Parameters
     ----------
@@ -127,13 +127,13 @@ def prepare_donate(session, city_id=None, type=None, amount=None, show_results=F
     """
     if city_id is None:
         raise ValueError("city_id is needed")
-    city_id = requireOwnCity(session, city_id, "city_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
     kind = TYPES.get(str(type).strip().lower()) if type is not None else None
     if kind is None:
         raise ValueError('type must be "resource" (the saw mill) or "tradegood" (the luxury good mine), got {!r}'.format(type))
     if amount is None:
         raise ValueError('amount is needed: a number, "all" or "half"')
-    city = getCityById(session, city_id)
+    city = await getCityById(session, city_id)
     wood = city["availableResources"][0]
     if isinstance(amount, str) and amount.strip().lower() in ("all", "half"):
         amount = amount.strip().lower()
@@ -144,7 +144,7 @@ def prepare_donate(session, city_id=None, type=None, amount=None, show_results=F
         if amount > wood:
             raise ValueError("{} has {} wood, asked to donate {}".format(
                 city["name"], addThousandSeparator(wood), addThousandSeparator(amount)))
-    info = donation_info(session, city)
+    info = await donation_info(session, city)
     if info[kind]["upgrading"]:
         raise ValueError("the {} of {} is being upgraded (ends in {}): donations are not possible now".format(
             info[kind]["name"], city["name"], daysHoursMinutes(info[kind]["endUpgradeTime"])))
@@ -152,7 +152,7 @@ def prepare_donate(session, city_id=None, type=None, amount=None, show_results=F
 
 
 @task("donate", prepare=prepare_donate)
-def do_donate(session, city_id=None, type=None, amount=None, show_results=False):
+async def do_donate(session, city_id=None, type=None, amount=None, show_results=False):
     """Donates wood once to the saw mill or the luxury good mine of the city's island
     Parameters
     ----------
@@ -164,8 +164,8 @@ def do_donate(session, city_id=None, type=None, amount=None, show_results=False)
         a number, "all" or "half"
     show_results : bool
     """
-    city = getCityById(session, city_id)
-    info = donation_info(session, city)
+    city = await getCityById(session, city_id)
+    info = await donation_info(session, city)
     name = info[type]["name"]
     wood = donation_amount(amount, city["availableResources"][0])
     problem = None
@@ -176,7 +176,7 @@ def do_donate(session, city_id=None, type=None, amount=None, show_results=False)
     else:
         wood = min(wood, city["availableResources"][0])
         # do the donation
-        resp = session.post(
+        resp = await session.post(
             params={
                 "islandId": info["islandId"],
                 "type": type,
@@ -196,7 +196,7 @@ def do_donate(session, city_id=None, type=None, amount=None, show_results=False)
     else:
         msg = "Nothing was donated to the {} from {}: {}".format(name, city["name"], problem)
         if not show_results:
-            sendToBot(session, msg)
+            await sendToBot(session, msg)
     session.setStatus(msg)
     if show_results:
         print("\nDonation successful." if problem is None else "\n" + msg)
@@ -204,7 +204,7 @@ def do_donate(session, city_id=None, type=None, amount=None, show_results=False)
 
 
 @configurator(blocking=True)
-def donate(session, event, stdin_fd, predetermined_input):
+async def donate(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -215,11 +215,11 @@ def donate(session, event, stdin_fd, predetermined_input):
     """
     banner()
 
-    city = chooseCity(session)
+    city = await chooseCity(session)
     banner()
 
     woodAvailable = city["availableResources"][0]
-    info = donation_info(session, city)
+    info = await donation_info(session, city)
     resource, tradegood = info["resource"], info["tradegood"]
     resource_name, tradegood_name = resource["name"], tradegood["name"]
     resourceUpgrading, tradegoodUpgrading = resource["upgrading"], tradegood["upgrading"]

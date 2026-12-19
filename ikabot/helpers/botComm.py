@@ -3,36 +3,76 @@
 
 from ikabot.helpers.logging import getLogger
 logger = getLogger(__name__)
+import asyncio
+import inspect
 import json
 import os
 import random
 import re
 import sys
 import time
-from requests import get, post as requests_post
-from requests.exceptions import RequestException
+
+import httpx
+
 import ikabot.config as config
 from ikabot.config import *
+from ikabot.executor.context import get_current_task_id
 from ikabot.helpers.gui import *
 from ikabot.helpers.pedirInfo import read
 
 
-def sendToDiscord(session, msg):
+async def _get_session_data_async(session):
+    res = session.getSessionData()
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
+async def _set_session_data_async(session, data, shared=False):
+    res = session.setSessionData(data, shared=shared)
+    if inspect.isawaitable(res):
+        await res
+
+
+def _get_session_proxies(sessionData):
+    """Extract proxy dict from sessionData, or None."""
+    if not isinstance(sessionData, dict):
+        return None
+    proxy_data = sessionData.get("proxy")
+    if (
+        isinstance(proxy_data, dict)
+        and proxy_data.get("set") is True
+        and isinstance(proxy_data.get("conf"), dict)
+    ):
+        return dict(proxy_data["conf"])
+    return None
+
+
+def _get_session_proxy_url(sessionData):
+    """Extract a single httpx proxy URL from sessionData, or None."""
+    proxies = _get_session_proxies(sessionData)
+    if not proxies:
+        return None
+    return proxies.get("https") or proxies.get("http") or None
+
+
+async def sendToDiscord(session, msg):
     """Send a message to a Discord webhook if one is configured.
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     msg : str
     """
-    sessionData = session.getSessionData()
+    sessionData = await _get_session_data_async(session)
     try:
         webhook_url = sessionData["shared"]["discord"]["webhookUrl"]
-    except KeyError:
+    except (KeyError, TypeError):
         return
     if not webhook_url:
         return
     try:
-        requests_post(webhook_url, json={"content": msg})
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            await client.post(webhook_url, json={"content": msg})
     except Exception:
         pass
 
@@ -41,24 +81,26 @@ def discordDataIsValid(session):
     """Return True if a Discord webhook URL is stored in session data.
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     """
     sessionData = session.getSessionData()
     try:
         return len(sessionData["shared"]["discord"]["webhookUrl"]) > 0
-    except KeyError:
+    except (KeyError, TypeError):
         return False
 
 
-def updateDiscordData(session, event=None, stdin_fd=None, predetermined_input=[]):
+async def updateDiscordData(session, event=None, stdin_fd=None, predetermined_input=None):
     """Ask the user for a Discord webhook URL and save it to session data.
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     event : multiprocessing.Event
     stdin_fd : int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
+    if predetermined_input is None:
+        predetermined_input = []
     if event is not None and stdin_fd is not None:
         sys.stdin = os.fdopen(stdin_fd, closefd=False)
     config.predetermined_input = predetermined_input
@@ -72,9 +114,13 @@ def updateDiscordData(session, event=None, stdin_fd=None, predetermined_input=[]
             event.set()
         return False
     discord_data = {"discord": {"webhookUrl": webhook_url}}
-    session.setSessionData(discord_data, shared=True)
+    await _set_session_data_async(session, discord_data, shared=True)
     try:
-        requests_post(webhook_url, json={"content": "Discord notifications successfully configured for ikabot."})
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            await client.post(
+                webhook_url,
+                json={"content": "Discord notifications successfully configured for ikabot."},
+            )
         print("\nA test message was sent to your Discord channel.")
     except Exception:
         print("\nWebhook URL saved, but the test message could not be sent. Please verify the URL.")
@@ -84,11 +130,11 @@ def updateDiscordData(session, event=None, stdin_fd=None, predetermined_input=[]
     return True
 
 
-def sendToBotDebug(session, msg, debugON):
-    """This function will send the ``msg`` argument passed to it as a message to the user on Telegram, only if ``debugOn`` is ``True``
+async def sendToBotDebug(session, msg, debugON):
+    """This function will send the ``msg`` argument passed to it as a message to the user on Telegram, only if ``debugON`` is ``True``
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     msg : str
         a string representing the message to send to the user on Telegram
@@ -96,71 +142,76 @@ def sendToBotDebug(session, msg, debugON):
         a boolean indicating whether or not to send the message.
     """
     if debugON:
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
 
 
-def sendToBot(session, msg, Token=False, Photo=None):
+async def sendToBot(session, msg, Token=False, Photo=None):
     """This function will send the ``msg`` argument passed to it as a message to the user on Telegram
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     msg : str
         a string representing the message to send to the user on Telegram
     Token : bool
-        a boolean indicating whether or not to attach the process id, the users server, world and Ikariam username to the message
+        a boolean indicating whether or not to attach the task id, the user's server, world and Ikariam username to the message
     Photo : bytes
         a bytes object representing a picture to be sent.
     """
 
     logger.warning(f"MESSAGE TO TG BOT: {msg}", exc_info=True)
 
-    sendToDiscord(session, msg)
+    await sendToDiscord(session, msg)
 
-    if checkTelegramData(session) is False:
+    if await checkTelegramData(session) is False:
         logger.error("Tried to message TG bot without correct tg data!", exc_info=True)
         return
     if Token is False:
-        # A bit hacky, but fixes issue that config.infoUser isn't updated in new processes for sending TG messages.
-        infoUser = "Server:{}, World:{}, Player:{}".format(session.servidor, session.word, session.username)
-        msg = "pid:{}\n{}\n{}".format(os.getpid(), infoUser, msg)
+        # Derive account identity from session rather than global config.infoUser.
+        infoUser = "Server:{}, World:{}, Player:{}".format(
+            session.servidor, session.word, session.username
+        )
+        msg = "task_id:{}\n{}\n{}".format(get_current_task_id(), infoUser, msg)
 
-    sessionData = session.getSessionData()
+    sessionData = await _get_session_data_async(session)
     telegram_data = sessionData["shared"]["telegram"]
     if Photo is None:
-        return get(
-            "https://api.telegram.org/bot{}/sendMessage".format(
-                telegram_data["botToken"]
-            ),
-            params={"chat_id": telegram_data["chatId"], "text": msg},
-        )
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            return await client.get(
+                "https://api.telegram.org/bot{}/sendMessage".format(
+                    telegram_data["botToken"]
+                ),
+                params={"chat_id": telegram_data["chatId"], "text": msg},
+            )
     else:
-        # we need to clear the headers here because telegram doesn't like keep-alive, might as well get rid of all headers
-        headers = session.s.headers.copy()
-        session.s.headers.clear()
-        resp = session.s.post(
-            "https://api.telegram.org/bot{}/sendDocument".format(
-                telegram_data["botToken"]
-            ),
-            files={"document": ("captcha.png", Photo)},
-            data={"chat_id": telegram_data["chatId"], "caption": msg},
-        )
-        session.s.headers = headers
-        return resp
+        # Standalone httpx.AsyncClient with explicit headers/proxy so we never
+        # touch or mutate the shared game HTTP client.
+        proxy_url = _get_session_proxy_url(sessionData)
+        client_kwargs = {"timeout": 60.0, "follow_redirects": True}
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            return await client.post(
+                "https://api.telegram.org/bot{}/sendDocument".format(
+                    telegram_data["botToken"]
+                ),
+                files={"document": ("captcha.png", Photo)},
+                data={"chat_id": telegram_data["chatId"], "caption": msg},
+                headers={"Connection": "close"},
+            )
 
 
 def telegramDataIsValid(session):
     """This function checks whether or not there is any Telegram data stored in the .ikabot file
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
     -------
     valid : bool
         a boolean indicating whether or not there is any Telegram data stored in the .ikabot file
-
     """
     sessionData = session.getSessionData()
     try:
@@ -168,15 +219,26 @@ def telegramDataIsValid(session):
             len(sessionData["shared"]["telegram"]["botToken"]) > 0
             and len(sessionData["shared"]["telegram"]["chatId"]) > 0
         )
-    except KeyError:
+    except (KeyError, TypeError):
         return False
 
 
-def getUserResponse(session, fullResponse=False):
+async def _telegram_data_is_valid_async(session):
+    sessionData = await _get_session_data_async(session)
+    try:
+        return (
+            len(sessionData["shared"]["telegram"]["botToken"]) > 0
+            and len(sessionData["shared"]["telegram"]["chatId"]) > 0
+        )
+    except (KeyError, TypeError):
+        return False
+
+
+async def getUserResponse(session, fullResponse=False):
     """This function will retrieve a list of messages the user sent to the bot on Telegram.
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -184,22 +246,20 @@ def getUserResponse(session, fullResponse=False):
     updates : list[str]
         a list containing all the messages the user sent to the bot on Telegram
     """
-    # returns messages that the user sends to the telegram bot
-
-    if checkTelegramData(session) is False:
+    if await checkTelegramData(session) is False:
         return []
 
-    sessionData = session.getSessionData()
+    sessionData = await _get_session_data_async(session)
     telegram_data = sessionData["shared"]["telegram"]
 
     try:
-        updates = get(
-            "https://api.telegram.org/bot{}/getUpdates".format(
-                telegram_data["botToken"]
-            ),
-            timeout=30,
-        ).text
-        updates = json.loads(updates, strict=False)
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://api.telegram.org/bot{}/getUpdates".format(
+                    telegram_data["botToken"]
+                )
+            )
+        updates = json.loads(resp.text, strict=False)
         if updates["ok"] is False:
             return []
         updates = updates["result"]
@@ -220,7 +280,7 @@ def getUserResponse(session, fullResponse=False):
             ]
     except KeyError:
         return []
-    except RequestException as e:
+    except httpx.HTTPError as e:
         error = str(e).replace(telegram_data["botToken"], "<botToken>")
         logger.warning(
             "Could not reach api.telegram.org to read Telegram replies "
@@ -229,123 +289,111 @@ def getUserResponse(session, fullResponse=False):
         return []
 
 
-def checkTelegramData(session):
-    """This function doesn't actually check any data itself, that is done by the ``telegramDataIsValid`` function. This function returns ``True`` if there is any Telegram data in the .ikabot file, and if there is none, it will ask the user to input it.
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-        Session object
-
-    Returns
-    -------
-    valid : bool
-        a boolean indicating whether or not there is valid Telegram data in the .ikabot file.
+async def checkTelegramData(session):
+    """Returns ``True`` if valid Telegram data is stored, otherwise prompts the user
+    when running interactively (``session.padre`` is True).
     """
-    if telegramDataIsValid(session):
+    if await _telegram_data_is_valid_async(session):
         return True
     else:
-        if not session.padre:  # stop asking people if process is detached
+        if not getattr(session, "padre", False):  # stop asking people if process is detached
             return False
         banner()
         print("You must provide valid credentials to communicate by telegram.")
         print("You require the token of the bot you are going to use.")
-        print("For more information about how to obtain them read the readme at https://github.com/Ikabot-Collective/ikabot"
+        print(
+            "For more information about how to obtain them read the readme at https://github.com/Ikabot-Collective/ikabot"
         )
         rta = read(
             msg="Will you provide the credentials now? [y/N]",
             values=["y", "Y", "n", "N", ""],
         )
-        if rta.lower() != "y":
+        if not rta or rta.lower() != "y":
             return False
         else:
-            return updateTelegramData(session)
+            return await updateTelegramData(session)
 
 
-def updateTelegramData(session, event=None, stdin_fd=None, predetermined_input=[]):
-    """This function asks the user to input the Telegram bot's token. After the user has input the token, this function will generate a random 4 digit number, and request of the user to send it as a command to their bot. Once the command has been sent to the bot, ikabot will save the incoming message's sender's chatid and save it into the session data.
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-        Session object
-    event : multiprocessing.Event
-        an event which, when fired, gives back control of the terminal to the main process
-    stdin_fd : int
-        the standard input file descriptor passed to the function as a means of gaining control of the terminal
-    predetermined_input : multiprocessing.managers.SyncManager.list
-        a process synced list of predetermined inputs
-
-    Returns
-    -------
-    valid : bool
-        a boolean indicating whether or not the Telegram data has been successfully updated
+async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_input=None):
+    """Ask the user to input the Telegram bot token, verify ownership with a 4-digit code,
+    and save the botToken and chatId to shared session data.
     """
+    if predetermined_input is None:
+        predetermined_input = []
     if event is not None and stdin_fd is not None:
         sys.stdin = os.fdopen(stdin_fd, closefd=False)  # give process access to terminal
     config.predetermined_input = predetermined_input
     banner()
-    print("To create your own Telegram bot, read this: https://core.telegram.org/bots#3-how-do-i-create-a-bot")
+    print(
+        "To create your own Telegram bot, read this: https://core.telegram.org/bots#3-how-do-i-create-a-bot"
+    )
     print("1. Just talk to @botfather in Telegram, send /newbot and then choose the bot's name.")
     print("2. Obtain your new bot's token")
     print("3. Remember to keep the token secret!\n")
     botToken = read(msg="Bot's token: ")
 
-    updates = get(
-        "https://api.telegram.org/bot{}/getUpdates".format(botToken)
-    ).json()
-    me = get(
-        "https://api.telegram.org/bot{}/getMe".format(botToken)
-    ).json()
-    if "ok" not in updates or updates["ok"] is False:
-        print("Invalid Telegram bot, try again.")
-        enter()
-        if event is not None and stdin_fd is not None:
-            event.set()
-        return False
-
-    rand = str(random.randint(0, 9999)).zfill(4)
-    print(f"\n{bcolors.GREEN}SUCCESS!{bcolors.ENDC} Telegram token is good!")
-    print(
-        f"\n4. Now send your bot the command {bcolors.BLUE}/ikabot {rand}{bcolors.ENDC} on Telegram.\nYour bot's username is @{me['result']['username']}"
-    )
-
-    start = time.time()
-    user_id = None
-    try:
-        while True:
-            print(
-                f"Waiting to receive the command on Telegram... Press CTRL + C to abort.\tdt:{round(time.time()-start)}s",
-                end="\r",
-            )
-            updates = get(
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        updates = (
+            await client.get(
                 "https://api.telegram.org/bot{}/getUpdates".format(botToken)
-            ).json()
+            )
+        ).json()
+        me = (
+            await client.get("https://api.telegram.org/bot{}/getMe".format(botToken))
+        ).json()
+        if "ok" not in updates or updates["ok"] is False:
+            print("Invalid Telegram bot, try again.")
+            enter()
+            if event is not None and stdin_fd is not None:
+                event.set()
+            return False
 
-            for update in updates["result"]:
-                if "message" in update:
-                    if "text" in update["message"]:
-                        if update["message"]["text"].strip() == f"/ikabot {rand}":
-                            user_id = update["message"]["chat"]["id"]
-                            break
-            time.sleep(2)
-            print(" " * 100, end="\r")
-            if user_id:
-                break
-    except KeyboardInterrupt:
+        rand = str(random.randint(0, 9999)).zfill(4)
+        print(f"\n{bcolors.GREEN}SUCCESS!{bcolors.ENDC} Telegram token is good!")
         print(
-            f"{bcolors.RED}FAILURE!{bcolors.ENDC} Did not find command {bcolors.BLUE}/ikabot {rand}{bcolors.ENDC} among received messages!\n\n{str(updates)}"
+            f"\n4. Now send your bot the command {bcolors.BLUE}/ikabot {rand}{bcolors.ENDC} on Telegram.\nYour bot's username is @{me['result']['username']}"
         )
-        enter()
-        if event is not None and stdin_fd is not None:
-            event.set()
-        return False
+
+        start = time.time()
+        user_id = None
+        try:
+            while True:
+                print(
+                    f"Waiting to receive the command on Telegram... Press CTRL + C to abort.\tdt:{round(time.time()-start)}s",
+                    end="\r",
+                )
+                updates = (
+                    await client.get(
+                        "https://api.telegram.org/bot{}/getUpdates".format(botToken)
+                    )
+                ).json()
+
+                for update in updates["result"]:
+                    if "message" in update:
+                        if "text" in update["message"]:
+                            if update["message"]["text"].strip() == f"/ikabot {rand}":
+                                user_id = update["message"]["chat"]["id"]
+                                break
+                await asyncio.sleep(2)
+                print(" " * 100, end="\r")
+                if user_id:
+                    break
+        except KeyboardInterrupt:
+            print(
+                f"{bcolors.RED}FAILURE!{bcolors.ENDC} Did not find command {bcolors.BLUE}/ikabot {rand}{bcolors.ENDC} among received messages!\n\n{str(updates)}"
+            )
+            enter()
+            if event is not None and stdin_fd is not None:
+                event.set()
+            return False
 
     telegram_data = {}
     telegram_data["telegram"] = {}
     telegram_data["telegram"]["botToken"] = botToken.replace(" ", "")
     telegram_data["telegram"]["chatId"] = str(user_id)
-    session.setSessionData(telegram_data, shared=True)
+    await _set_session_data_async(session, telegram_data, shared=True)
 
-    sendToBot(session, "You have successfully set up Telegram with ikabot.", Token=True)
+    await sendToBot(session, "You have successfully set up Telegram with ikabot.", Token=True)
 
     print(
         "\nA message was sent to you on Telegram informing you about the successful setup of the Telegram bot."

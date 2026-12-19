@@ -1,9 +1,10 @@
 import importlib.util
+import inspect
 import socket
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from ikabot.function.webServer import do_webServer, prepare_webServer, resolve_task_port
+from ikabot.function.webServer import do_webServer, prepare_webServer, resolve_task_port, webServer
 
 needs_flask = unittest.skipIf(importlib.util.find_spec("flask") is None, "flask not installed")
 
@@ -43,45 +44,51 @@ class TestResolveTaskPort(unittest.TestCase):
 
 
 @needs_flask
-class TestPrepareWebServer(unittest.TestCase):
+class TestPrepareWebServer(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.session = MagicMock()
+
+    def test_async_signatures(self):
+        self.assertTrue(inspect.iscoroutinefunction(prepare_webServer))
+        self.assertTrue(inspect.iscoroutinefunction(do_webServer))
+        self.assertTrue(inspect.iscoroutinefunction(do_webServer.__wrapped__))
+        self.assertTrue(inspect.iscoroutinefunction(webServer))
 
     @patch("ikabot.function.webServer.get_local_network_ip", return_value="10.0.0.5")
     @patch("ikabot.function.webServer.is_port_in_use", return_value=False)
     @patch("ikabot.function.webServer.derived_port", return_value="43123")
     @patch("ikabot.config.IKABOT_WEB_PORT", "")
-    def test_fills_in_the_port_and_the_ip(self, _mock_derived, _mock_in_use, _mock_ip):
+    async def test_fills_in_the_port_and_the_ip(self, _mock_derived, _mock_in_use, _mock_ip):
         self.assertEqual(
-            prepare_webServer(self.session),
+            await prepare_webServer(self.session),
             {"port": "43123", "local_network_ip": "10.0.0.5"},
         )
 
     @patch("ikabot.function.webServer.is_port_in_use", return_value=False)
-    def test_keeps_a_given_ip(self, _mock_in_use):
+    async def test_keeps_a_given_ip(self, _mock_in_use):
         self.assertEqual(
-            prepare_webServer(self.session, port=8090, local_network_ip="192.168.0.2"),
+            await prepare_webServer(self.session, port=8090, local_network_ip="192.168.0.2"),
             {"port": "8090", "local_network_ip": "192.168.0.2"},
         )
 
-    def test_rejects_an_invalid_port(self):
+    async def test_rejects_an_invalid_port(self):
         with self.assertRaisesRegex(ValueError, "'abc' is not a valid port"):
-            prepare_webServer(self.session, port="abc")
+            await prepare_webServer(self.session, port="abc")
 
     @patch("ikabot.function.webServer.is_port_in_use", return_value=True)
-    def test_rejects_a_busy_port(self, _mock_in_use):
+    async def test_rejects_a_busy_port(self, _mock_in_use):
         with self.assertRaisesRegex(ValueError, "port 8080 is already in use"):
-            prepare_webServer(self.session, port=8080)
+            await prepare_webServer(self.session, port=8080)
 
     @patch("ikabot.function.webServer.importlib.util.find_spec", return_value=None)
-    def test_rejects_a_missing_flask(self, _mock_spec):
+    async def test_rejects_a_missing_flask(self, _mock_spec):
         with self.assertRaisesRegex(ValueError, "flask is not installed"):
-            prepare_webServer(self.session, port=8080)
+            await prepare_webServer(self.session, port=8080)
 
 
 @needs_flask
-@patch("ikabot.function.webServer.sendToBot")
-class TestWebServerTask(unittest.TestCase):
+@patch("ikabot.function.webServer.sendToBot", new_callable=AsyncMock)
+class TestWebServerTask(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # a listening socket stands in for a web server already running on the port
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -93,14 +100,14 @@ class TestWebServerTask(unittest.TestCase):
     def tearDown(self):
         self.listener.close()
 
-    def run_task(self, **config):
+    async def run_task(self, **config):
         with patch("flask.Flask") as mock_flask, self.assertLogs("ikabot.function.webServer", "ERROR") as logs:
-            do_webServer.__wrapped__(self.session, **config)
+            await do_webServer.__wrapped__(self.session, **config)
         mock_flask.assert_not_called()
         return logs.output[0]
 
-    def test_a_busy_port_is_refused(self, mock_send):
-        self.assertIn("already in use", self.run_task(port=str(self.port)))
+    async def test_a_busy_port_is_refused(self, mock_send):
+        self.assertIn("already in use", await self.run_task(port=str(self.port)))
         self.assertIn("already in use", mock_send.call_args.args[1])
 
 

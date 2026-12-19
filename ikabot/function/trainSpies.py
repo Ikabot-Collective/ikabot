@@ -1,10 +1,10 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import json
 import random
 import re
-import time
 import traceback
 
 from ikabot.config import *
@@ -40,9 +40,9 @@ CRYSTAL_FLOOR = "crystal floor"
 UNKNOWN_COST = "unknown cost"
 
 
-def pause(bounds):
+async def pause(bounds):
     """Sleeps a random time within bounds, like a person moving between screens"""
-    time.sleep(random.uniform(*bounds))
+    await asyncio.sleep(random.uniform(*bounds))
 
 
 def parseSafehouse(html):
@@ -277,7 +277,7 @@ class SpyTrainer:
         self.settings = settings
         self.notification_mode = notification_mode
 
-    def _read_safehouse(self, city_id, position):
+    async def _read_safehouse(self, city_id, position):
         params = {
             "view": "safehouse",
             "cityId": city_id,
@@ -286,7 +286,7 @@ class SpyTrainer:
             "currentCityId": city_id,
             "ajax": "1",
         }
-        response = json.loads(self.session.post(params=params), strict=False)
+        response = json.loads(await self.session.post(params=params), strict=False)
         html = next(
             (
                 entry[1][1]
@@ -300,7 +300,7 @@ class SpyTrainer:
         )
         return parseSafehouse(html)
 
-    def _train(self, order):
+    async def _train(self, order):
         params = {
             "action": "Espionage",
             "function": "buildSpy",
@@ -313,19 +313,19 @@ class SpyTrainer:
             "actionRequest": actionRequest,
             "ajax": "1",
         }
-        response = json.loads(self.session.post(params=params), strict=False)
+        response = json.loads(await self.session.post(params=params), strict=False)
         return orderAccepted(response)
 
-    def _gather(self, cities_ids, cities, results):
+    async def _gather(self, cities_ids, cities, results):
         """Reads the safehouse of every city, the cities that cannot train go to results"""
         gathered = []
         for i, city_id in enumerate(cities_ids):
             if i:
-                pause(READ_DELAY)
+                await pause(READ_DELAY)
             # the names keep the unicode escapes without the backslash (Atenu00e9a)
             name = decodeUnicodeEscape(cities[city_id]["name"])
             try:
-                city = getCity(self.session.get(city_url + str(city_id)))
+                city = getCity(await self.session.get(city_url + str(city_id)))
                 safehouse = next(
                     (b for b in city["position"] if b["building"] == "safehouse"), None
                 )
@@ -334,14 +334,14 @@ class SpyTrainer:
                         {"name": name, "status": "SKIP", "note": "No safehouse"}
                     )
                     continue
-                pause(OPEN_DELAY)
+                await pause(OPEN_DELAY)
                 gathered.append(
                     {
                         "id": city_id,
                         "name": name,
                         "position": safehouse["position"],
                         "crystal": city["availableResources"][CRYSTAL],
-                        "safehouse": self._read_safehouse(
+                        "safehouse": await self._read_safehouse(
                             city_id, safehouse["position"]
                         ),
                     }
@@ -356,7 +356,7 @@ class SpyTrainer:
                 )
         return gathered
 
-    def run_pass(self, cities_ids, cities):
+    async def run_pass(self, cities_ids, cities):
         """Reads every city, plans and sends the orders.
 
         Returns
@@ -365,17 +365,17 @@ class SpyTrainer:
             one {name, status, note} per city
         """
         results = []
-        gathered = self._gather(cities_ids, cities, results)
+        gathered = await self._gather(cities_ids, cities, results)
         if not gathered:
             return results
 
-        gold, _ = getGold(self.session, cities[cities_ids[0]])
+        gold, _ = await getGold(self.session, cities[cities_ids[0]])
         orders, notes = planSpyTraining(gathered, gold, self.settings)
         ordered = {order["id"] for order in orders}
 
         for i, order in enumerate(orders):
             if i:
-                pause(ORDER_DELAY)
+                await pause(ORDER_DELAY)
             note = "{:d} {} ({} gold, {} crystal)".format(
                 order["amount"],
                 "spy" if order["amount"] == 1 else "spies",
@@ -385,7 +385,7 @@ class SpyTrainer:
             if order["id"] in notes:
                 note += ", " + describeShortfall(notes[order["id"]])
             try:
-                if self._train(order):
+                if await self._train(order):
                     results.append(
                         {"name": order["name"], "status": "TRAINED", "note": note}
                     )
@@ -423,10 +423,10 @@ class SpyTrainer:
                 )
             results.append({"name": city["name"], "status": status, "note": note})
 
-        self._notify(results)
+        await self._notify(results)
         return results
 
-    def _notify(self, results):
+    async def _notify(self, results):
         if self.notification_mode == 3:
             return
         if self.notification_mode == 1:
@@ -440,7 +440,7 @@ class SpyTrainer:
             msg += "{} {}: {}\n".format(
                 "✅" if r["status"] == "TRAINED" else "❌", r["name"], r["note"]
             )
-        sendToBot(self.session, msg)
+        await sendToBot(self.session, msg)
 
 
 def _print_results_table(results):
@@ -466,7 +466,7 @@ def _print_results_table(results):
     print()
 
 
-def prepare_trainSpies(
+async def prepare_trainSpies(
     session,
     run_hours,
     cities_ids=None,
@@ -506,9 +506,10 @@ def prepare_trainSpies(
                     cities_ids
                 )
             )
-        cities_ids = list(
-            dict.fromkeys(requireOwnCity(session, cid, "cities_ids") for cid in cities_ids)
-        )
+        normalized_ids = []
+        for cid in cities_ids:
+            normalized_ids.append(await requireOwnCity(session, cid, "cities_ids"))
+        cities_ids = list(dict.fromkeys(normalized_ids))
 
     if settings is None:
         checked_settings = dict(DEFAULT_SETTINGS)
@@ -536,7 +537,7 @@ def prepare_trainSpies(
 
 
 @task("trainSpies", prepare=prepare_trainSpies)
-def do_trainSpies(
+async def do_trainSpies(
     session,
     run_hours,
     cities_ids=None,
@@ -553,34 +554,34 @@ def do_trainSpies(
         "\nTrain spies: {}, every {:d}h\n".format(which, run_hours),
     )
 
-    def run_pass():
+    async def run_pass():
         try:
-            own_ids, own_cities = getIdsOfCities(session)
+            own_ids, own_cities = await getIdsOfCities(session)
             if cities_ids is None:
                 ids = own_ids
             else:
                 ids = [str(cid) for cid in cities_ids if str(cid) in own_cities]
             if ids:
-                trainer.run_pass(ids, own_cities)
+                await trainer.run_pass(ids, own_cities)
         except Exception:
             if notification_mode in (1, 2):
-                sendToBot(session, "❌ Train spies\n{}".format(traceback.format_exc()))
+                await sendToBot(session, "❌ Train spies\n{}".format(traceback.format_exc()))
         session.setStatus("Spies checked @{}".format(getDateTime()))
 
     if check_now:
-        run_pass()
+        await run_pass()
         if run_hours == 0:
             return
     elif run_hours == 0:
         return
 
     while True:
-        wait(run_hours * 3600, maxrandom=600)
-        run_pass()
+        await wait(run_hours * 3600, maxrandom=600)
+        await run_pass()
 
 
 @configurator
-def trainSpies(session, event, stdin_fd, predetermined_input):
+async def trainSpies(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -604,9 +605,9 @@ def trainSpies(session, event, stdin_fd, predetermined_input):
         return None
     all_cities = int(choice) == 2
     if all_cities:
-        cities_ids, cities = getIdsOfCities(session)
+        cities_ids, cities = await getIdsOfCities(session)
     else:
-        cities_ids, cities = ignoreCities(session, msg="Select cities:")
+        cities_ids, cities = await ignoreCities(session, msg="Select cities:")
         if not cities_ids:
             print("No cities selected.")
             enter()
@@ -661,7 +662,7 @@ def trainSpies(session, event, stdin_fd, predetermined_input):
             len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
         )
     )
-    results = SpyTrainer(session, settings, notification_mode).run_pass(
+    results = await SpyTrainer(session, settings, notification_mode).run_pass(
         cities_ids, cities
     )
     _print_results_table(results)

@@ -1,0 +1,1100 @@
+#! /usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import asyncio
+import importlib.util
+import json
+import logging
+import os
+import pickle
+import socket
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import psutil
+import pytest
+import requests
+
+from ikabot.client import AsyncExecutorClient, ExecutorClient
+from ikabot.executor.context import current_task_id
+from ikabot.executor.legacy_adapter import (
+    _detach_after_event,
+    inspect_custom_module,
+    run_custom_module,
+)
+from ikabot.executor.server import ExecutorServer
+from ikabot.function import (
+    importExportCookie,
+    killTasks,
+    loadCustomModule,
+    logs as logs_mod,
+    vacationMode,
+    webServer,
+)
+from ikabot.helpers import botComm
+from ikabot.helpers.decorators import _TASK_REGISTRY, task
+from ikabot.helpers.logging import getLogger
+from ikabot.helpers.sessionStorage import init_storage
+from ikabot.helpers.varios import wait
+
+
+def _mock_response(
+    body,
+    status_code=200,
+    url="https://s1-en.ikariam.gameforge.com/index.php?",
+    headers=None,
+):
+    content = body.encode("utf-8") if isinstance(body, str) else body
+    return httpx.Response(
+        status_code,
+        content=content,
+        headers=headers or {},
+        request=httpx.Request("GET", url),
+    )
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _wait_for_condition(predicate, timeout=5.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+# ---------------------------------------------------------------------------
+# 1. Legacy raw custom-module subprocess E2E tests
+# ---------------------------------------------------------------------------
+
+def test_legacy_raw_custom_module_subprocess_e2e(tmp_path, monkeypatch):
+    """E2E subprocess test: real legacy raw (session, event, stdin_fd, predetermined_input)
+    custom module connects via SyncProxySession, calls session.get(), registers as
+    legacy_process in TaskManager, updates status/info, and terminates cleanly via stop_task.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    mod_file = tmp_path / "raw_custom_mod.py"
+    mod_file.write_text(
+        "import os, sys, time\n"
+        "from ikabot.helpers.signals import setInfoSignal\n"
+        "\n"
+        "def raw_custom_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    assert isinstance(stdin_fd, int) and stdin_fd >= 0\n"
+        "    sys.stdin = os.fdopen(stdin_fd)\n"
+        "    label = predetermined_input.pop(0) if predetermined_input else 'none'\n"
+        "    html = session.get('view=city')\n"
+        "    assert 'legacy-ok-marker' in html\n"
+        "    session.setStatus('configured:' + label)\n"
+        "    setInfoSignal(session, 'info:' + label)\n"
+        "    event.set()\n"
+        "    session.setStatus('running:' + label)\n"
+        "    while True:\n"
+        "        time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+
+    kind, mod_name, _, reg_task = inspect_custom_module(str(mod_file))
+    assert kind == "legacy_raw"
+    assert mod_name == "raw_custom_mod"
+    assert reg_task is None
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        spawned_pid = None
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="legacy-e2e") as aclient:
+                info = await aclient.attach_session(
+                    email="legacy@example.com",
+                    world="s1-en",
+                    player="LegacyHero",
+                    word="Alpha",
+                    cookies={"ikariam": "ck-leg", "PHPSESSID": "php-leg"},
+                )
+                ak = info["account_key"]
+                srv_sess = server.session_manager.get_session(ak)
+                srv_sess.s.get = AsyncMock(
+                    return_value=_mock_response("<html>legacy-ok-marker</html>", 200)
+                )
+
+                pred = ["alpha", "leftover"]
+
+                def _launch():
+                    with ExecutorClient(data_dir=tmp_path, client_name="legacy-launcher") as sclient:
+                        sproxy = sclient.proxy_session(info)
+                        return run_custom_module(
+                            sproxy,
+                            str(mod_file),
+                            predetermined_input=pred,
+                            event_timeout=15.0,
+                        )
+
+                result = await asyncio.to_thread(_launch)
+                spawned_pid = result["os_pid"]
+
+                assert result["mode"] == "legacy_process"
+                assert result["action"] == "lcm_raw_custom_mod"
+                assert isinstance(result["task_id"], int)
+                assert result["pid"] == result["task_id"]
+                assert isinstance(spawned_pid, int) and spawned_pid > 0
+                assert pred == ["leftover"]
+                assert srv_sess.s.get.called
+
+                # Wait briefly for post-event.set() status update
+                deadline = time.monotonic() + 5.0
+                task_dict = None
+                while time.monotonic() < deadline:
+                    task_dict = (await aclient.get_task(result["task_id"]))["task"]
+                    if task_dict["status"] == "running:alpha":
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert task_dict is not None
+                assert task_dict["kind"] == "legacy_process"
+                assert task_dict["state"] == "running"
+                assert task_dict["action"] == "lcm_raw_custom_mod"
+                assert task_dict["os_pid"] == spawned_pid
+                assert task_dict["status"] == "running:alpha"
+                assert task_dict["info"] == "info:alpha"
+                assert psutil.pid_exists(spawned_pid)
+
+                # Terminate cleanly via stop_task RPC
+                stopped = await aclient.stop_task(task_id=result["task_id"])
+                assert stopped["stopped"] == [result["task_id"]]
+
+                final_task = (await aclient.get_task(result["task_id"]))["task"]
+                assert final_task["state"] == "cancelled"
+
+                # Verify OS process is gone
+                assert await asyncio.to_thread(
+                    _wait_for_condition,
+                    lambda: not psutil.pid_exists(spawned_pid),
+                    3.0,
+                )
+        finally:
+            if spawned_pid and psutil.pid_exists(spawned_pid):
+                try:
+                    psutil.Process(spawned_pid).kill()
+                except Exception:
+                    pass
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_legacy_raw_custom_module_short_lived_finishes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    mod_file = tmp_path / "short_raw_mod.py"
+    mod_file.write_text(
+        "def short_raw_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    session.setStatus('done-once')\n"
+        "    event.set()\n",
+        encoding="utf-8",
+    )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="short-e2e") as aclient:
+                info = await aclient.attach_session(
+                    email="short@example.com",
+                    world="s2-en",
+                    player="ShortHero",
+                    word="Beta",
+                    cookies={"ikariam": "ck-s", "PHPSESSID": "php-s"},
+                )
+
+                def _launch():
+                    with ExecutorClient(data_dir=tmp_path, client_name="short-launcher") as sclient:
+                        return run_custom_module(
+                            sclient.proxy_session(info),
+                            str(mod_file),
+                            event_timeout=15.0,
+                        )
+
+                result = await asyncio.to_thread(_launch)
+                tid = result["task_id"]
+                assert result["mode"] == "legacy_process"
+                assert result["action"] == "lcm_short_raw_mod"
+
+                deadline = time.monotonic() + 5.0
+                final_task = None
+                while time.monotonic() < deadline:
+                    final_task = (await aclient.get_task(tid))["task"]
+                    if final_task["state"] == "finished":
+                        break
+                    await asyncio.sleep(0.05)
+                assert final_task is not None
+                assert final_task["state"] == "finished"
+                assert final_task["status"] == "done-once"
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_legacy_subprocess_sync_shims_for_async_helpers(tmp_path, monkeypatch):
+    """Gate 3 E2E test: a raw sync legacy custom module running in the isolated
+    subprocess synchronously calls converted async I/O helpers (wait,
+    getIdsOfCities, getAvailableShips, sendToBot) via the `_in_legacy_async`
+    ContextVar shim with zero duplicated helper code.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    mod_file = tmp_path / "legacy_shim_mod.py"
+    mod_file.write_text(
+        "from ikabot.helpers.botComm import sendToBot\n"
+        "from ikabot.helpers.naval import getAvailableShips\n"
+        "from ikabot.helpers.pedirInfo import getIdsOfCities\n"
+        "from ikabot.helpers.process import set_child_mode\n"
+        "from ikabot.helpers.varios import wait\n"
+        "\n"
+        "def legacy_shim_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    set_child_mode(session)\n"
+        "    wait(0.05)\n"
+        "    ids, cities = getIdsOfCities(session)\n"
+        "    ships = getAvailableShips(session)\n"
+        "    sendToBot(session, 'nested-async-shim-check')\n"
+        "    city_name = cities[ids[0]]['name']\n"
+        "    session.setStatus(f'cities={ids}|name={city_name}|ships={ships}')\n"
+        "    event.set()\n",
+        encoding="utf-8",
+    )
+
+    sample_html = (
+        'relatedCityData: JSON.parse(\'{\\"city_101\\":{\\"id\\":101,\\"name\\":\\"Athens\\",'
+        '\\"coords\\":\\"[50:50] \\",\\"tradegood\\":\\"1\\",\\"relationship\\":\\"ownCity\\"}'
+        ',\\"additionalInfo\\":{}}\') '
+        '<span id="js_GlobalMenu_freeTransporters">42</span>'
+    )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="shim-e2e") as aclient:
+                info = await aclient.attach_session(
+                    email="shim@example.com",
+                    world="s9-en",
+                    player="ShimHero",
+                    word="Iota",
+                    cookies={"ikariam": "ck-shim", "PHPSESSID": "php-shim"},
+                )
+                ak = info["account_key"]
+                srv_sess = server.session_manager.get_session(ak)
+                srv_sess.s.get = AsyncMock(
+                    return_value=_mock_response(sample_html, 200)
+                )
+
+                def _launch():
+                    with ExecutorClient(data_dir=tmp_path, client_name="shim-launcher") as sclient:
+                        return run_custom_module(
+                            sclient.proxy_session(info),
+                            str(mod_file),
+                            event_timeout=15.0,
+                        )
+
+                result = await asyncio.to_thread(_launch)
+                tid = result["task_id"]
+                assert result["mode"] == "legacy_process"
+                assert result["action"] == "lcm_legacy_shim_mod"
+
+                deadline = time.monotonic() + 5.0
+                final_task = None
+                while time.monotonic() < deadline:
+                    final_task = (await aclient.get_task(tid))["task"]
+                    if final_task["state"] == "finished":
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert final_task is not None
+                assert final_task["state"] == "finished"
+                assert final_task["status"] == "cities=['101']|name=Athens|ships=42"
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 2. Modern @configurator/@task custom module + loadCustomModule integration
+# ---------------------------------------------------------------------------
+
+def test_modern_custom_module_runs_inside_executor_with_lcm_label(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    mod_file = tmp_path / "modern_custom_mod.py"
+    mod_file.write_text(
+        "from ikabot.helpers.decorators import configurator, task\n"
+        "from ikabot.helpers.varios import wait\n"
+        "\n"
+        "@configurator\n"
+        "def modern_custom_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    tag = predetermined_input.pop(0) if predetermined_input else 'default'\n"
+        "    return {'session': session, 'tag': tag}\n"
+        "\n"
+        "@task('modern_custom_mod')\n"
+        "async def do_modern(session, tag):\n"
+        "    html = await session.get('view=city')\n"
+        "    assert 'modern-html' in html\n"
+        "    session.setStatus('modern:' + tag)\n"
+        "    await wait(60)\n",
+        encoding="utf-8",
+    )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="modern-e2e") as aclient:
+                info = await aclient.attach_session(
+                    email="modern@example.com",
+                    world="s3-en",
+                    player="ModernHero",
+                    word="Gamma",
+                    cookies={"ikariam": "ck-m", "PHPSESSID": "php-m"},
+                )
+                ak = info["account_key"]
+                srv_sess = server.session_manager.get_session(ak)
+                srv_sess.s.get = AsyncMock(
+                    return_value=_mock_response("<html>modern-html</html>", 200)
+                )
+
+                def _launch():
+                    with ExecutorClient(data_dir=tmp_path, client_name="modern-launcher") as sclient:
+                        sproxy = sclient.proxy_session(info)
+                        return run_custom_module(
+                            sproxy,
+                            str(mod_file),
+                            predetermined_input=["rocket"],
+                        )
+
+                result = await asyncio.to_thread(_launch)
+                assert result["mode"] == "modern_task"
+                assert result["task"] == "lcm_modern_custom_mod"
+                tid = result["task_id"]
+
+                deadline = time.monotonic() + 3.0
+                task_dict = None
+                while time.monotonic() < deadline:
+                    task_dict = (await aclient.get_task(tid))["task"]
+                    if task_dict["status"] == "modern:rocket":
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert task_dict is not None
+                assert task_dict["kind"] == "async"
+                assert task_dict["action"] == "lcm_modern_custom_mod"
+                assert task_dict["status"] == "modern:rocket"
+                assert task_dict["config"] == {"tag": "rocket"}
+                assert srv_sess.s.get.called
+
+                stopped = await aclient.stop_task(task_id=tid)
+                assert stopped["stopped"] == [tid]
+                assert (await aclient.get_task(tid))["task"]["state"] == "cancelled"
+        finally:
+            await server.stop()
+            _TASK_REGISTRY.pop("modern_custom_mod", None)
+
+    asyncio.run(_run())
+
+
+def test_loadCustomModule_routes_through_legacy_adapter_for_proxy_session(tmp_path):
+    mod_file = tmp_path / "demo_mod.py"
+    mod_file.write_text("def demo_mod(session, event, stdin_fd, predetermined_input): pass\n", encoding="utf-8")
+
+    fake_client = MagicMock()
+    proxy_session = SimpleNamespace(
+        _executor_client=fake_client,
+        getSessionData=lambda: {"shared": {"customModules": [str(mod_file)]}},
+        setSessionData=MagicMock(),
+    )
+
+    with (
+        patch.object(loadCustomModule, "banner"),
+        patch.object(loadCustomModule, "read", return_value=3),
+        patch.object(
+            loadCustomModule,
+            "run_custom_module",
+            return_value={"mode": "modern_task", "task_id": 42, "blocking": False},
+        ) as mock_run,
+    ):
+        res = asyncio.run(loadCustomModule.loadCustomModule(proxy_session, event=None))
+
+    assert res is None
+    mock_run.assert_called_once()
+    assert mock_run.call_args.args[0] is proxy_session
+    assert mock_run.call_args.args[1] == str(mod_file)
+    assert mock_run.call_args.kwargs["name"] == "demo_mod"
+
+
+# ---------------------------------------------------------------------------
+# 3. killTasks unit/integration test (stop_task RPC + config export)
+# ---------------------------------------------------------------------------
+
+def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    started_ev = threading.Event()
+
+    @task("_test_kill_target")
+    async def kill_target(session, minutes=10):
+        session.setStatus(f"watching every {minutes}m")
+        started_ev.set()
+        await wait(60)
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="kill-test") as aclient:
+                info = await aclient.attach_session(
+                    email="kill@example.com",
+                    world="s4-en",
+                    player="KillHero",
+                    word="Delta",
+                    cookies={"ikariam": "ck-k", "PHPSESSID": "php-k"},
+                )
+                ak = info["account_key"]
+                started = await aclient.start_task(
+                    "_test_kill_target", {"minutes": 15}, account_key=ak
+                )
+                tid = started["task_id"]
+                await asyncio.to_thread(started_ev.wait, 2.0)
+
+                # Sequence of inputs in killTasks:
+                # 'a' -> save all task configs
+                # 'c', 1, 's' -> view task 1 config and save one config
+                # 1 -> stop task 1 via RPC (next loop sees 0 running tasks and exits)
+                read_answers = iter(["a", "c", 1, "s", 1])
+
+                def _run_kill_tasks():
+                    with (
+                        ExecutorClient(data_dir=tmp_path, client_name="kill-ui") as sclient,
+                        patch.object(killTasks, "banner"),
+                        patch.object(killTasks, "enter"),
+                        patch.object(killTasks, "read", side_effect=lambda *a, **kw: next(read_answers)),
+                        patch.object(killTasks, "run") as mock_os_kill,
+                    ):
+                        sproxy = sclient.proxy_session(info)
+                        asyncio.run(killTasks.killTasks(sproxy, event=None))
+                        mock_os_kill.assert_not_called()
+
+                await asyncio.to_thread(_run_kill_tasks)
+
+                # Verify task was cancelled via Executor stop_task RPC
+                after = (await aclient.get_task(tid))["task"]
+                assert after["state"] == "cancelled"
+
+                # Verify exported config files exist in ~/.ikabot/tasks/
+                tasks_dir = tmp_path / ".ikabot" / "tasks"
+                saved_files = list(tasks_dir.glob("*.json"))
+                assert len(saved_files) >= 2
+                all_cfg_files = [f for f in saved_files if f.name.endswith("_all.json")]
+                assert len(all_cfg_files) == 1
+                batch = json.loads(all_cfg_files[0].read_text(encoding="utf-8"))
+                assert batch[0]["task"] == "_test_kill_target"
+                assert batch[0]["config"] == {"minutes": 15}
+
+                out = capsys.readouterr().out
+                assert f"Task ID: {tid}" in out
+        finally:
+            await server.stop()
+            _TASK_REGISTRY.pop("_test_kill_target", None)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 4. logs unit/integration test (set_log_level & get_logs RPC)
+# ---------------------------------------------------------------------------
+
+def test_logs_uses_executor_rpc_set_log_level_and_get_logs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    prev_level = logging.getLogger().level
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            getLogger("test.logs_rpc").warning("executor-rpc-log-sentinel")
+
+            # Choose: 1 (Set log level) -> 1 (INFO), then 2 (View logs), then 0 (Back)
+            answers = iter([1, 1, 2, 0])
+
+            def _run_logs():
+                with (
+                    ExecutorClient(data_dir=tmp_path, client_name="logs-ui") as sclient,
+                    patch.object(logs_mod, "banner"),
+                    patch.object(logs_mod, "enter"),
+                    patch.object(logs_mod, "read", side_effect=lambda *a, **kw: next(answers)),
+                ):
+                    sproxy = sclient.proxy_session(("a@b.com", "Hero", "1", "en"))
+                    asyncio.run(logs_mod.logs(sproxy, event=None))
+
+            await asyncio.to_thread(_run_logs)
+            assert logging.getLogger().level == logging.INFO
+
+            # Also verify viewLogs falls back to records when tail is empty
+            mock_client = MagicMock()
+            mock_client.set_log_level = AsyncMock(return_value={"level": "DEBUG"})
+            mock_client.get_logs = AsyncMock(
+                return_value={
+                    "tail": "",
+                    "records": [{"message": "ring-buffer-line-123"}],
+                    "log_file": "/fake/ikabot.log",
+                }
+            )
+            fake_proxy = SimpleNamespace(_executor_client=mock_client)
+            with patch.object(logs_mod, "banner"), patch.object(logs_mod, "enter"):
+                await logs_mod.viewLogs(fake_proxy)
+            mock_client.get_logs.assert_called_once()
+            out = capsys.readouterr().out
+            assert "ring-buffer-line-123" in out
+        finally:
+            logging.getLogger().setLevel(prev_level)
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 5. importExportCookie & vacationMode: zero session.s.* access
+# ---------------------------------------------------------------------------
+
+def test_zero_direct_session_s_accesses_in_owned_modules():
+    repo_root = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "..")
+    )
+    for rel in (
+        os.path.join("ikabot", "function", "importExportCookie.py"),
+        os.path.join("ikabot", "function", "vacationMode.py"),
+        os.path.join("ikabot", "helpers", "botComm.py"),
+    ):
+        with open(os.path.join(repo_root, rel), "r", encoding="utf-8") as f:
+            source = f.read()
+        assert "session.s." not in source, f"Found forbidden 'session.s.' access in {rel}"
+
+
+def test_importExportCookie_uses_import_ikariam_cookie_and_session_data(capsys):
+    class ProxyWithoutS:
+        host = "s1-en.ikariam.gameforge.com"
+        servidor = "en"
+        word = "Alpha"
+        username = "Hero"
+
+        def __init__(self):
+            self.imported = []
+            self.get_calls = 0
+
+        def import_ikariam_cookie(self, cookie):
+            self.imported.append(cookie)
+            if cookie == "good-cookie":
+                return {"ok": True, "previous_alive": True, "message": "ok"}
+            return {
+                "ok": False,
+                "previous_alive": True,
+                "message": "Invalid cookie, kept previous.",
+            }
+
+        def get(self, *args, **kwargs):
+            self.get_calls += 1
+            return "<html>ok</html>"
+
+        def getSessionData(self):
+            return {"cookies": {"ikariam": "exported-ck-999"}}
+
+    proxy = ProxyWithoutS()
+    with (
+        patch.object(importExportCookie, "banner"),
+        patch.object(importExportCookie, "enter"),
+        patch.object(importExportCookie, "read", return_value="ikariam=good-cookie"),
+    ):
+        asyncio.run(importExportCookie.importCookie(proxy))
+    assert proxy.imported == ["good-cookie"]
+    assert proxy.get_calls == 1
+
+    # Invalid cookie path
+    with (
+        patch.object(importExportCookie, "banner"),
+        patch.object(importExportCookie, "enter"),
+        patch.object(importExportCookie, "read", return_value="bad-cookie"),
+    ):
+        asyncio.run(importExportCookie.importCookie(proxy))
+    assert proxy.imported == ["good-cookie", "bad-cookie"]
+    assert proxy.get_calls == 1  # did not call session.get() on failure
+
+    # Export cookie path (reads via getSessionData, no session.s)
+    with (
+        patch.object(importExportCookie, "banner"),
+        patch.object(importExportCookie, "read", return_value="'"),
+    ):
+        asyncio.run(importExportCookie.exportCookie(proxy))
+    out = capsys.readouterr().out
+    assert "ikariam=exported-ck-999" in out
+
+
+def test_vacationMode_uses_raw_request():
+    class ProxyWithoutS:
+        def __init__(self, post_text, get_text=""):
+            self.raw_calls = []
+            self.saved = []
+            self._post_text = post_text
+            self._get_text = get_text
+
+        async def get(self):
+            return 'actionRequest: "tok-vm-1"'
+
+        async def raw_request(self, method, url="", params=None, payload=None, allow_redirects=True, **kw):
+            self.raw_calls.append((method, url, payload, allow_redirects))
+            return SimpleNamespace(text=self._post_text if method == "POST" else self._get_text)
+
+        async def getSessionData(self):
+            return {"actionRequestToken": "tok-vm-1", "shared": {"x": 1}}
+
+        async def setSessionData(self, data):
+            self.saved.append(dict(data))
+
+    async def _run():
+        # Case 1: POST response directly indicates vacation mode
+        proxy1 = ProxyWithoutS(post_text="<html>nologin_umod</html>")
+        with patch.object(vacationMode, "getCity", return_value={"id": "42"}):
+            assert await vacationMode.activateVacationMode(proxy1) is True
+        assert len(proxy1.raw_calls) == 1
+        method, url, payload, allow_redirects = proxy1.raw_calls[0]
+        assert method == "POST"
+        assert url == ""
+        assert payload["action"] == "ActivateVacationMode"
+        assert payload["actionRequest"] == "tok-vm-1"
+        assert payload["currentCityId"] == "42"
+        assert allow_redirects is False
+        assert proxy1.saved == [{}]
+
+        # Case 2: POST doesn't contain nologin_umod, falls back to raw GET check
+        proxy2 = ProxyWithoutS(post_text="", get_text='actionRequest: "still-logged-in"')
+        with patch.object(vacationMode, "getCity", return_value={"id": "42"}):
+            assert await vacationMode.activateVacationMode(proxy2) is False
+        assert [c[0] for c in proxy2.raw_calls] == ["POST", "GET"]
+        assert proxy2.raw_calls[1][3] is False
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 6. botComm: get_current_task_id() + photo upload without mutating session.s.headers
+# ---------------------------------------------------------------------------
+
+def test_botComm_task_id_and_photo_upload_never_mutates_session_s_headers():
+    original_headers = {"Host": "s1-en.ikariam.gameforge.com", "Connection": "keep-alive"}
+    session_with_s = SimpleNamespace(
+        servidor="en",
+        word="Alpha",
+        username="BotHero",
+        padre=False,
+        s=SimpleNamespace(headers=dict(original_headers)),
+        getSessionData=lambda: {
+            "shared": {
+                "telegram": {"botToken": "123:ABC", "chatId": "999"},
+            },
+            "proxy": {"set": True, "conf": {"https": "http://127.0.0.1:8888"}},
+        },
+    )
+
+    created_clients = []
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            self.init_kwargs = dict(kwargs)
+            self.get = AsyncMock(return_value=SimpleNamespace(status_code=200))
+            self.post = AsyncMock(return_value=SimpleNamespace(status_code=200))
+            created_clients.append(self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def _run():
+        with patch.object(botComm.httpx, "AsyncClient", _FakeAsyncClient):
+            # Inside Executor context: message includes Executor task_id (77)
+            tok = current_task_id.set(77)
+            try:
+                await botComm.sendToBot(session_with_s, "attack incoming")
+            finally:
+                current_task_id.reset(tok)
+            sent_text = created_clients[-1].get.call_args.kwargs["params"]["text"]
+            assert "77" in sent_text
+            assert "attack incoming" in sent_text
+
+            # Outside Executor context: falls back to os.getpid()
+            await botComm.sendToBot(session_with_s, "outside-msg")
+            sent_text = created_clients[-1].get.call_args.kwargs["params"]["text"]
+            assert str(os.getpid()) in sent_text
+
+            # Photo upload: uses standalone httpx.AsyncClient, preserves session.s.headers untouched
+            await botComm.sendToBot(session_with_s, "solve captcha", Photo=b"\x89PNG\r\n\x1a\n")
+            photo_client = created_clients[-1]
+            photo_client.post.assert_called_once()
+            assert photo_client.post.call_args.kwargs["headers"] == {"Connection": "close"}
+            assert photo_client.init_kwargs.get("proxy") == "http://127.0.0.1:8888"
+            assert session_with_s.s.headers == original_headers
+
+            # ProxySession without .s attribute at all still uploads photos cleanly
+            proxy_no_s = SimpleNamespace(
+                servidor="en",
+                word="Alpha",
+                username="ProxyBotHero",
+                padre=False,
+                getSessionData=lambda: {
+                    "shared": {"telegram": {"botToken": "123:ABC", "chatId": "999"}},
+                },
+            )
+            await botComm.sendToBot(proxy_no_s, "proxy photo", Photo=b"\x89PNG")
+            no_s_client = created_clients[-1]
+            no_s_client.post.assert_called_once()
+            assert "proxy" not in no_s_client.init_kwargs
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 7. webServer: werkzeug make_server clean cancellation, ID column & cache lock
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(importlib.util.find_spec("flask") is None, reason="flask not installed")
+def test_webServer_make_server_clean_cancellation_and_id_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    cache_path = tmp_path / "ikabot.webcache"
+    monkeypatch.setattr(webServer, "web_cache_file", str(cache_path))
+    port = _free_port()
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="ws-test") as aclient:
+                info = await aclient.attach_session(
+                    email="ws@example.com",
+                    world="s7-en",
+                    player="WebHero",
+                    word="Eta",
+                    cookies={"ikariam": "ck-ws", "PHPSESSID": "php-ws"},
+                )
+                ak = info["account_key"]
+                srv_sess = server.session_manager.get_session(ak)
+
+                sandbox_payload = json.dumps(
+                    [
+                        ["updateGlobalData", {}],
+                        [
+                            "changeView",
+                            [
+                                "version",
+                                '<ul class="tabmenu"><li>old</li></ul><div>body</div>',
+                            ],
+                        ],
+                    ]
+                )
+
+                def _fake_get(url="", params=None, **_kw):
+                    if str(url).endswith(".png"):
+                        return _mock_response(
+                            b"\x89PNG\r\n\x1a\nFAKEPNG",
+                            200,
+                            headers={"Content-Type": "image/png"},
+                        )
+                    return _mock_response(
+                        sandbox_payload,
+                        200,
+                        headers={"Content-Type": "text/html"},
+                    )
+
+                srv_sess.get = AsyncMock(side_effect=_fake_get)
+                srv_sess.warmConnections = MagicMock()
+
+                started = await aclient.start_task(
+                    "webServer",
+                    {"port": str(port), "local_network_ip": "127.0.0.1"},
+                    account_key=ak,
+                )
+                tid = started["task_id"]
+
+                # Wait for make_server to bind and update status
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    t = (await aclient.get_task(tid))["task"]
+                    if f"127.0.0.1:{port}" in t["status"]:
+                        assert t["kind"] == "async"
+                        break
+                    await asyncio.sleep(0.05)
+
+                # Query sandbox view: verify ID column and live Executor task_id
+                resp = await asyncio.to_thread(
+                    requests.get,
+                    f"http://127.0.0.1:{port}/index.php?view=ikabotSandbox",
+                    timeout=5.0,
+                )
+                assert resp.status_code == 200
+                body = resp.text
+                assert "<th>ID</th>" in body
+                assert f"<td>{tid}</td>" in body
+                assert "<td>webServer</td>" in body
+
+                # Query an image twice to exercise thread-safe cache store & hit
+                img1 = await asyncio.to_thread(
+                    requests.get,
+                    f"http://127.0.0.1:{port}/skin/test_icon.png",
+                    timeout=5.0,
+                )
+                img2 = await asyncio.to_thread(
+                    requests.get,
+                    f"http://127.0.0.1:{port}/skin/test_icon.png",
+                    timeout=5.0,
+                )
+                assert img1.content == b"\x89PNG\r\n\x1a\nFAKEPNG"
+                assert img2.content == b"\x89PNG\r\n\x1a\nFAKEPNG"
+
+                # Cancel via stop_task and verify rapid, clean server.shutdown()
+                t0 = time.monotonic()
+                stopped = await aclient.stop_task(task_id=tid)
+                elapsed = time.monotonic() - t0
+                assert stopped["stopped"] == [tid]
+                assert elapsed < 3.0
+                assert (await aclient.get_task(tid))["task"]["state"] == "cancelled"
+
+                # Verify port is cleanly released and immediately re-bindable
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as check_sock:
+                    check_sock.bind(("127.0.0.1", port))
+
+                # Verify cache file was atomically persisted on shutdown
+                assert cache_path.is_file()
+                with open(cache_path, "rb") as f:
+                    persisted = pickle.load(f)
+                assert any("test_icon.png" in k for k in persisted)
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_webServer_concurrent_cache_locking_no_corruption(tmp_path):
+    cache_path = str(tmp_path / "shared_ikabot.webcache")
+    errors = []
+    barrier = threading.Barrier(8)
+
+    def _worker(idx):
+        try:
+            barrier.wait(timeout=5.0)
+            local_cache = {}
+            for j in range(5):
+                key = f"acct{idx}/img_{j}.png"
+                local_cache[key] = f"PNGDATA-{idx}-{j}".encode("utf-8")
+                webServer._save_web_cache(local_cache, cache_path=cache_path)
+                loaded = webServer._load_web_cache(cache_path=cache_path)
+                assert isinstance(loaded, dict)
+                assert loaded.get(key) == local_cache[key]
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors, f"Concurrent cache access raised errors: {errors}"
+    final_cache = webServer._load_web_cache(cache_path=cache_path)
+    assert len(final_cache) == 8 * 5
+    for idx in range(8):
+        for j in range(5):
+            assert final_cache[f"acct{idx}/img_{j}.png"] == f"PNGDATA-{idx}-{j}".encode("utf-8")
+
+
+def test_legacy_adapter_error_before_event_set_and_posix_setsid(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    # 1. Verify POSIX detach calls os.setsid()
+    setsid_calls = []
+    monkeypatch.setattr("ikabot.executor.legacy_adapter.os.name", "posix")
+    monkeypatch.setattr("ikabot.executor.legacy_adapter.os.setsid", lambda: setsid_calls.append(1), raising=False)
+    _detach_after_event()
+    assert setsid_calls == [1]
+
+    # Restore os.name for subprocess spawning on current platform
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    # 2. Verify legacy module raising before event.set() reports error promptly
+    bad_mod = tmp_path / "failing_raw_mod.py"
+    bad_mod.write_text(
+        "def failing_raw_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    raise RuntimeError('boom-before-event')\n",
+        encoding="utf-8",
+    )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="fail-e2e") as aclient:
+                info = await aclient.attach_session(
+                    email="fail@example.com",
+                    world="s8-en",
+                    player="FailHero",
+                    word="Theta",
+                    cookies={"ikariam": "ck-f", "PHPSESSID": "php-f"},
+                )
+
+                def _launch():
+                    with ExecutorClient(data_dir=tmp_path, client_name="fail-launcher") as sclient:
+                        return run_custom_module(
+                            sclient.proxy_session(info),
+                            str(bad_mod),
+                            event_timeout=10.0,
+                        )
+
+                with pytest.raises(RuntimeError, match="boom-before-event"):
+                    await asyncio.to_thread(_launch)
+
+                # Confirm Executor recorded the failure state
+                tasks = (await aclient.list_tasks(include_finished=True))["tasks"]
+                assert len(tasks) == 1
+                assert tasks[0]["action"] == "lcm_failing_raw_mod"
+                assert tasks[0]["state"] == "failed"
+                assert "boom-before-event" in (tasks[0]["error"] or "")
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(importlib.util.find_spec("flask") is None, reason="flask not installed")
+def test_multi_account_concurrent_webServers_isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+    monkeypatch.setattr(webServer, "web_cache_file", str(tmp_path / "multi.webcache"))
+
+    port_a = _free_port()
+    port_b = _free_port()
+    while port_b == port_a:
+        port_b = _free_port()
+
+    sandbox_payload = json.dumps(
+        [
+            ["updateGlobalData", {}],
+            ["changeView", ["version", '<ul class="tabmenu"></ul>']],
+        ]
+    )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="multi-ws") as aclient:
+                info_a = await aclient.attach_session(
+                    email="a@example.com",
+                    world="s1-en",
+                    player="Alice",
+                    word="Alpha",
+                    cookies={"ikariam": "ck-a", "PHPSESSID": "php-a"},
+                )
+                info_b = await aclient.attach_session(
+                    email="b@example.com",
+                    world="s2-en",
+                    player="Bob",
+                    word="Beta",
+                    cookies={"ikariam": "ck-b", "PHPSESSID": "php-b"},
+                )
+
+                for info in (info_a, info_b):
+                    sess = server.session_manager.get_session(info["account_key"])
+                    sess.warmConnections = MagicMock()
+                    sess.get = AsyncMock(
+                        return_value=_mock_response(
+                            sandbox_payload, 200, headers={"Content-Type": "text/html"}
+                        )
+                    )
+
+                r_a = await aclient.start_task(
+                    "webServer",
+                    {"port": str(port_a), "local_network_ip": "127.0.0.1"},
+                    account_key=info_a["account_key"],
+                )
+                r_b = await aclient.start_task(
+                    "webServer",
+                    {"port": str(port_b), "local_network_ip": "127.0.0.1"},
+                    account_key=info_b["account_key"],
+                )
+                tid_a, tid_b = r_a["task_id"], r_b["task_id"]
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    ta = (await aclient.get_task(tid_a))["task"]
+                    tb = (await aclient.get_task(tid_b))["task"]
+                    if str(port_a) in ta["status"] and str(port_b) in tb["status"]:
+                        break
+                    await asyncio.sleep(0.05)
+
+                # Account A's sandbox lists ONLY tid_a, Account B's lists ONLY tid_b
+                resp_a = await asyncio.to_thread(
+                    requests.get,
+                    f"http://127.0.0.1:{port_a}/index.php?view=ikabotSandbox",
+                    timeout=5.0,
+                )
+                resp_b = await asyncio.to_thread(
+                    requests.get,
+                    f"http://127.0.0.1:{port_b}/index.php?view=ikabotSandbox",
+                    timeout=5.0,
+                )
+                assert f"<td>{tid_a}</td>" in resp_a.text
+                assert f"<td>{tid_b}</td>" not in resp_a.text
+                assert f"<td>{tid_b}</td>" in resp_b.text
+                assert f"<td>{tid_a}</td>" not in resp_b.text
+
+                # Stop Account A's webServer; Account B keeps serving cleanly!
+                await aclient.stop_task(task_id=tid_a)
+                resp_b2 = await asyncio.to_thread(
+                    requests.get,
+                    f"http://127.0.0.1:{port_b}/index.php?view=ikabotSandbox",
+                    timeout=5.0,
+                )
+                assert resp_b2.status_code == 200
+                assert f"<td>{tid_b}</td>" in resp_b2.text
+
+                await aclient.stop_task(task_id=tid_b)
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())

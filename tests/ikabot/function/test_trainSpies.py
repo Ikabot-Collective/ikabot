@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 import sys
 import os
 
@@ -360,11 +360,11 @@ class TestOrderAccepted(unittest.TestCase):
         self.assertFalse(orderAccepted([["updateGlobalData", {}]]))
 
 
-def runPass(houses, names=None):
+async def runPass(houses, names=None):
     """Runs one pass over cities with these safehouses, returns (results, pause mock)"""
     session = Mock()
-    session.get.return_value = "city html"
-    session.post.return_value = json.dumps([["provideFeedback", [{"type": 10}]]])
+    session.get = AsyncMock(return_value="city html")
+    session.post = AsyncMock(return_value=json.dumps([["provideFeedback", [{"type": 10}]]]))
     city = {
         "position": [{"position": 8, "building": "safehouse"}],
         "availableResources": [0, 0, 0, 100000, 0],
@@ -375,60 +375,62 @@ def runPass(houses, names=None):
     names = names or ["City{}".format(i) for i in range(len(houses))]
     cities = {str(i): {"name": name} for i, name in enumerate(names)}
     with patch("ikabot.function.trainSpies.getCity", return_value=city), patch(
-        "ikabot.function.trainSpies.getGold", return_value=(10**7, 0)
-    ), patch.object(SpyTrainer, "_read_safehouse", side_effect=houses), patch(
-        "ikabot.function.trainSpies.pause"
+        "ikabot.function.trainSpies.getGold", new_callable=AsyncMock, return_value=(10**7, 0)
+    ), patch.object(
+        SpyTrainer, "_read_safehouse", new_callable=AsyncMock, side_effect=houses
+    ), patch(
+        "ikabot.function.trainSpies.pause", new_callable=AsyncMock
     ) as pause:
-        results = trainer.run_pass(list(cities), cities)
+        results = await trainer.run_pass(list(cities), cities)
     return results, pause
 
 
-class TestRunPass(unittest.TestCase):
-    def test_city_names_with_accents_are_decoded(self):
-        results, _ = runPass(
+class TestRunPass(unittest.IsolatedAsyncioTestCase):
+    async def test_city_names_with_accents_are_decoded(self):
+        results, _ = await runPass(
             [safehouse(capacity=40, free=10, order_max=10)], names=["Atenu00e9a"]
         )
 
         self.assertEqual(results[0]["name"], "Aten\u00e9a")
 
-    def test_cities_with_the_same_name_keep_their_own_status(self):
+    async def test_cities_with_the_same_name_keep_their_own_status(self):
         houses = [
             safehouse(capacity=40, free=10, gold=None),
             safehouse(capacity=40, free=0),
         ]
 
-        results, _ = runPass(houses, names=["Same", "Same"])
+        results, _ = await runPass(houses, names=["Same", "Same"])
 
         self.assertEqual([r["status"] for r in results], ["WARN", "OK"])
 
 
-class TestPauses(unittest.TestCase):
+class TestPauses(unittest.IsolatedAsyncioTestCase):
     """A pass over many cities must not fire a burst of requests"""
 
-    def run_pass(self, houses):
-        return runPass(houses)[1]
+    async def run_pass(self, houses):
+        return (await runPass(houses))[1]
 
-    def test_pauses_between_cities_and_between_orders(self):
+    async def test_pauses_between_cities_and_between_orders(self):
         houses = [safehouse(capacity=40, free=10, order_max=10) for _ in range(3)]
 
-        pause = self.run_pass(houses)
+        pause = await self.run_pass(houses)
 
         self.assertEqual(pause.call_args_list.count(call(READ_DELAY)), 2)
         self.assertEqual(pause.call_args_list.count(call(ORDER_DELAY)), 2)
 
-    def test_no_order_pause_for_a_single_order(self):
-        pause = self.run_pass([safehouse(capacity=40, free=10, order_max=10)])
+    async def test_no_order_pause_for_a_single_order(self):
+        pause = await self.run_pass([safehouse(capacity=40, free=10, order_max=10)])
 
         self.assertNotIn(call(ORDER_DELAY), pause.call_args_list)
         self.assertNotIn(call(READ_DELAY), pause.call_args_list)
 
 
-@patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=(["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}}))
-class TestPrepareTrainSpies(unittest.TestCase):
-    def test_normalizes_config(self, _mock_ids):
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=(["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}}))
+class TestPrepareTrainSpies(unittest.IsolatedAsyncioTestCase):
+    async def test_normalizes_config(self, _mock_ids):
         from ikabot.function.trainSpies import prepare_trainSpies
 
-        cfg = prepare_trainSpies(
+        cfg = await prepare_trainSpies(
             Mock(), run_hours=4, cities_ids=[111, "111"], cities={"111": {"name": "Old"}},
             settings={"target": 10}, notification_mode=2, check_now=False,
         )
@@ -439,15 +441,28 @@ class TestPrepareTrainSpies(unittest.TestCase):
             "notification_mode": 2,
         })
 
-    def test_rejects_bad_values(self, _mock_ids):
+    async def test_rejects_bad_values(self, _mock_ids):
         from ikabot.function.trainSpies import prepare_trainSpies
 
         with self.assertRaisesRegex(ValueError, "non-empty list"):
-            prepare_trainSpies(Mock(), run_hours=4, cities_ids=[])
+            await prepare_trainSpies(Mock(), run_hours=4, cities_ids=[])
         with self.assertRaisesRegex(ValueError, "unknown settings key"):
-            prepare_trainSpies(Mock(), run_hours=4, settings={"bogus": 1})
+            await prepare_trainSpies(Mock(), run_hours=4, settings={"bogus": 1})
         with self.assertRaisesRegex(ValueError, "run_hours must be at most 24"):
-            prepare_trainSpies(Mock(), run_hours=25)
+            await prepare_trainSpies(Mock(), run_hours=25)
+
+
+class TestDoTrainSpies(unittest.IsolatedAsyncioTestCase):
+    @patch("ikabot.function.trainSpies.setInfoSignal")
+    @patch("ikabot.function.trainSpies.getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}}))
+    @patch.object(SpyTrainer, "run_pass", new_callable=AsyncMock, return_value=[])
+    async def test_run_once_executes_async_pass(self, mock_run_pass, _ids, _sig):
+        from ikabot.function.trainSpies import do_trainSpies
+
+        session = Mock()
+        await do_trainSpies.__wrapped__(session, run_hours=0, cities_ids=["111"], check_now=True)
+        mock_run_pass.assert_awaited_once_with(["111"], {"111": {"name": "Alpha"}})
+        session.setStatus.assert_called_once()
 
 
 if __name__ == "__main__":

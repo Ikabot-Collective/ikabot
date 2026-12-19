@@ -36,7 +36,7 @@ def isHostile(movement):
 
 
 @configurator
-def shipMovements(session, event, stdin_fd, predetermined_input):
+async def shipMovements(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -50,15 +50,15 @@ def shipMovements(session, event, stdin_fd, predetermined_input):
 
         print(
             "Ships {:d}/{:d}\n".format(
-                getAvailableShips(session), getTotalShips(session)
+                await getAvailableShips(session), await getTotalShips(session)
             )
         )
 
-        cityId = getCurrentCityId(session)
+        cityId = await getCurrentCityId(session)
         url = "view=militaryAdvisor&oldView=city&oldBackgroundView=city&backgroundView=city&currentCityId={}&actionRequest={}&ajax=1".format(
             cityId, actionRequest
         )
-        resp = session.post(url)
+        resp = await session.post(url)
         resp = json.loads(resp, strict=False)
         movements = resp[1][1][2]["viewScriptParams"]["militaryAndFleetMovements"]
         time_now = int(resp[0][1]["time"])
@@ -135,7 +135,7 @@ def shipMovements(session, event, stdin_fd, predetermined_input):
                         tradegood = materials_names[index]
                     total_load += int(amount.replace(",", "").replace(".", "").replace(" ", "").replace("\xa0", ""))
                     print("{} of {}".format(amount, tradegood))
-                ship_capacity, freighter_capacity = getShipCapacity(session)
+                ship_capacity, freighter_capacity = await getShipCapacity(session)
                 ships = int(math.ceil((Decimal(total_load) / Decimal(ship_capacity))))
                 print("{:d} Ships".format(ships))
         enter()

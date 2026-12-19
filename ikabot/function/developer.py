@@ -1,12 +1,15 @@
-from ikabot.helpers.dns import getAddress
-import ikabot
+import asyncio
+import inspect
 import os
 import sys
+
+import ikabot
 from ikabot.helpers.decorators import configurator
+from ikabot.helpers.dns import getAddress
 
 
 @configurator
-def developer(session, event, stdin_fd, *args):
+async def developer(session, event, stdin_fd, *args):
     print("\n=== Developer Information ===\n")
 
     # 1. Get the ikabot package directory
@@ -17,7 +20,7 @@ def developer(session, event, stdin_fd, *args):
 
     # 2. Ikabot public API address (blackbox / decaptcha etc)
     try:
-        api_address = getAddress()
+        api_address = await asyncio.to_thread(getAddress)
     except Exception as e:
         api_address = f"Could not resolve: {e}"
 
@@ -28,7 +31,10 @@ def developer(session, event, stdin_fd, *args):
     print("\nGame host:", getattr(session, "host", "Not available"))
     print("Game URL base:", getattr(session, "urlBase", "Not available"))
 
-    cookies = session.getSessionData().get("cookies", {})
+    session_data = session.getSessionData()
+    if inspect.isawaitable(session_data):
+        session_data = await session_data
+    cookies = (session_data or {}).get("cookies", {})
     print("\nCookies:")
     print("ikariam:", cookies.get("ikariam", "Not set"))
     print("gf-token-production:", cookies.get("gf-token-production", "Not set"))

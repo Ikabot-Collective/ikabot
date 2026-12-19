@@ -1,6 +1,7 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import inspect
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import subprocess
 import psutil
 
 from ikabot.config import *
+from ikabot.executor.context import current_task_manager, in_executor
 from ikabot.helpers.sessionStorage import session_data_lock
 from ikabot.helpers.signals import deactivate_sigint
 from ikabot.helpers.varios import normalizeDicts
@@ -20,7 +22,8 @@ def set_child_mode(session):
     session : ikabot.web.session.Session
     """
     session.padre = False
-    deactivate_sigint()
+    if not (in_executor() or getattr(session, "_in_executor", False)):
+        deactivate_sigint()
 
 
 def run(command):
@@ -33,7 +36,7 @@ def run(command):
         return ret
 
 
-def updateProcessList(session, programprocesslist=[]):
+def updateProcessList(session, programprocesslist=None):
     """This function will return data about all the active ikabot processes. If it is passed the ``programprocesslist`` argument, it will write new processes from that list to the .ikabot file
     Parameters
     ----------
@@ -47,6 +50,25 @@ def updateProcessList(session, programprocesslist=[]):
     runningIkabotProcessList : list[dict]
         a list of dictionaries containing relevant data about a running ikabot process ('pid', 'proxies' and 'action')
     """
+    if programprocesslist is None:
+        programprocesslist = []
+
+    client = getattr(session, "_executor_client", None)
+    if client is not None and hasattr(client, "list_tasks") and not inspect.iscoroutinefunction(client.list_tasks):
+        ak = getattr(session, "account_key", None)
+        res = client.list_tasks(account_key=ak, include_finished=False)
+        return list(res.get("tasks", []))
+
+    tm = current_task_manager.get() or getattr(session, "_task_manager", None)
+    if tm is not None:
+        ak = (
+            (getattr(session, "mail", None) or "").strip().lower(),
+            str(getattr(session, "username", None) or ""),
+            str(getattr(session, "mundo", "") if getattr(session, "mundo", None) is not None else ""),
+            str(getattr(session, "servidor", None) or ""),
+        )
+        return tm.list_tasks(account_key=ak, include_finished=False)
+
     with session_data_lock():
         return _updateProcessList(session, programprocesslist)
 

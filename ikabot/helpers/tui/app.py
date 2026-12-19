@@ -1,0 +1,1831 @@
+#! /usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""Multi-account prompt_toolkit TUI for Ikabot connected to the single Executor.
+
+All prompt_toolkit imports are lazy so importing this module in non-TTY / CI
+environments never initializes terminal drivers.
+"""
+
+import asyncio
+import datetime
+import importlib
+import inspect
+import json
+import os
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+from ikabot import config
+from ikabot.client import (
+    AsyncExecutorClient,
+    AsyncProxySession,
+    ExecutorClient,
+    SyncProxySession,
+)
+from ikabot.executor.context import AccountKey
+from ikabot.executor.protocol import (
+    RPCError,
+    account_key_to_list,
+    normalize_account_key,
+)
+from ikabot.helpers import gui
+from ikabot.helpers.gui import bcolors, clear
+from ikabot.helpers.logging import getLogger
+from ikabot.helpers.tui.prompts import (
+    enter_async,
+    is_interactive_tty,
+    prompt_choice_async,
+    prompt_confirm_async,
+    prompt_multi_choice_async,
+    prompt_text_async,
+    read_async,
+)
+
+logger = getLogger(__name__)
+
+DEVTOOLS_GF_TOKEN_SNIPPET = (
+    "document.cookie.split(';').forEach(x => "
+    "{if (x.includes('production')) console.log(x)})"
+)
+
+TERMINAL_TASK_STATES = frozenset({"finished", "failed", "cancelled"})
+
+
+# ---------------------------------------------------------------------------
+# Menu definition (mirrors all 24 categories & submenus from command_line.py)
+# ---------------------------------------------------------------------------
+
+def _load_callable(module_path: str, attr_name: str) -> Callable[..., Any]:
+    mod = importlib.import_module(module_path)
+    return getattr(mod, attr_name)
+
+
+MENU_CATEGORIES: List[Dict[str, Any]] = [
+    {"id": 1, "label": "Construction list", "target": ("ikabot.function.constructionList", "constructionList")},
+    {"id": 2, "label": "Send resources", "target": ("ikabot.function.sendResources", "sendResources")},
+    {"id": 3, "label": "Distribute resources", "target": ("ikabot.function.distributeResources", "distributeResources")},
+    {"id": 4, "label": "Account status", "target": ("ikabot.function.getStatus", "getStatus")},
+    {"id": 5, "label": "Activate Shrine", "target": ("ikabot.function.activateShrine", "activateShrine")},
+    {"id": 6, "label": "Login daily", "target": ("ikabot.function.loginDaily", "loginDaily")},
+    {
+        "id": 7,
+        "label": "Alerts / Notifications",
+        "submenu": [
+            {"label": "Alert attacks", "target": ("ikabot.function.alertAttacks", "alertAttacks")},
+            {"label": "Alert wine running out", "target": ("ikabot.function.alertLowWine", "alertLowWine")},
+        ],
+    },
+    {
+        "id": 8,
+        "label": "Marketplace",
+        "submenu": [
+            {"label": "Buy resources", "target": ("ikabot.function.buyResources", "buyResources")},
+            {"label": "Sell resources", "target": ("ikabot.function.sellResources", "sellResources")},
+        ],
+    },
+    {
+        "id": 9,
+        "label": "Donate",
+        "submenu": [
+            {"label": "Donate once", "target": ("ikabot.function.donate", "donate")},
+            {"label": "Donate automatically", "target": ("ikabot.function.donationBot", "donationBot")},
+        ],
+    },
+    {"id": 10, "label": "Activate vacation mode", "target": ("ikabot.function.vacationMode", "vacationMode")},
+    {"id": 11, "label": "Activate miracle", "target": ("ikabot.function.activateMiracle", "activateMiracle")},
+    {
+        "id": 12,
+        "label": "Military actions",
+        "submenu": [
+            {"label": "Train Army", "target": ("ikabot.function.trainArmy", "trainArmy")},
+            {"label": "Send Troops/Ships", "target": ("ikabot.function.stationArmy", "stationArmy")},
+            {"label": "Upgrade Army", "target": ("ikabot.function.UpgradeUnits", "UpgradeUnits")},
+            {"label": "View Army", "target": ("ikabot.function.viewArmy", "viewArmy")},
+            {"label": "Train Spies", "target": ("ikabot.function.trainSpies", "trainSpies")},
+        ],
+    },
+    {"id": 13, "label": "See movements", "target": ("ikabot.function.shipMovements", "shipMovements")},
+    {"id": 14, "label": "Construct building", "target": ("ikabot.function.constructionList", "constructionList")},
+    {"id": 15, "label": "Update Ikabot", "target": ("ikabot.function.update", "update")},
+    {"id": 16, "label": "Ikabot Web Server", "target": ("ikabot.function.webServer", "webServer")},
+    {"id": 17, "label": "Auto-Pirate", "target": ("ikabot.function.autoPirate", "autoPirate")},
+    {"id": 18, "label": "Research", "target": ("ikabot.function.research", "research")},
+    {
+        "id": 19,
+        "label": "Attack / Grind barbarians",
+        "submenu": [
+            {"label": "Simple Attack", "target": ("ikabot.function.attackBarbarians", "attackBarbarians")},
+            {"label": "Auto Grind", "target": ("ikabot.function.autoBarbarians", "autoBarbarians")},
+        ],
+    },
+    {
+        "id": 20,
+        "label": "Dump / Monitor world",
+        "submenu": [
+            {"label": "Monitor islands", "target": ("ikabot.function.searchForIslandSpaces", "searchForIslandSpaces")},
+            {"label": "Dump & Search world", "target": ("ikabot.function.dumpWorld", "dumpWorld")},
+        ],
+    },
+    {
+        "id": 21,
+        "label": "Options / Settings",
+        "submenu": [
+            {"label": "Configure Proxy", "target": ("ikabot.function.proxyConf", "proxyConf")},
+            {
+                "label": "Notifications (Telegram / Discord)",
+                "submenu": [
+                    {
+                        "label": "Telegram",
+                        "submenu": [
+                            {"label": "Configure Telegram data", "target": ("ikabot.helpers.botComm", "updateTelegramData")},
+                            {"label": "Test Telegram Bot", "target": ("ikabot.function.testTelegramBot", "testTelegramBot")},
+                        ],
+                    },
+                    {
+                        "label": "Discord",
+                        "submenu": [
+                            {"label": "Configure Discord webhook", "target": ("ikabot.helpers.botComm", "updateDiscordData")},
+                            {"label": "Test Discord Bot", "target": ("ikabot.function.testDiscordBot", "testDiscordBot")},
+                        ],
+                    },
+                ],
+            },
+            {"label": "Manage running tasks (kill / view / save)", "target": ("ikabot.function.killTasks", "killTasks")},
+            {"label": "Configure captcha resolver", "target": ("ikabot.function.decaptchaConf", "decaptchaConf")},
+            {"label": "Logs", "target": ("ikabot.function.logs", "logs")},
+            {"label": "Import / Export cookie", "target": ("ikabot.function.importExportCookie", "importExportCookie")},
+            {"label": "Load custom ikabot module", "target": ("ikabot.function.loadCustomModule", "loadCustomModule")},
+            {"label": "Developer Data", "target": ("ikabot.function.developer", "developer")},
+        ],
+    },
+    {"id": 22, "label": "Consolidate resources", "target": ("ikabot.function.consolidateResources", "consolidateResources")},
+    {
+        "id": 23,
+        "label": "Set Workers (Production-Academy-Tavern-Temple)",
+        "submenu": [
+            {"label": "Production", "target": ("ikabot.function.modifyProduction", "modifyProduction")},
+            {"label": "Academy", "target": ("ikabot.function.modifyProduction", "modifyAcademyWorkers")},
+            {"label": "Tavern", "target": ("ikabot.function.tavernManager", "tavernManager")},
+            {"label": "Temple", "target": ("ikabot.function.modifyProduction", "modifyTempleWorkers")},
+        ],
+    },
+    {"id": 24, "label": "Reorganize city buildings", "target": ("ikabot.function.reorganizeCityBuildings", "reorganizeCityBuildings")},
+]
+
+
+def format_account_label(sess: Dict[str, Any]) -> str:
+    """Format a compact human-readable label for a session summary dict."""
+    username = sess.get("username") or "?"
+    mundo = sess.get("mundo") or "?"
+    servidor = sess.get("servidor") or "?"
+    word = sess.get("word") or ""
+    world_tag = f"s{mundo}-{servidor}"
+    if word and word.lower() != world_tag.lower():
+        return f"{username} @ {world_tag} ({word})"
+    return f"{username} @ {world_tag}"
+
+
+def format_proxy_label(proxy: Optional[Dict[str, Any]]) -> str:
+    """Extract a short proxy display label from a session's proxy dict."""
+    if isinstance(proxy, dict) and proxy.get("set"):
+        conf = proxy.get("conf") or {}
+        val = conf.get("https") or conf.get("http") or ""
+        if val:
+            return str(val)
+    return "None"
+
+
+# ---------------------------------------------------------------------------
+# Live Multi-Account Dashboard State
+# ---------------------------------------------------------------------------
+
+class TUIDashboardState:
+    """Reactive state model for the multi-account TUI, updated live by push events."""
+
+    def __init__(self) -> None:
+        self.executor_pid: Optional[int] = None
+        self.executor_version: str = config.IKABOT_VERSION
+        self.sessions: Dict[AccountKey, Dict[str, Any]] = {}
+        self.expired_reasons: Dict[AccountKey, str] = {}
+        self.tasks: Dict[int, Dict[str, Any]] = {}
+        self.active_account_key: Optional[AccountKey] = None
+        self.view_mode: str = "current"  # "current" | "all"
+        self.notice: str = ""
+        self.executor_stopping: bool = False
+
+    def apply_ping(self, ping_info: Dict[str, Any]) -> None:
+        if ping_info.get("executor_pid") is not None:
+            self.executor_pid = int(ping_info["executor_pid"])
+        if ping_info.get("version"):
+            self.executor_version = str(ping_info["version"])
+
+    def apply_sessions(self, sessions_list: Sequence[Dict[str, Any]]) -> None:
+        new_sessions: Dict[AccountKey, Dict[str, Any]] = {}
+        for item in sessions_list:
+            ak = normalize_account_key(item["account_key"])
+            entry = dict(item)
+            entry["account_key"] = list(ak)
+            new_sessions[ak] = entry
+            if entry.get("state") == "active":
+                self.expired_reasons.pop(ak, None)
+            elif entry.get("state") == "expired":
+                self.expired_reasons.setdefault(ak, "session_expired")
+        self.sessions = new_sessions
+        for ak in list(self.expired_reasons.keys()):
+            if ak not in self.sessions:
+                self.expired_reasons.pop(ak, None)
+        if self.active_account_key not in self.sessions:
+            self.active_account_key = self._first_preferred_account()
+
+    def apply_tasks(self, tasks_list: Sequence[Dict[str, Any]]) -> None:
+        new_tasks: Dict[int, Dict[str, Any]] = {}
+        for item in tasks_list:
+            tid = int(item["task_id"])
+            rec = dict(item)
+            if "account_key" in rec and rec["account_key"] is not None:
+                rec["account_key"] = account_key_to_list(rec["account_key"])
+            new_tasks[tid] = rec
+        self.tasks = new_tasks
+        self._recompute_session_task_counts()
+
+    def _first_preferred_account(self) -> Optional[AccountKey]:
+        for ak, s in self.sessions.items():
+            if s.get("state") == "active":
+                return ak
+        for ak in self.sessions:
+            return ak
+        return None
+
+    def _recompute_session_task_counts(self) -> None:
+        counts: Dict[AccountKey, int] = {}
+        for rec in self.tasks.values():
+            if rec.get("state") != "running":
+                continue
+            raw_ak = rec.get("account_key")
+            if raw_ak is None:
+                continue
+            try:
+                ak = normalize_account_key(raw_ak)
+                counts[ak] = counts.get(ak, 0) + 1
+            except ValueError:
+                pass
+        for ak, sess in self.sessions.items():
+            sess["task_count"] = counts.get(ak, 0)
+
+    def apply_event(self, envelope: Dict[str, Any]) -> Optional[str]:
+        """Update dashboard state from an Executor NDJSON push event envelope."""
+        event_name = envelope.get("event")
+        data = envelope.get("data") or {}
+        if not isinstance(data, dict):
+            return None
+
+        if event_name == "task_started":
+            tid = int(data["task_id"])
+            rec = dict(data)
+            if "account_key" in rec and rec["account_key"] is not None:
+                rec["account_key"] = account_key_to_list(rec["account_key"])
+            rec.setdefault("state", "running")
+            self.tasks[tid] = rec
+            self._recompute_session_task_counts()
+            return event_name
+
+        if event_name == "task_status_changed":
+            tid = int(data["task_id"])
+            rec = self.tasks.get(tid)
+            if rec is None:
+                rec = {
+                    "task_id": tid,
+                    "pid": tid,
+                    "action": data.get("action", ""),
+                    "account_key": account_key_to_list(data["account_key"])
+                    if data.get("account_key")
+                    else ["", "", "", ""],
+                    "status": data.get("status", ""),
+                    "state": "running",
+                    "date": envelope.get("ts", time.time()),
+                }
+                self.tasks[tid] = rec
+            else:
+                rec["status"] = str(data.get("status", rec.get("status", "")))
+            return event_name
+
+        if event_name == "task_info_changed":
+            tid = int(data["task_id"])
+            rec = self.tasks.get(tid)
+            if rec is not None:
+                rec["info"] = str(data.get("info", ""))
+            return event_name
+
+        if event_name in ("task_finished", "task_failed", "task_cancelled"):
+            tid = int(data["task_id"])
+            state_map = {
+                "task_finished": "finished",
+                "task_failed": "failed",
+                "task_cancelled": "cancelled",
+            }
+            rec = self.tasks.get(tid)
+            updated = dict(rec or {})
+            updated.update(data)
+            updated["task_id"] = tid
+            updated["pid"] = tid
+            updated["state"] = state_map[event_name]
+            if "account_key" in updated and updated["account_key"] is not None:
+                updated["account_key"] = account_key_to_list(updated["account_key"])
+            self.tasks[tid] = updated
+            self._recompute_session_task_counts()
+            return event_name
+
+        if event_name == "session_attached":
+            raw_ak = data.get("account_key")
+            if raw_ak is not None:
+                ak = normalize_account_key(raw_ak)
+                entry = dict(data)
+                entry["account_key"] = list(ak)
+                entry["state"] = entry.get("state", "active")
+                self.sessions[ak] = entry
+                self.expired_reasons.pop(ak, None)
+                if self.active_account_key is None:
+                    self.active_account_key = ak
+                self._recompute_session_task_counts()
+            return event_name
+
+        if event_name == "session_detached":
+            raw_ak = data.get("account_key")
+            if raw_ak is not None:
+                ak = normalize_account_key(raw_ak)
+                self.sessions.pop(ak, None)
+                self.expired_reasons.pop(ak, None)
+                if self.active_account_key == ak:
+                    self.active_account_key = self._first_preferred_account()
+                self._recompute_session_task_counts()
+            return event_name
+
+        if event_name == "session_expired":
+            raw_ak = data.get("account_key")
+            if raw_ak is not None:
+                ak = normalize_account_key(raw_ak)
+                reason = str(data.get("reason") or "session_expired")
+                self.expired_reasons[ak] = reason
+                sess = self.sessions.get(ak)
+                if sess is not None:
+                    sess["state"] = "expired"
+                else:
+                    self.sessions[ak] = {
+                        "account_key": list(ak),
+                        "email": ak[0],
+                        "username": ak[1],
+                        "mundo": ak[2],
+                        "servidor": ak[3],
+                        "word": f"s{ak[2]}-{ak[3]}",
+                        "host": f"s{ak[2]}-{ak[3]}.ikariam.gameforge.com",
+                        "state": "expired",
+                        "proxy": {"set": False, "conf": {}},
+                        "task_count": 0,
+                    }
+                self._recompute_session_task_counts()
+            return event_name
+
+        if event_name == "executor_stopping":
+            self.executor_stopping = True
+            self.notice = "Executor daemon is stopping."
+            return event_name
+
+        return None
+
+    def set_active_account(self, account_key: Any) -> bool:
+        ak = normalize_account_key(account_key)
+        if ak not in self.sessions:
+            return False
+        self.active_account_key = ak
+        return True
+
+    def toggle_view_mode(self) -> str:
+        self.view_mode = "all" if self.view_mode == "current" else "current"
+        return self.view_mode
+
+    def active_session(self) -> Optional[Dict[str, Any]]:
+        if self.active_account_key is None:
+            return None
+        return self.sessions.get(self.active_account_key)
+
+    def running_task_count(self, account_key: Optional[Any] = None) -> int:
+        ak = normalize_account_key(account_key) if account_key is not None else None
+        total = 0
+        for rec in self.tasks.values():
+            if rec.get("state") != "running":
+                continue
+            if ak is not None:
+                raw_ak = rec.get("account_key")
+                if raw_ak is None or normalize_account_key(raw_ak) != ak:
+                    continue
+            total += 1
+        return total
+
+    def visible_tasks(self, include_finished: bool = False) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for tid in sorted(self.tasks.keys()):
+            rec = self.tasks[tid]
+            if not include_finished and rec.get("state") != "running":
+                continue
+            if self.view_mode == "current" and self.active_account_key is not None:
+                raw_ak = rec.get("account_key")
+                if raw_ak is None:
+                    continue
+                try:
+                    if normalize_account_key(raw_ak) != self.active_account_key:
+                        continue
+                except ValueError:
+                    continue
+            rows.append(rec)
+        return rows
+
+    def expired_accounts(self) -> List[Tuple[AccountKey, Dict[str, Any], str]]:
+        out: List[Tuple[AccountKey, Dict[str, Any], str]] = []
+        for ak, sess in self.sessions.items():
+            if sess.get("state") == "expired" or ak in self.expired_reasons:
+                out.append((ak, sess, self.expired_reasons.get(ak, "session_expired")))
+        return out
+
+    def format_status_bar(self) -> str:
+        pid_str = str(self.executor_pid) if self.executor_pid is not None else "?"
+        active = self.active_session()
+        if active is not None:
+            acct_str = format_account_label(active)
+            if active.get("state") == "expired":
+                acct_str += " [EXPIRED]"
+            proxy_str = format_proxy_label(active.get("proxy"))
+            acct_tasks = self.running_task_count(self.active_account_key)
+        else:
+            acct_str = "(no account attached)"
+            proxy_str = "None"
+            acct_tasks = 0
+        all_tasks = self.running_task_count()
+        n_sessions = len(self.sessions)
+        return (
+            f" Ikabot v{self.executor_version} | Executor PID: {pid_str} | "
+            f"Active: {acct_str} | Proxy: {proxy_str} | "
+            f"Tasks: {acct_tasks} (All: {all_tasks}) | Accounts: {n_sessions} "
+        )
+
+    def format_expired_banner(self) -> Optional[str]:
+        expired = self.expired_accounts()
+        if not expired:
+            return None
+        if self.active_account_key is not None:
+            for ak, sess, reason in expired:
+                if ak == self.active_account_key:
+                    return (
+                        f" [!] SESSION EXPIRED for {format_account_label(sess)} ({reason}) "
+                        f"— Press [R] to re-auth (cookie / token / password). "
+                        f"Other accounts keep running unaffected. "
+                    )
+        ak, sess, reason = expired[0]
+        extra = f" (+{len(expired) - 1} more)" if len(expired) > 1 else ""
+        return (
+            f" [!] Session expired for {format_account_label(sess)}{extra} ({reason}) "
+            f"— Press [R] to re-auth or [a] for Accounts. "
+        )
+
+    def format_tasks_table(self) -> str:
+        rows = self.visible_tasks(include_finished=False)
+        mode_label = (
+            "Current Account"
+            if self.view_mode == "current"
+            else f"All Accounts ({len(self.sessions)})"
+        )
+        header_line = f" Running Tasks — [{mode_label}] (press 'v' to toggle)"
+        if not rows:
+            return f"{header_line}\n   (no running tasks)"
+
+        show_acct = self.view_mode == "all"
+        rendered_rows: List[Tuple[str, ...]] = []
+        for rec in rows:
+            tid_s = str(rec.get("task_id", rec.get("pid", "?")))
+            act_s = str(rec.get("action", ""))
+            date_val = rec.get("date")
+            try:
+                dt_s = datetime.datetime.fromtimestamp(float(date_val)).strftime(
+                    "%b %d %H:%M:%S"
+                )
+            except Exception:
+                dt_s = "-"
+            status_s = str(rec.get("status", ""))
+            if show_acct:
+                ak = rec.get("account_key") or ["", "", "", ""]
+                acct_s = f"{ak[1]}@s{ak[2]}-{ak[3]}" if len(ak) == 4 else "?"
+                rendered_rows.append((tid_s, acct_s, act_s, dt_s, status_s))
+            else:
+                rendered_rows.append((tid_s, act_s, dt_s, status_s))
+
+        if show_acct:
+            headers = ("ID", "Account", "Task", "Started", "Status")
+        else:
+            headers = ("ID", "Task", "Started", "Status")
+
+        widths = [
+            max(len(headers[i]), *(len(r[i]) for r in rendered_rows))
+            for i in range(len(headers))
+        ]
+        sep = " | "
+        hdr = "   " + sep.join(headers[i].ljust(widths[i]) for i in range(len(headers)))
+        rule = "   " + "-+-".join("-" * w for w in widths)
+        lines = [header_line, hdr, rule]
+        for r in rendered_rows:
+            lines.append("   " + sep.join(r[i].ljust(widths[i]) for i in range(len(headers))))
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Client-side Email & Password Lobby Login (delegates to AsyncSession)
+# ---------------------------------------------------------------------------
+
+async def interactive_email_password_login(
+    *,
+    email: Optional[str] = None,
+    password: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run interactive Gameforge lobby login (email + password, 2FA OTP,
+    interactive captcha, blackbox / manual blackbox / gf-token fallback)
+    via ``AsyncSession.interactive_login(..., lobby_only=True)``.
+
+    Returns a dict ``{"gf_token", "email", "user_agent", "locale", "gf_lang", "timezone_id"}``
+    or ``None`` if cancelled.
+    """
+    from ikabot.web.session import AsyncSession
+
+    return await AsyncSession.interactive_login(
+        mail=email,
+        password=password,
+        lobby_only=True,
+        prompt_fn=prompt_text_async,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Account TUI Controller & prompt_toolkit Application
+# ---------------------------------------------------------------------------
+
+class IkabotTUI:
+    """Thin prompt_toolkit multi-account TUI talking to the background Executor."""
+
+    def __init__(
+        self,
+        *,
+        client: Optional[AsyncExecutorClient] = None,
+        data_dir: Optional[Union[str, os.PathLike]] = None,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        authkey: Optional[str] = None,
+        auto_start: bool = True,
+    ) -> None:
+        self._owns_client = client is None
+        self.client = client or AsyncExecutorClient(
+            data_dir=data_dir,
+            host=host,
+            port=port,
+            authkey=authkey,
+            client_name="tui",
+            auto_start=auto_start,
+        )
+        self.state = TUIDashboardState()
+        self._event_task: Optional[asyncio.Task] = None
+        self._active_app: Any = None
+        self._task_waiters: Dict[int, List[asyncio.Event]] = {}
+        self._connected = False
+
+    async def connect(self) -> None:
+        if self._connected:
+            return
+        if not self.client.connected:
+            await self.client.connect()
+        ping_info = await self.client.ping()
+        self.state.apply_ping(ping_info)
+        await self.client.subscribe(include_logs=False)
+        self._event_task = asyncio.create_task(
+            self._consume_events(), name="ikabot-tui-events"
+        )
+        await self.refresh()
+        self._connected = True
+
+    async def close(self) -> None:
+        """Disconnect TUI cleanly without stopping the Executor or logging out accounts."""
+        self._connected = False
+        ev_task = self._event_task
+        self._event_task = None
+        if ev_task is not None and not ev_task.done():
+            ev_task.cancel()
+            try:
+                await ev_task
+            except asyncio.CancelledError:
+                pass
+        if self._owns_client:
+            await self.client.close()
+
+    async def refresh(self) -> None:
+        sessions_res, tasks_res = await asyncio.gather(
+            self.client.list_sessions(),
+            self.client.list_tasks(include_finished=False),
+        )
+        self.state.apply_sessions(sessions_res.get("sessions", []))
+        self.state.apply_tasks(tasks_res.get("tasks", []))
+        self._notify_ui()
+
+    def _notify_ui(self) -> None:
+        app = self._active_app
+        if app is not None:
+            try:
+                app.invalidate()
+            except Exception:
+                pass
+
+    def handle_event(self, envelope: Dict[str, Any]) -> None:
+        event_name = self.state.apply_event(envelope)
+        if event_name and event_name.startswith("task_"):
+            tid = (envelope.get("data") or {}).get("task_id")
+            if tid is not None:
+                for waiter in list(self._task_waiters.get(int(tid), [])):
+                    waiter.set()
+        self._notify_ui()
+
+    async def _consume_events(self) -> None:
+        try:
+            async for envelope in self.client.events():
+                self.handle_event(envelope)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.debug("TUI event consumer ended", exc_info=True)
+
+    # --- Account actions ---
+
+    def select_account(self, account_key: Any) -> bool:
+        ok = self.state.set_active_account(account_key)
+        if ok:
+            sess = self.state.active_session()
+            if sess is not None:
+                self.state.notice = f"Switched active account to {format_account_label(sess)}"
+            self._notify_ui()
+        return ok
+
+    def toggle_view_mode(self) -> str:
+        mode = self.state.toggle_view_mode()
+        self.state.notice = f"Task view: {'All Accounts' if mode == 'all' else 'Current Account'}"
+        self._notify_ui()
+        return mode
+
+    async def detach_account(
+        self, account_key: Any, *, stop_tasks: bool = False
+    ) -> Dict[str, Any]:
+        res = await self.client.detach_session(account_key, stop_tasks=stop_tasks)
+        await self.refresh()
+        self.state.notice = f"Detached account {account_key_to_list(account_key)[1]}"
+        return res
+
+    async def _attach_selected_worlds(
+        self,
+        email: str,
+        worlds: Sequence[Dict[str, Any]],
+        *,
+        gf_token: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        allow_cookie_fallback: bool = True,
+    ) -> List[Dict[str, Any]]:
+        attached: List[Dict[str, Any]] = []
+        meta = metadata or {}
+        for acc in worlds:
+            mundo = str(acc.get("mundo", ""))
+            servidor = str(acc.get("servidor", ""))
+            player = str(acc.get("name") or acc.get("username") or "")
+            world_spec = f"s{mundo}-{servidor}" if mundo and servidor else None
+            try:
+                summary = await self.client.attach_session(
+                    email=email or None,
+                    world=world_spec,
+                    server=servidor or None,
+                    player=player or None,
+                    account_id=acc.get("account_id"),
+                    user_agent=meta.get("user_agent"),
+                    locale=meta.get("locale"),
+                    gf_lang=meta.get("gf_lang"),
+                    timezone_id=meta.get("timezone_id"),
+                )
+                attached.append(summary)
+            except RPCError as exc:
+                print(
+                    f"{bcolors.RED}[ERROR]{bcolors.ENDC} Could not attach "
+                    f"{player} ({world_spec}): {exc}"
+                )
+                if not allow_cookie_fallback:
+                    continue
+                if await prompt_confirm_async(
+                    "Provide browser 'ikariam' cookie manually for this world?",
+                    default=False,
+                ):
+                    cookie_val = await prompt_text_async(
+                        f"Enter 'ikariam' cookie for {world_spec}: ", allow_empty=True
+                    )
+                    if cookie_val and cookie_val.strip():
+                        ck = cookie_val.strip().split("=")[-1]
+                        cookies = {"ikariam": ck}
+                        if gf_token:
+                            cookies["gf-token-production"] = gf_token
+                        try:
+                            summary = await self.client.attach_session(
+                                email=email or "",
+                                world=world_spec,
+                                server=servidor,
+                                player=player,
+                                cookies=cookies,
+                                user_agent=meta.get("user_agent"),
+                                locale=meta.get("locale"),
+                                gf_lang=meta.get("gf_lang"),
+                                timezone_id=meta.get("timezone_id"),
+                                login_servidor=acc.get("login_servidor"),
+                                account_group=acc.get("account_group"),
+                                word=acc.get("word"),
+                                verify=True,
+                            )
+                            attached.append(summary)
+                        except RPCError as exc2:
+                            print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Cookie attach failed: {exc2}")
+
+        if attached:
+            await self.refresh()
+            self.select_account(attached[0]["account_key"])
+            self.state.notice = f"Attached {len(attached)} account(s)."
+        return attached
+
+    async def add_account_with_token(
+        self,
+        gf_token: Optional[str] = None,
+        *,
+        email: Optional[str] = None,
+        selected_indices: Optional[Sequence[int]] = None,
+        allow_cookie_fallback: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Flow 2: Add account(s) via ``gf-token-production`` token only."""
+        if gf_token is None:
+            print("\n=== Add Account via gf-token-production ===")
+            print("1. Log into the Ikariam lobby in your browser.")
+            print("2. Open DevTools Console (F12 or Ctrl+Shift+J) and run:")
+            print(f"   {DEVTOOLS_GF_TOKEN_SNIPPET}")
+            print("3. Paste the token value below.\n")
+            gf_token = await prompt_text_async("gf-token-production (blank to cancel): ", allow_empty=True)
+            if not gf_token or not gf_token.strip():
+                return []
+
+        res = await self.client.login_with_token(gf_token, email=email)
+        resolved_email = res.get("email") or ""
+        accounts = res.get("accounts") or []
+        if not accounts:
+            print(f"No unblocked Ikariam accounts found on lobby '{resolved_email}'.")
+            return []
+
+        if selected_indices is not None:
+            picked = [accounts[i] for i in selected_indices if 0 <= i < len(accounts)]
+        elif len(accounts) == 1:
+            picked = list(accounts)
+        else:
+            choices = []
+            for acc in accounts:
+                tag = " [attached]" if acc.get("attached") else ""
+                label = (
+                    f"{acc['name']} — s{acc['mundo']}-{acc['servidor']} "
+                    f"({acc.get('word', '')}){tag}"
+                )
+                choices.append((acc, label, False))
+            picked = await prompt_multi_choice_async(
+                f"Select world(s) to attach for {resolved_email}:",
+                choices,
+                allow_cancel=True,
+            )
+            if not picked:
+                return []
+
+        return await self._attach_selected_worlds(
+            resolved_email,
+            picked,
+            gf_token=gf_token,
+            allow_cookie_fallback=allow_cookie_fallback,
+        )
+
+    async def add_account_from_saved(
+        self,
+        *,
+        email: Optional[str] = None,
+        selected_indices: Optional[Sequence[int]] = None,
+        allow_cookie_fallback: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Flow 3: Attach saved account(s) from disk (~/.ikabot/users/*.json)."""
+        saved = await self.client.list_saved_accounts()
+        lobbies = saved.get("lobbies") or []
+        if not lobbies:
+            print("No saved accounts found on disk.")
+            return []
+
+        chosen_lobby: Optional[Dict[str, Any]] = None
+        if email is not None:
+            target_low = email.strip().lower()
+            for lob in lobbies:
+                if (lob.get("email") or "").strip().lower() == target_low:
+                    chosen_lobby = lob
+                    break
+            if chosen_lobby is None:
+                return []
+        elif len(lobbies) == 1:
+            chosen_lobby = lobbies[0]
+        else:
+            lobby_choices = []
+            for lob in lobbies:
+                em = lob.get("email") or "default_user"
+                tok_tag = "lobby token saved" if lob.get("has_lobby_token") else "world cookies only"
+                n_saved = len(lob.get("accounts") or [])
+                lobby_choices.append((lob, f"{em} ({n_saved} saved world(s), {tok_tag})"))
+            chosen_lobby = await prompt_choice_async(
+                "Select a saved lobby account:", lobby_choices, allow_cancel=True
+            )
+            if chosen_lobby is None:
+                return []
+
+        lob_email = chosen_lobby.get("email") or ""
+        world_entries: List[Dict[str, Any]] = []
+        if chosen_lobby.get("has_lobby_token"):
+            try:
+                live = await self.client.list_lobby_accounts(lob_email or "default_user")
+                world_entries = live.get("accounts") or []
+            except RPCError as exc:
+                print(f"Could not query live lobby accounts ({exc}); falling back to saved disk entries.")
+
+        if not world_entries:
+            for item in chosen_lobby.get("accounts") or []:
+                world_entries.append(
+                    {
+                        "name": item.get("username", ""),
+                        "mundo": str(item.get("mundo", "")),
+                        "servidor": str(item.get("servidor", "")),
+                        "word": f"s{item.get('mundo', '')}-{item.get('servidor', '')}",
+                        "attached": bool(item.get("attached")),
+                    }
+                )
+
+        if not world_entries:
+            print(f"No worlds found for '{lob_email or 'default_user'}'.")
+            return []
+
+        if selected_indices is not None:
+            picked = [world_entries[i] for i in selected_indices if 0 <= i < len(world_entries)]
+        elif len(world_entries) == 1:
+            picked = list(world_entries)
+        else:
+            choices = []
+            for acc in world_entries:
+                tag = " [attached]" if acc.get("attached") else ""
+                label = f"{acc['name']} — s{acc['mundo']}-{acc['servidor']} ({acc.get('word', '')}){tag}"
+                choices.append((acc, label, False))
+            picked = await prompt_multi_choice_async(
+                f"Select world(s) to attach for {lob_email or 'default_user'}:",
+                choices,
+                allow_cancel=True,
+            )
+            if not picked:
+                return []
+
+        return await self._attach_selected_worlds(
+            lob_email,
+            picked,
+            allow_cookie_fallback=allow_cookie_fallback,
+        )
+
+    async def add_account_with_credentials(
+        self,
+        *,
+        email: Optional[str] = None,
+        password: Optional[str] = None,
+        selected_indices: Optional[Sequence[int]] = None,
+        allow_cookie_fallback: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Flow 1: Interactive Email & Password login -> save token -> attach world(s)."""
+        login_result = await interactive_email_password_login(
+            email=email, password=password
+        )
+        if not login_result:
+            return []
+
+        gf_token = login_result["gf_token"]
+        res = await self.client.login_with_token(gf_token, email=login_result["email"])
+        resolved_email = res.get("email") or login_result["email"]
+        accounts = res.get("accounts") or []
+        if not accounts:
+            print(f"No unblocked Ikariam accounts found on lobby '{resolved_email}'.")
+            return []
+
+        if selected_indices is not None:
+            picked = [accounts[i] for i in selected_indices if 0 <= i < len(accounts)]
+        elif len(accounts) == 1:
+            picked = list(accounts)
+        else:
+            choices = []
+            for acc in accounts:
+                tag = " [attached]" if acc.get("attached") else ""
+                label = (
+                    f"{acc['name']} — s{acc['mundo']}-{acc['servidor']} "
+                    f"({acc.get('word', '')}){tag}"
+                )
+                choices.append((acc, label, False))
+            picked = await prompt_multi_choice_async(
+                f"Select world(s) to attach for {resolved_email}:",
+                choices,
+                allow_cancel=True,
+            )
+            if not picked:
+                return []
+
+        return await self._attach_selected_worlds(
+            resolved_email,
+            picked,
+            gf_token=gf_token,
+            metadata=login_result,
+            allow_cookie_fallback=allow_cookie_fallback,
+        )
+
+    async def add_account_wizard(self) -> List[Dict[str, Any]]:
+        """Interactive 3-flow Add Account wizard."""
+        flow = await prompt_choice_async(
+            "Add Account — Choose authentication method:",
+            [
+                ("credentials", "Email & Password (supports 2FA / captcha / blackbox)"),
+                ("token", "gf-token-production token only (no password / lobby blackbox needed)"),
+                ("saved", "Saved account on disk (~/.ikabot/users/)"),
+            ],
+            allow_cancel=True,
+            cancel_label="Cancel",
+        )
+        if flow is None:
+            return []
+        try:
+            if flow == "credentials":
+                return await self.add_account_with_credentials()
+            if flow == "token":
+                return await self.add_account_with_token()
+            if flow == "saved":
+                return await self.add_account_from_saved()
+        except RPCError as exc:
+            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+            await enter_async()
+        except Exception as exc:
+            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+            await enter_async()
+        return []
+
+    async def reauth_account(
+        self,
+        account_key: Any,
+        *,
+        mode: Optional[str] = None,
+        cookie: Optional[str] = None,
+        gf_token: Optional[str] = None,
+    ) -> bool:
+        """Re-authenticate an expired (or active) account without touching other accounts."""
+        ak = normalize_account_key(account_key)
+        email, username, mundo, servidor = ak
+        world_spec = f"s{mundo}-{servidor}"
+
+        if mode is None:
+            mode = await prompt_choice_async(
+                f"Re-authenticate {username} @ {world_spec}:",
+                [
+                    ("cookie", "Import browser 'ikariam' cookie"),
+                    ("token", "Provide fresh 'gf-token-production' token"),
+                    ("credentials", "Re-login with Email & Password"),
+                    ("retry", "Retry attach using saved lobby token"),
+                ],
+                allow_cancel=True,
+                cancel_label="Cancel",
+            )
+            if mode is None:
+                return False
+
+        try:
+            if mode == "cookie":
+                if cookie is None:
+                    cookie = await prompt_text_async(
+                        f"Paste 'ikariam' cookie for {world_spec}: ", allow_empty=True
+                    )
+                if not cookie or not cookie.strip():
+                    return False
+                res = await self.client.session_import_cookie(ak, cookie.strip())
+                if res.get("ok"):
+                    await self.refresh()
+                    self.state.notice = f"Re-authenticated {username} @ {world_spec} via cookie."
+                    return True
+                print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {res.get('message', 'Cookie rejected.')}")
+                return False
+
+            if mode == "token":
+                if gf_token is None:
+                    print(f"\nDevTools Console snippet:\n  {DEVTOOLS_GF_TOKEN_SNIPPET}\n")
+                    gf_token = await prompt_text_async(
+                        "Enter gf-token-production: ", allow_empty=True
+                    )
+                if not gf_token or not gf_token.strip():
+                    return False
+                res = await self.client.login_with_token(gf_token, email=email or None)
+                resolved_email = res.get("email") or email
+                await self.client.attach_session(
+                    email=resolved_email or None,
+                    world=world_spec,
+                    server=servidor,
+                    player=username,
+                )
+                await self.refresh()
+                self.state.notice = f"Re-authenticated {username} @ {world_spec} via token."
+                return True
+
+            if mode == "credentials":
+                login_res = await interactive_email_password_login(email=email or None)
+                if not login_res:
+                    return False
+                await self.client.login_with_token(
+                    login_res["gf_token"], email=login_res["email"]
+                )
+                await self.client.attach_session(
+                    email=login_res["email"],
+                    world=world_spec,
+                    server=servidor,
+                    player=username,
+                )
+                await self.refresh()
+                self.state.notice = f"Re-authenticated {username} @ {world_spec}."
+                return True
+
+            if mode == "retry":
+                await self.client.attach_session(
+                    email=email or None,
+                    world=world_spec,
+                    server=servidor,
+                    player=username,
+                )
+                await self.refresh()
+                self.state.notice = f"Re-attached {username} @ {world_spec}."
+                return True
+        except RPCError as exc:
+            print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Re-authentication failed: {exc}")
+            return False
+        return False
+
+    async def account_manager_flow(self, *, startup: bool = False) -> bool:
+        """Interactive Account Manager: switch, add, detach, or re-auth accounts.
+
+        Returns True if an account is active (or user stays in TUI), False if user
+        cancels out of startup with no accounts attached.
+        """
+        while True:
+            await self.refresh()
+            sessions = list(self.state.sessions.items())
+            if startup and not sessions:
+                attached = await self.add_account_wizard()
+                if attached:
+                    return True
+                if not await prompt_confirm_async("No account attached. Try adding an account again?", default=True):
+                    return False
+                continue
+
+            choices: List[Tuple[Any, str]] = []
+            for ak, sess in sessions:
+                marker = " [ACTIVE]" if ak == self.state.active_account_key else ""
+                state_tag = " [EXPIRED]" if sess.get("state") == "expired" else ""
+                tcount = sess.get("task_count", 0)
+                proxy_tag = f" | proxy: {format_proxy_label(sess.get('proxy'))}" if (sess.get("proxy") or {}).get("set") else ""
+                choices.append(
+                    (
+                        ("select", ak),
+                        f"{format_account_label(sess)}{marker}{state_tag} — {tcount} task(s){proxy_tag}",
+                    )
+                )
+            choices.append((("add", None), "+ Add Account (Email/Password, gf-token, or Saved)"))
+            if sessions:
+                choices.append((("detach", None), "- Detach an Account"))
+            if self.state.expired_accounts():
+                choices.append((("reauth", None), "! Re-authenticate Expired Account"))
+
+            title = (
+                "Select an attached account (zero re-login) or add a new account:"
+                if startup
+                else "Multi-Account Manager:"
+            )
+            picked = await prompt_choice_async(
+                title,
+                choices,
+                allow_cancel=True,
+                cancel_label="Exit TUI" if startup else "Back to Dashboard",
+            )
+            if picked is None:
+                return not startup or self.state.active_account_key is not None
+
+            kind, payload = picked
+            if kind == "select":
+                self.select_account(payload)
+                return True
+            if kind == "add":
+                attached = await self.add_account_wizard()
+                if attached and startup:
+                    return True
+            elif kind == "detach":
+                det_choices = [
+                    (ak, f"{format_account_label(sess)} ({sess.get('task_count', 0)} task(s))")
+                    for ak, sess in sessions
+                ]
+                target_ak = await prompt_choice_async(
+                    "Select account to detach:", det_choices, allow_cancel=True
+                )
+                if target_ak is not None:
+                    running_n = self.state.running_task_count(target_ak)
+                    stop_tasks = False
+                    if running_n > 0:
+                        stop_tasks = await prompt_confirm_async(
+                            f"Stop {running_n} running task(s) for this account too?",
+                            default=False,
+                        )
+                    try:
+                        await self.detach_account(target_ak, stop_tasks=stop_tasks)
+                    except RPCError as exc:
+                        print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+                        await enter_async()
+            elif kind == "reauth":
+                expired = self.state.expired_accounts()
+                if len(expired) == 1:
+                    await self.reauth_account(expired[0][0])
+                elif expired:
+                    ex_choices = [
+                        (ak, f"{format_account_label(sess)} ({reason})")
+                        for ak, sess, reason in expired
+                    ]
+                    target_ak = await prompt_choice_async(
+                        "Select expired account to re-authenticate:", ex_choices, allow_cancel=True
+                    )
+                    if target_ak is not None:
+                        await self.reauth_account(target_ak)
+
+    # --- ProxySession & Configurator Host ---
+
+    def make_async_proxy_session(
+        self, account_key: Optional[Any] = None
+    ) -> AsyncProxySession:
+        """Create an AsyncProxySession bound to this TUI's AsyncExecutorClient."""
+        ak = (
+            normalize_account_key(account_key)
+            if account_key is not None
+            else self.state.active_account_key
+        )
+        if ak is None:
+            raise RuntimeError("No active account selected.")
+        sess_info = self.state.sessions.get(ak) or {"account_key": list(ak)}
+        proxy = self.client.proxy_session(
+            sess_info,
+            word=sess_info.get("word"),
+            host=sess_info.get("host"),
+        )
+        proxy._proxy_info = sess_info.get("proxy")
+        return proxy
+
+    def make_sync_proxy_session(
+        self, account_key: Optional[Any] = None
+    ) -> Tuple[ExecutorClient, SyncProxySession]:
+        """Create a sync ExecutorClient + SyncProxySession bound to the same Executor."""
+        ak = (
+            normalize_account_key(account_key)
+            if account_key is not None
+            else self.state.active_account_key
+        )
+        if ak is None:
+            raise RuntimeError("No active account selected.")
+        sess_info = self.state.sessions.get(ak) or {"account_key": list(ak)}
+        sync_client = ExecutorClient(
+            data_dir=self.client._data_dir,
+            host=self.client._host,
+            port=self.client._port,
+            authkey=self.client._authkey,
+            client_name="tui-configurator",
+            auto_start=False,
+        )
+        sync_client.connect()
+        proxy = sync_client.proxy_session(
+            sess_info,
+            word=sess_info.get("word"),
+            host=sess_info.get("host"),
+        )
+        proxy._proxy_info = sess_info.get("proxy")
+        return sync_client, proxy
+
+    async def run_configurator(
+        self,
+        fn: Callable[..., Any],
+        account_key: Optional[Any] = None,
+        *,
+        predetermined_input: Optional[List[Any]] = None,
+        on_blocking: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Run a @configurator (or plain config function) directly with ``event=None``.
+
+        Passes an ``AsyncProxySession`` to native ``async def`` configurators and a
+        ``SyncProxySession`` to sync configurators, strips ``"session"``, submits via
+        ``start_task``, and watches live progress when ``blocking=True``.
+        """
+        ak = (
+            normalize_account_key(account_key)
+            if account_key is not None
+            else self.state.active_account_key
+        )
+        if ak is None:
+            self.state.notice = "Select or add an account first."
+            return None
+
+        sess_info = self.state.sessions.get(ak)
+        if sess_info is not None and sess_info.get("state") == "expired":
+            self.state.notice = "Active account is expired — press [R] to re-authenticate."
+            return None
+
+        is_async_fn = inspect.iscoroutinefunction(fn)
+        sync_client: Optional[ExecutorClient] = None
+        if is_async_fn:
+            proxy: Any = self.make_async_proxy_session(ak)
+        else:
+            sync_client, proxy = await asyncio.to_thread(self.make_sync_proxy_session, ak)
+
+        prev_banner_sess = gui.get_active_session()
+        gui.set_active_session(proxy)
+        pred = list(predetermined_input) if predetermined_input is not None else []
+        try:
+            is_cfg = bool(getattr(fn, "_is_configurator", False))
+            if is_cfg:
+                if is_async_fn:
+                    result = await fn(proxy, None, None, pred)
+                else:
+                    result = await asyncio.to_thread(fn, proxy, None, None, pred)
+            else:
+                if is_async_fn:
+                    await fn(proxy, None, None, pred)
+                else:
+                    await asyncio.to_thread(fn, proxy, None, None, pred)
+                result = None
+        except KeyboardInterrupt:
+            self.state.notice = "Action cancelled."
+            return None
+        except RPCError as exc:
+            self.state.notice = f"Executor error: {exc}"
+            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+            await enter_async()
+            return None
+        finally:
+            gui.set_active_session(prev_banner_sess)
+            if sync_client is not None:
+                await asyncio.to_thread(sync_client.close)
+
+        if not isinstance(result, dict):
+            await self.refresh()
+            return None
+
+        clean_config = {k: v for k, v in result.items() if k != "session"}
+        task_name = getattr(fn, "_task_name", None) or getattr(fn, "__name__", "")
+        try:
+            started = await self.client.start_task(
+                task=task_name,
+                config=clean_config,
+                account_key=ak,
+            )
+        except RPCError as exc:
+            self.state.notice = f"Failed to start {task_name}: {exc}"
+            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} Failed to start {task_name}: {exc}")
+            await enter_async()
+            return None
+
+        self.state.notice = f"Started task #{started['task_id']} ({started['task']})"
+
+        if getattr(fn, "_blocking", False):
+            if on_blocking is not None:
+                res_cb = on_blocking(started)
+                if inspect.isawaitable(res_cb):
+                    await res_cb
+            else:
+                outcome = await self.watch_blocking_task(
+                    int(started["task_id"]), started["task"]
+                )
+                if outcome == "detached":
+                    self.state.notice = (
+                        f"Detached from task #{started['task_id']} ({started['task']}); "
+                        "still running in Executor."
+                    )
+                elif outcome == "cancelled":
+                    self.state.notice = f"Cancelled task #{started['task_id']} ({started['task']})."
+                elif outcome == "failed":
+                    self.state.notice = f"Task #{started['task_id']} ({started['task']}) failed."
+                else:
+                    self.state.notice = f"Task #{started['task_id']} ({started['task']}) finished."
+
+        await self.refresh()
+        return started
+
+    async def watch_blocking_task(
+        self,
+        task_id: int,
+        action: str = "",
+        *,
+        detach_event: Optional[asyncio.Event] = None,
+        cancel_event: Optional[asyncio.Event] = None,
+        input: Any = None,
+        output: Any = None,
+    ) -> str:
+        """Watch live progress events for a ``blocking=True`` task.
+
+        Allows detaching (``[d]`` or ``detach_event``) leaving the task running in
+        the Executor, or cancelling (``[Ctrl+C]`` or ``cancel_event``) via ``stop_task``.
+        """
+        tid = int(task_id)
+        updated_ev = asyncio.Event()
+        self._task_waiters.setdefault(tid, []).append(updated_ev)
+        started_at = time.monotonic()
+
+        try:
+            # Fetch initial snapshot in case the task already reached a terminal state
+            try:
+                snap = (await self.client.get_task(tid)).get("task")
+                if isinstance(snap, dict):
+                    self.state.tasks[tid] = snap
+                    if snap.get("state") in TERMINAL_TASK_STATES:
+                        return str(snap["state"])
+            except RPCError:
+                pass
+
+            # Programmatic / non-TTY watcher mode
+            use_ptk = (
+                (is_interactive_tty() or (input is not None and output is not None))
+                and detach_event is None
+                and cancel_event is None
+            )
+            if not use_ptk:
+                while True:
+                    rec = self.state.tasks.get(tid) or {}
+                    cur_state = rec.get("state")
+                    if cur_state in TERMINAL_TASK_STATES:
+                        return str(cur_state)
+                    if detach_event is not None and detach_event.is_set():
+                        return "detached"
+                    if cancel_event is not None and cancel_event.is_set():
+                        await self.client.stop_task(task_id=tid)
+                        return "cancelled"
+
+                    updated_ev.clear()
+                    wait_tasks = [asyncio.create_task(updated_ev.wait())]
+                    if detach_event is not None:
+                        wait_tasks.append(asyncio.create_task(detach_event.wait()))
+                    if cancel_event is not None:
+                        wait_tasks.append(asyncio.create_task(cancel_event.wait()))
+                    try:
+                        await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED, timeout=1.0)
+                    finally:
+                        for wt in wait_tasks:
+                            if not wt.done():
+                                wt.cancel()
+                        await asyncio.gather(*wait_tasks, return_exceptions=True)
+
+            # Interactive prompt_toolkit live progress watcher
+            from prompt_toolkit.application import Application
+            from prompt_toolkit.key_binding import KeyBindings
+            from prompt_toolkit.layout import HSplit, Layout, Window
+            from prompt_toolkit.layout.controls import FormattedTextControl
+            from prompt_toolkit.styles import Style
+
+            outcome_holder = {"result": None}
+
+            def _render():
+                rec = self.state.tasks.get(tid) or {}
+                elapsed = int(time.monotonic() - started_at)
+                status = rec.get("status", "running...")
+                state = rec.get("state", "running")
+                err = rec.get("error")
+                lines = [
+                    ("class:title", f" Running blocking task #{tid}: {action or rec.get('action', '')}\n\n"),
+                    ("", f"   State:   {state}\n"),
+                    ("", f"   Status:  {status}\n"),
+                    ("", f"   Elapsed: {elapsed}s\n"),
+                ]
+                if err:
+                    lines.append(("class:error", f"   Error:   {err}\n"))
+                lines.append(("", "\n"))
+                lines.append(("class:footer", " [d] Detach (keep running in Executor) | [Ctrl+C] Cancel task "))
+                return lines
+
+            kb = KeyBindings()
+
+            @kb.add("d")
+            def _detach(event):
+                outcome_holder["result"] = "detached"
+                event.app.exit(result="detached")
+
+            @kb.add("c-c")
+            def _cancel(event):
+                outcome_holder["result"] = "cancel_requested"
+                event.app.exit(result="cancel_requested")
+
+            style = Style.from_dict(
+                {
+                    "title": "bold fg:ansicyan",
+                    "error": "bold fg:ansired",
+                    "footer": "fg:ansiyellow",
+                }
+            )
+            progress_app = Application(
+                layout=Layout(HSplit([Window(FormattedTextControl(_render))])),
+                key_bindings=kb,
+                style=style,
+                full_screen=False,
+                input=input,
+                output=output,
+            )
+
+            monitor_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+
+            async def _auto_finish_monitor():
+                try:
+                    while True:
+                        rec = self.state.tasks.get(tid) or {}
+                        cur_state = rec.get("state")
+                        if cur_state in TERMINAL_TASK_STATES:
+                            outcome_holder["result"] = cur_state
+                            if not progress_app.is_running:
+                                await asyncio.sleep(0.02)
+                                continue
+                            try:
+                                progress_app.exit(result=cur_state)
+                                return
+                            except Exception:
+                                await asyncio.sleep(0.02)
+                                continue
+                        if progress_app.is_running:
+                            try:
+                                progress_app.invalidate()
+                            except Exception:
+                                pass
+                        updated_ev.clear()
+                        try:
+                            await asyncio.wait_for(updated_ev.wait(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            pass
+                except asyncio.CancelledError:
+                    return
+
+            def _start_monitor():
+                if monitor_holder["task"] is None:
+                    monitor_holder["task"] = asyncio.create_task(_auto_finish_monitor())
+
+            progress_app.pre_run_callables.append(_start_monitor)
+
+            prev_app = self._active_app
+            self._active_app = progress_app
+            try:
+                res = await progress_app.run_async()
+            finally:
+                self._active_app = prev_app
+                monitor = monitor_holder["task"]
+                if monitor is not None and not monitor.done():
+                    monitor.cancel()
+                    try:
+                        await monitor
+                    except asyncio.CancelledError:
+                        pass
+
+            if res == "cancel_requested":
+                await self.client.stop_task(task_id=tid)
+                return "cancelled"
+            if res in TERMINAL_TASK_STATES:
+                rec = self.state.tasks.get(tid) or {}
+                print(
+                    f"\nTask #{tid} ({action}) {res}: {rec.get('status', '')}"
+                )
+                if rec.get("error"):
+                    print(f"{bcolors.RED}Error:{bcolors.ENDC} {rec['error']}")
+                if input is None and output is None:
+                    await enter_async()
+                return str(res)
+            return str(res or "detached")
+        finally:
+            waiters = self._task_waiters.get(tid)
+            if waiters and updated_ev in waiters:
+                waiters.remove(updated_ev)
+                if not waiters:
+                    self._task_waiters.pop(tid, None)
+
+    # --- Dashboard Application (prompt_toolkit) ---
+
+    def build_dashboard_app(self, *, input=None, output=None):
+        """Construct the interactive prompt_toolkit full-screen dashboard Application."""
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.filters import Condition
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.styles import Style
+
+        selected_idx = 0
+        number_buf = ""
+
+        def _render_status():
+            return [("class:status", self.state.format_status_bar())]
+
+        def _render_expired():
+            msg = self.state.format_expired_banner()
+            return [("class:expired", msg)] if msg else []
+
+        def _render_notice():
+            return [("class:notice", f" {self.state.notice}")] if self.state.notice else []
+
+        def _render_tasks():
+            return [("class:tasks", self.state.format_tasks_table())]
+
+        def _render_menu():
+            frags: List[Tuple[str, str]] = [("class:section", " Actions\n")]
+            for idx, item in enumerate(MENU_CATEGORIES):
+                prefix = " > " if idx == selected_idx else "   "
+                suffix = " ..." if "submenu" in item else ""
+                style = "class:selected" if idx == selected_idx else ""
+                if idx == selected_idx:
+                    frags.append(("[SetCursorPosition]", ""))
+                frags.append((style, f"{prefix}({item['id']:>2}) {item['label']}{suffix}\n"))
+            return frags
+
+        def _render_footer():
+            jump = f" | Jump: {number_buf}" if number_buf else ""
+            return [
+                (
+                    "class:footer",
+                    " [↑/↓ + Enter or #] Run | [a] Accounts | [s] Switch | "
+                    "[v] Current/All Tasks | [x] Stop Task | [R] Re-auth | "
+                    f"[r] Refresh | [q] Quit TUI{jump} ",
+                )
+            ]
+
+        kb = KeyBindings()
+
+        @kb.add("up")
+        @kb.add("k")
+        def _up(event):
+            nonlocal selected_idx, number_buf
+            number_buf = ""
+            selected_idx = (selected_idx - 1) % len(MENU_CATEGORIES)
+
+        @kb.add("down")
+        @kb.add("j")
+        def _down(event):
+            nonlocal selected_idx, number_buf
+            number_buf = ""
+            selected_idx = (selected_idx + 1) % len(MENU_CATEGORIES)
+
+        @kb.add("backspace")
+        def _bs(event):
+            nonlocal number_buf
+            number_buf = number_buf[:-1]
+
+        @kb.add("escape")
+        def _esc(event):
+            nonlocal number_buf
+            number_buf = ""
+
+        for ch in "0123456789":
+            @kb.add(ch)
+            def _digit(event, d=ch):
+                nonlocal selected_idx, number_buf
+                number_buf = (number_buf + d)[-2:]
+                val = int(number_buf)
+                if 1 <= val <= len(MENU_CATEGORIES):
+                    selected_idx = val - 1
+                elif len(number_buf) == 2 and 1 <= int(d) <= len(MENU_CATEGORIES):
+                    number_buf = d
+                    selected_idx = int(d) - 1
+
+        @kb.add("enter")
+        def _enter(event):
+            nonlocal number_buf
+            number_buf = ""
+            event.app.exit(result=("menu", MENU_CATEGORIES[selected_idx]))
+
+        @kb.add("v")
+        def _toggle_view(event):
+            self.toggle_view_mode()
+            event.app.invalidate()
+
+        @kb.add("r")
+        def _refresh(event):
+            self.state.notice = "Refreshing..."
+            asyncio.create_task(self.refresh())
+
+        @kb.add("a")
+        def _accounts(event):
+            event.app.exit(result=("accounts", None))
+
+        @kb.add("s")
+        def _switch(event):
+            event.app.exit(result=("switch", None))
+
+        @kb.add("x")
+        def _stop_task(event):
+            event.app.exit(result=("stop_task", None))
+
+        @kb.add("R")
+        def _reauth(event):
+            event.app.exit(result=("reauth", None))
+
+        @kb.add("q")
+        @kb.add("c-c")
+        def _quit(event):
+            event.app.exit(result=("quit", None))
+
+        layout = Layout(
+            HSplit(
+                [
+                    Window(FormattedTextControl(_render_status), height=1, style="class:status"),
+                    ConditionalContainer(
+                        Window(FormattedTextControl(_render_expired), height=1, style="class:expired"),
+                        filter=Condition(lambda: bool(self.state.format_expired_banner())),
+                    ),
+                    ConditionalContainer(
+                        Window(FormattedTextControl(_render_notice), height=1, style="class:notice"),
+                        filter=Condition(lambda: bool(self.state.notice)),
+                    ),
+                    Window(FormattedTextControl(_render_tasks), dont_extend_height=True),
+                    Window(height=1, char="-", style="class:divider"),
+                    Window(FormattedTextControl(_render_menu), always_hide_cursor=True),
+                    Window(FormattedTextControl(_render_footer), height=1, style="class:footer"),
+                ]
+            )
+        )
+
+        style = Style.from_dict(
+            {
+                "status": "bg:#004466 fg:#ffffff bold",
+                "expired": "bg:#aa0000 fg:#ffff66 bold",
+                "notice": "fg:#00aa88 bold",
+                "section": "bold fg:ansicyan",
+                "selected": "reverse bold",
+                "divider": "fg:ansibrightblack",
+                "footer": "bg:#222222 fg:#cccccc",
+            }
+        )
+
+        return Application(
+            layout=layout,
+            key_bindings=kb,
+            style=style,
+            full_screen=True,
+            input=input,
+            output=output,
+        )
+
+    async def _resolve_menu_selection(self, item: Dict[str, Any]) -> Optional[Callable[..., Any]]:
+        current = item
+        while "submenu" in current:
+            sub_choices = [(sub, sub["label"]) for sub in current["submenu"]]
+            picked = await prompt_choice_async(
+                current["label"],
+                sub_choices,
+                allow_cancel=True,
+                cancel_label="Back",
+            )
+            if picked is None:
+                return None
+            current = picked
+        target = current.get("target")
+        if not target:
+            return None
+        mod_path, attr_name = target
+        return _load_callable(mod_path, attr_name)
+
+    async def _quick_switch_flow(self) -> None:
+        sessions = list(self.state.sessions.items())
+        if len(sessions) <= 1:
+            await self.account_manager_flow(startup=False)
+            return
+        choices = [
+            (
+                ak,
+                f"{format_account_label(sess)}"
+                + (" [ACTIVE]" if ak == self.state.active_account_key else "")
+                + (" [EXPIRED]" if sess.get("state") == "expired" else ""),
+            )
+            for ak, sess in sessions
+        ]
+        picked = await prompt_choice_async(
+            "Switch Active Account (zero re-login):", choices, allow_cancel=True
+        )
+        if picked is not None:
+            self.select_account(picked)
+
+    async def _quick_stop_task_flow(self) -> None:
+        tasks = self.state.visible_tasks(include_finished=False)
+        if not tasks:
+            self.state.notice = "No running tasks to stop."
+            return
+        choices: List[Tuple[Any, str]] = []
+        for t in tasks:
+            ak = t.get("account_key") or ["", "", "", ""]
+            acct_tag = f" [{ak[1]}@s{ak[2]}-{ak[3]}]" if len(ak) == 4 else ""
+            choices.append(
+                (int(t["task_id"]), f"#{t['task_id']} {t['action']}{acct_tag} — {t.get('status', '')}")
+            )
+        picked = await prompt_choice_async(
+            "Select a running task to stop:", choices, allow_cancel=True
+        )
+        if picked is None:
+            return
+        try:
+            res = await self.client.stop_task(task_id=int(picked))
+            stopped = res.get("stopped") or []
+            if stopped:
+                self.state.notice = f"Stopped task #{picked}."
+            else:
+                self.state.notice = f"Task #{picked} was already finished."
+            await self.refresh()
+        except RPCError as exc:
+            self.state.notice = f"Failed to stop task #{picked}: {exc}"
+
+    async def run(self) -> None:
+        """Run the interactive multi-account TUI loop."""
+        await self.connect()
+        try:
+            # Startup: if >1 active accounts or 0 active accounts, show Account Manager;
+            # if exactly 1 active account is already attached, attach immediately with zero re-login!
+            if len(self.state.sessions) != 1:
+                ok = await self.account_manager_flow(startup=True)
+                if not ok:
+                    return
+            else:
+                only_ak = next(iter(self.state.sessions))
+                self.select_account(only_ak)
+
+            while True:
+                if self.state.executor_stopping:
+                    break
+                if self.state.active_account_key is None and not self.state.sessions:
+                    ok = await self.account_manager_flow(startup=True)
+                    if not ok:
+                        break
+
+                app = self.build_dashboard_app()
+                self._active_app = app
+                try:
+                    result = await app.run_async()
+                finally:
+                    self._active_app = None
+
+                if not result:
+                    break
+                cmd, payload = result
+
+                if cmd == "quit":
+                    break
+                elif cmd == "accounts":
+                    await self.account_manager_flow(startup=False)
+                elif cmd == "switch":
+                    await self._quick_switch_flow()
+                elif cmd == "stop_task":
+                    await self._quick_stop_task_flow()
+                elif cmd == "reauth":
+                    expired = self.state.expired_accounts()
+                    target_ak = None
+                    if self.state.active_account_key in {ak for ak, _, _ in expired}:
+                        target_ak = self.state.active_account_key
+                    elif expired:
+                        target_ak = expired[0][0]
+                    elif self.state.active_account_key is not None:
+                        target_ak = self.state.active_account_key
+                    if target_ak is not None:
+                        await self.reauth_account(target_ak)
+                elif cmd == "menu":
+                    fn = await self._resolve_menu_selection(payload)
+                    if fn is not None:
+                        await self.run_configurator(fn)
+        finally:
+            running_count = self.state.running_task_count()
+            exec_pid = self.state.executor_pid
+            await self.close()
+            if is_interactive_tty():
+                clear()
+            print(
+                f"Exited Ikabot TUI. Background Executor (PID {exec_pid or '?'}) "
+                f"and {running_count} running task(s) remain active."
+            )
+
+
+def run_tui(
+    *,
+    data_dir: Optional[Union[str, os.PathLike]] = None,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    authkey: Optional[str] = None,
+) -> None:
+    """Synchronous entrypoint launching the multi-account prompt_toolkit TUI."""
+    tui = IkabotTUI(data_dir=data_dir, host=host, port=port, authkey=authkey)
+    try:
+        asyncio.run(tui.run())
+    except KeyboardInterrupt:
+        pass

@@ -9,25 +9,25 @@ from ikabot.helpers.getJson import getCity
 from ikabot.helpers.pedirInfo import getIdsOfCities
 
 
-def getCommercialCities(session):
+async def getCommercialCities(session):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
 
     Returns
     -------
     commercial_cities : list[dict]
     """
-    cities_ids = getIdsOfCities(session)[0]
+    cities_ids = (await getIdsOfCities(session))[0]
     commercial_cities = []
     for city_id in cities_ids:
-        html = session.get(city_url + city_id)
+        html = await session.get(city_url + city_id)
         city = getCity(html)
         for pos, building in enumerate(city["position"]):
             if building["building"] == "branchOffice":
                 city["pos"] = pos
-                html = getMarketHtml(session, city)
+                html = await getMarketHtml(session, city)
                 positions = re.findall(r"<option.*?>(\d+)</option>", html)
                 city["rango"] = int(positions[-1])
                 commercial_cities.append(city)
@@ -35,17 +35,17 @@ def getCommercialCities(session):
     return commercial_cities
 
 
-def getMarketHtml(session, city):
+async def getMarketHtml(session, city):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     city : dict
     """
     url = "view=branchOffice&cityId={}&position={:d}&currentCityId={}&backgroundView=city&actionRequest={}&ajax=1".format(
         city["id"], city["pos"], city["id"], actionRequest
     )
-    data = session.post(url)
+    data = await session.post(url)
     json_data = json.loads(data, strict=False)
     return json_data[1][1][1]
 
@@ -66,11 +66,11 @@ def onSellInMarket(html):
     return [int(mad), int(vin), int(mar), int(cri), int(azu)]
 
 
-def getGold(session, city):
+async def getGold(session, city):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     city : dict
     Returns
     -------
@@ -79,7 +79,7 @@ def getGold(session, city):
     url = "view=finances&backgroundView=city&currentCityId={}&templateView=finances&actionRequest={}&ajax=1".format(
         city["id"], actionRequest
     )
-    data = session.post(url)
+    data = await session.post(url)
     json_data = json.loads(data, strict=False)
     gold = json_data[0][1]["headerData"]["gold"]
     gold = gold.split(".")[0]

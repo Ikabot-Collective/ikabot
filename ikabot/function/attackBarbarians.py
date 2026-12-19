@@ -33,11 +33,11 @@ def parse_game_int(text):
     return int(text.replace("-", "0"))
 
 
-def choose_island(session):
-    idsIslands = getIslandsIds(session)
+async def choose_island(session):
+    idsIslands = await getIslandsIds(session)
     islands = []
     for idIsland in idsIslands:
-        html = session.get(island_url + idIsland)
+        html = await session.get(island_url + idIsland)
         island = getIsland(html)
         islands.append(island)
 
@@ -83,7 +83,7 @@ def choose_island(session):
         return islands[index - 1]
 
 
-def get_barbarians_lv(session, island, ship_capacity):
+async def get_barbarians_lv(session, island, ship_capacity):
     params = {
         "view": "barbarianVillage",
         "destinationIslandId": island["id"],
@@ -95,7 +95,7 @@ def get_barbarians_lv(session, island, ship_capacity):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    resp = session.post(params=params)
+    resp = await session.post(params=params)
     resp = json.loads(resp, strict=False)
 
     level = int(math.ceil(resp[2][1]["js_islandBarbarianLevel"]["text"]))
@@ -134,7 +134,7 @@ def get_barbarians_lv(session, island, ship_capacity):
     return info
 
 
-def get_units(session, city):
+async def get_units(session, city):
     params = {
         "view": "cityMilitary",
         "activeTab": "tabUnits",
@@ -146,7 +146,7 @@ def get_units(session, city):
         "ajax": "1",
     }
 
-    resp = session.post(params=params)
+    resp = await session.post(params=params)
     resp = json.loads(resp, strict=False)
     html = resp[1][1][1]
     html = html.split('<div class="fleet')[0]
@@ -168,8 +168,8 @@ def get_units(session, city):
     return units
 
 
-def plan_attack(session, city, babarians_info):
-    total_units = get_units(session, city)
+async def plan_attack(session, city, babarians_info):
+    total_units = await get_units(session, city)
 
     if sum([total_units[unit_id]["amount"] for unit_id in total_units]) == 0:
         print("You don't have any troops in this city!")
@@ -235,7 +235,7 @@ def plan_attack(session, city, babarians_info):
 
         if last is False:
             if total_ships is None:
-                total_ships = getTotalShips(session)
+                total_ships = await getTotalShips(session)
             max_ships = total_ships - sum([ar["ships"] for ar in plan])
             if max_ships > 0:
                 attack_round["ships"] = read(
@@ -269,7 +269,7 @@ def plan_attack(session, city, babarians_info):
 
 
 
-def get_unit_data(session, city_id, unit_id):
+async def get_unit_data(session, city_id, unit_id):
     params_w = {
         "view": "unitdescription",
         "unitId": unit_id,
@@ -281,7 +281,7 @@ def get_unit_data(session, city_id, unit_id):
         "actionRequest": actionRequest,
         "ajax": 1,
     }
-    resp = session.post(params=params_w)
+    resp = await session.post(params=params_w)
     resp = json.loads(resp, strict=False)
     html = resp[1][1][1]
 
@@ -307,7 +307,7 @@ def city_is_in_island(city, island):
     return city["x"] == island["x"] and city["y"] == island["y"]
 
 
-def get_barbarians_info(session, island_id):
+async def get_barbarians_info(session, island_id):
     query = {
         "view": "barbarianVillage",
         "destinationIslandId": island_id,
@@ -316,13 +316,13 @@ def get_barbarians_info(session, island_id):
         "actionRequest": actionRequest,
         "ajax": 1,
     }
-    resp = session.post(params=query)
+    resp = await session.post(params=query)
     resp = json.loads(resp, strict=False)
     return resp
 
 
-def wait_until_can_attack(session, city, island, travel_time=0):
-    html = session.get(island_url + island["id"])
+async def wait_until_can_attack(session, city, island, travel_time=0):
+    html = await session.get(island_url + island["id"])
     island = getIsland(html)
 
     if (
@@ -330,41 +330,41 @@ def wait_until_can_attack(session, city, island, travel_time=0):
         and island["barbarians"]["destroyed"] == 0
     ):
         # an attack might be on its way
-        wait_for_arrival(session, city, island)
-        html = session.get(island_url + island["id"])
+        await wait_for_arrival(session, city, island)
+        html = await session.get(island_url + island["id"])
         island = getIsland(html)
 
     if island["barbarians"]["underAttack"] == 1:
         # a battle is taking place
-        attacks = get_current_attacks(session, city["id"], island["id"])
+        attacks = await get_current_attacks(session, city["id"], island["id"])
         attacks_fighting = filter_fighting(attacks)
         eventTimes = [attack["eventTime"] for attack in attacks_fighting]
         if len(eventTimes) > 0:
             wait_time = max(eventTimes)
             wait_time -= time.time()
-            wait(wait_time + 5)
+            await wait(wait_time + 5)
         else:
             # someone else's battle: it is not listed in our movements, check again later
-            wait(60)
-        wait_until_can_attack(session, city, island, travel_time)
+            await wait(60)
+        await wait_until_can_attack(session, city, island, travel_time)
 
     if island["barbarians"]["destroyed"] == 1:
         # the barbarians are destroyed and can't be attacked
-        resp = get_barbarians_info(session, island["id"])
+        resp = await get_barbarians_info(session, island["id"])
         if "barbarianCityCooldownTimer" in resp[2][1]:
             wait_time = resp[2][1]["barbarianCityCooldownTimer"]["countdown"]["enddate"]
             wait_time -= time.time()
             wait_time -= travel_time
-            wait(wait_time + 5)
+            await wait(wait_time + 5)
         else:
             # no cooldown shown yet: check again later instead of asking the game in a loop
-            wait(60)
-        wait_until_can_attack(session, city, island, travel_time)
+            await wait(60)
+        await wait_until_can_attack(session, city, island, travel_time)
 
 
-def get_movements(session, city_id=None):
+async def get_movements(session, city_id=None):
     if city_id is None:
-        city_id = getCurrentCityId(session)
+        city_id = await getCurrentCityId(session)
     query = {
         "view": "militaryAdvisor",
         "oldView": "updateGlobalData",
@@ -376,16 +376,16 @@ def get_movements(session, city_id=None):
         "ajax": 1,
     }
 
-    resp = session.post(params=query)
+    resp = await session.post(params=query)
     resp = json.loads(resp, strict=False)
     movements = resp[1][1][2]["viewScriptParams"]["militaryAndFleetMovements"]
 
     return movements
 
 
-def get_current_attacks(session, city_id, island_id):
+async def get_current_attacks(session, city_id, island_id):
 
-    movements = get_movements(session, city_id)
+    movements = await get_movements(session, city_id)
     curr_attacks = []
 
     for movement in movements:
@@ -403,8 +403,8 @@ def get_current_attacks(session, city_id, island_id):
     return curr_attacks
 
 
-def wait_for_arrival(session, city, island):
-    attacks = get_current_attacks(session, city["id"], island["id"])
+async def wait_for_arrival(session, city, island):
+    attacks = await get_current_attacks(session, city["id"], island["id"])
     attacks = filter_loading(attacks) + filter_traveling(attacks)
     eventTimes = [attack["eventTime"] for attack in attacks]
 
@@ -413,23 +413,23 @@ def wait_for_arrival(session, city, island):
 
     wait_time = max(eventTimes)
     wait_time -= time.time()
-    wait(wait_time + 5)
+    await wait(wait_time + 5)
 
-    wait_for_arrival(session, city, island)
+    await wait_for_arrival(session, city, island)
 
 
-def wait_for_round(session, city, island, travel_time, battle_start, round_number):
+async def wait_for_round(session, city, island, travel_time, battle_start, round_number):
     if round_number == 1:
-        wait_until_can_attack(session, city, island, travel_time)
+        await wait_until_can_attack(session, city, island, travel_time)
     else:
         wait_time = battle_start + (round_number - 2) * 15 * 60
         wait_time -= time.time()
         wait_time -= travel_time
-        wait(wait_time + 5)
+        await wait(wait_time + 5)
 
         if battle_start < time.time():
             # the island's id: it used to read the island with the city's id
-            html = session.get(island_url + str(island["id"]))
+            html = await session.get(island_url + str(island["id"]))
             island = getIsland(html)
             assert (
                 island["barbarians"]["underAttack"] == 1
@@ -468,13 +468,13 @@ def filter_fighting(attacks):
     ]
 
 
-def wait_until_attack_is_over(session, city, island):
-    html = session.get(island_url + island["id"])
+async def wait_until_attack_is_over(session, city, island):
+    html = await session.get(island_url + island["id"])
     island = getIsland(html)
 
     while island["barbarians"]["destroyed"] == 0:
 
-        attacks = get_current_attacks(session, city["id"], island["id"])
+        attacks = await get_current_attacks(session, city["id"], island["id"])
         # the attack probably failed
         if len(attacks) == 0:
             return
@@ -482,18 +482,18 @@ def wait_until_attack_is_over(session, city, island):
         eventTimes = [attack["eventTime"] for attack in attacks]
         wait_time = min(eventTimes)
         wait_time -= time.time()
-        wait(wait_time + 5)
+        await wait(wait_time + 5)
 
-        html = session.get(island_url + island["id"])
+        html = await session.get(island_url + island["id"])
         island = getIsland(html)
 
 
-def load_troops(
+async def load_troops(
     session, city, island, attack_round, units_data, attack_data, ship_capacity, extra_cargo=0
 ):
     ships_needed = Decimal(extra_cargo) / Decimal(ship_capacity)
     speeds = []
-    current_units = get_units(session, city)
+    current_units = await get_units(session, city)
     for unit_id in attack_round["units"]:
         amount_to_send = min(
             attack_round["units"][unit_id], current_units[unit_id]["amount"]
@@ -501,7 +501,7 @@ def load_troops(
         attack_data["cargo_army_{}".format(unit_id)] = amount_to_send
 
         if unit_id not in units_data:
-            units_data[unit_id] = get_unit_data(session, city["id"], unit_id)
+            units_data[unit_id] = await get_unit_data(session, city["id"], unit_id)
 
         speeds.append(units_data[unit_id]["speed"])
 
@@ -515,7 +515,7 @@ def load_troops(
     return attack_data, ships_needed, travel_time
 
 
-def loot(session, island, city, units_data, loot_round, ship_capacity):
+async def loot(session, island, city, units_data, loot_round, ship_capacity):
     while True:
 
         attack_data = {
@@ -555,30 +555,30 @@ def loot(session, island, city, units_data, loot_round, ship_capacity):
         }
 
         # make sure we have ships on the port
-        ships_available = waitForArrival(session)
+        ships_available = await waitForArrival(session)
 
         # if the barbarians are active again or all the resources were stolen, return
-        html = session.get(island_url + island["id"])
+        html = await session.get(island_url + island["id"])
         island = getIsland(html)
         destroyed = island["barbarians"]["destroyed"] == 1
-        resources = get_barbarians_lv(session, island, ship_capacity)["resources"]
+        resources = (await get_barbarians_lv(session, island, ship_capacity))["resources"]
         if destroyed is False or sum(resources) == 0:
             return
 
         # if we already sent an attack and we still have ships on the port, it was the last one
-        attacks = get_current_attacks(session, city["id"], island["id"])
+        attacks = await get_current_attacks(session, city["id"], island["id"])
         attacks = filter_loading(attacks) + filter_traveling(attacks)
         if len(attacks) > 0:
             return
 
-        attack_data, ships_needed, travel_time = load_troops(
+        attack_data, ships_needed, travel_time = await load_troops(
             session, city, island, loot_round, units_data, attack_data, ship_capacity, sum(resources)
         )
         attack_data["transporter"] = min(ships_available, ships_needed)
 
         # make sure we have time to send the attack
         time_left = None
-        resp = get_barbarians_info(session, island["id"])
+        resp = await get_barbarians_info(session, island["id"])
         if "barbarianCityCooldownTimer" in resp[2][1]:
             time_left = resp[2][1]["barbarianCityCooldownTimer"]["countdown"]["enddate"]
             time_left -= time.time()
@@ -586,7 +586,7 @@ def loot(session, island, city, units_data, loot_round, ship_capacity):
             return
 
         # send attack
-        session.post(params=attack_data)
+        await session.post(params=attack_data)
 
 
 def unit_id(units, value, name):
@@ -674,8 +674,8 @@ def ids_from_saved(island_id, city_id, island, city):
     return island_id, city_id
 
 
-def prepare_attackBarbarians(session, island_id=None, city_id=None, plan=None, island=None, city=None,
-                             babarians_info=None, ship_capacity=None):
+async def prepare_attackBarbarians(session, island_id=None, city_id=None, plan=None, island=None, city=None,
+                                   babarians_info=None, ship_capacity=None):
     """Checks the config of an attackBarbarians task started from the CLI
     Parameters
     ----------
@@ -697,17 +697,21 @@ def prepare_attackBarbarians(session, island_id=None, city_id=None, plan=None, i
     for key, value in (("island_id", island_id), ("city_id", city_id), ("plan", plan)):
         if value is None:
             raise ValueError("{} is needed".format(key))
-    city_id = requireOwnCity(session, city_id, "city_id")
-    found = get_island(session, island_id, "island_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
+    found = await get_island(session, island_id, "island_id")
     if not isinstance(found.get("barbarians"), dict):
         raise ValueError("island {}:{} has no barbarian village".format(found["x"], found["y"]))
-    units = get_units(session, getCityById(session, city_id))
-    return {"island_id": str(found["id"]), "city_id": city_id, "plan": check_plan(plan, units, getTotalShips(session))}
+    units = await get_units(session, await getCityById(session, city_id))
+    return {
+        "island_id": str(found["id"]),
+        "city_id": city_id,
+        "plan": check_plan(plan, units, await getTotalShips(session)),
+    }
 
 
 @task("attackBarbarians", prepare=prepare_attackBarbarians)
-def do_it(session, island_id=None, city_id=None, plan=None, island=None, city=None, babarians_info=None,
-          ship_capacity=None):
+async def do_it(session, island_id=None, city_id=None, plan=None, island=None, city=None, babarians_info=None,
+                ship_capacity=None):
     """
     Parameters
     ----------
@@ -719,9 +723,9 @@ def do_it(session, island_id=None, city_id=None, plan=None, island=None, city=No
         saved by older menus; the task reads them from the game
     """
     island_id, city_id = ids_from_saved(island_id, city_id, island, city)
-    island = getIsland(session.get(island_url + str(island_id)))
-    city = getCityById(session, city_id)
-    ship_capacity, _ = getShipCapacity(session)
+    island = getIsland(await session.get(island_url + str(island_id)))
+    city = await getCityById(session, city_id)
+    ship_capacity, _ = await getShipCapacity(session)
     info = "\nI attack the barbarians in [{}:{}]\n".format(island["x"], island["y"])
     setInfoSignal(session, info)
 
@@ -771,57 +775,57 @@ def do_it(session, island_id=None, city_id=None, plan=None, island=None, city=No
             "ajax": 1,
         }
 
-        attack_data, ships_needed, travel_time = load_troops(
+        attack_data, ships_needed, travel_time = await load_troops(
             session, city, island, attack_round, units_data, attack_data, ship_capacity
         )
 
         session.setStatus("Barbarians [{}:{}]: waiting to send round {}".format(island["x"], island["y"], attack_round["round"]))
         try:
-            wait_for_round(
+            await wait_for_round(
                 session, city, island, travel_time, battle_start, attack_round["round"]
             )
         except AssertionError:
             # battle ended before expected
             break
 
-        ships_available = waitForArrival(session)
+        ships_available = await waitForArrival(session)
         while ships_available < ships_needed:
-            ships_available = waitForArrival(session)
+            ships_available = await waitForArrival(session)
         ships_available -= ships_needed
 
         # if the number of available troops changed, the POST request might not work as intended
 
-        babarians_info = get_barbarians_lv(session, island, ship_capacity)
+        babarians_info = await get_barbarians_lv(session, island, ship_capacity)
         attack_data["transporter"] = min(
             babarians_info["ships"], attack_round["ships"], ships_available
         )
 
         # send new round
-        session.post(params=attack_data)
+        await session.post(params=attack_data)
         session.setStatus("Barbarians [{}:{}]: round {} sent, waiting for the battle".format(
             island["x"], island["y"], attack_round["round"]))
 
         if attack_round["round"] == 1:
             battle_start = time.time() + travel_time
 
-    wait_until_attack_is_over(session, city, island)
+    await wait_until_attack_is_over(session, city, island)
 
     last_round = plan[-1]
     if last_round["loot"]:
         session.setStatus("Collecting the resources of the barbarians [{}:{}]".format(island["x"], island["y"]))
-        loot(session, island, city, units_data, last_round, ship_capacity)
+        await loot(session, island, city, units_data, last_round, ship_capacity)
     session.setStatus("Attack on the barbarians [{}:{}] finished @{}".format(island["x"], island["y"], getDateTime()))
 
 
 @configurator
-def attackBarbarians(session, event, stdin_fd, predetermined_input):
+async def attackBarbarians(session, event, stdin_fd, predetermined_input):
     banner()
 
-    island = choose_island(session)
+    island = await choose_island(session)
     if island is None:
         return None
-    ship_capacity, freighter_capacity = getShipCapacity(session)
-    babarians_info = get_barbarians_lv(session, island, ship_capacity)
+    ship_capacity, freighter_capacity = await getShipCapacity(session)
+    babarians_info = await get_barbarians_lv(session, island, ship_capacity)
 
     banner()
     print("The barbarians have:")
@@ -831,9 +835,9 @@ def attackBarbarians(session, event, stdin_fd, predetermined_input):
 
     banner()
     print("From which city do you want to attack?")
-    city = chooseCity(session)
+    city = await chooseCity(session)
 
-    plan = plan_attack(session, city, babarians_info)
+    plan = await plan_attack(session, city, babarians_info)
     if plan is None:
         return None
 

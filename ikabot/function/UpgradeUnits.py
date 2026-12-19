@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import re
 import time
 import sys
 import os
 import json
-import threading
 from ikabot.config import *
 from ikabot.helpers.getJson import getCity
 from ikabot.helpers.gui import *
@@ -15,7 +15,6 @@ from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.varios import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.process import set_child_mode
-from ikabot.web.session import Session
 
 def getActionRequestFromHTML(html):
     match = re.search(r'name="actionRequest"\s+value="(\w+)"', html)
@@ -23,7 +22,7 @@ def getActionRequestFromHTML(html):
         return match.group(1)
     return None
 
-def getWorkshopTab(session, city_id, position, action_request, tab):
+async def getWorkshopTab(session, city_id, position, action_request, tab):
     data = {
         "view": "workshop",
         "activeTab": tab,
@@ -35,9 +34,9 @@ def getWorkshopTab(session, city_id, position, action_request, tab):
         "actionRequest": action_request,
         "ajax": "1"
     }
-    return session.post(params=data)
+    return await session.post(params=data)
 
-def send_upgrade_request(session, city_id, position, unit_id, upgrade_type, action_request, tab):
+async def send_upgrade_request(session, city_id, position, unit_id, upgrade_type, action_request, tab):
     payload = {
         "action": "StartWorkshopUpgrade",
         "cityId": city_id,
@@ -52,7 +51,7 @@ def send_upgrade_request(session, city_id, position, unit_id, upgrade_type, acti
         "ajax": "1"
     }
     try:
-        resp = session.post(params=payload)
+        resp = await session.post(params=payload)
         try:
             resp_text = resp if isinstance(resp, str) else resp.text
         except Exception:
@@ -100,14 +99,14 @@ def send_upgrade_request(session, city_id, position, unit_id, upgrade_type, acti
         session.setStatus(f"Failed to upgrade {unit_id} ({upgrade_type})")
         return False, "exception"
 
-def wait_for_upgrade_completion(session, city_id, position, tab, label=None):
+async def wait_for_upgrade_completion(session, city_id, position, tab, label=None):
     prefix = "{}: ".format(label) if label else ""
     first_check = True
     logged_duration = False
     while True:
-        html = session.get(city_url + str(city_id))
+        html = await session.get(city_url + str(city_id))
         action_request = getActionRequestFromHTML(html)
-        response = getWorkshopTab(session, city_id, position, action_request, tab)
+        response = await getWorkshopTab(session, city_id, position, action_request, tab)
 
         try:
             data = json.loads(response, strict=False)
@@ -123,7 +122,7 @@ def wait_for_upgrade_completion(session, city_id, position, tab, label=None):
                     if not logged_duration:
                         logged_duration = True
                     session.setStatus(f"{prefix}Workshop upgrade in progress (~{mins}m)...")
-                    time.sleep(min(300, seconds_left))
+                    await asyncio.sleep(min(300, seconds_left))
                     continue
                 # Check for unit/ship upgrade in progress
                 if template_data.get("inProgress"):
@@ -135,21 +134,21 @@ def wait_for_upgrade_completion(session, city_id, position, tab, label=None):
                     if not logged_duration:
                         logged_duration = True
                     session.setStatus(f"{prefix}Upgrade in progress (~{mins}m)...")
-                    time.sleep(min(300, seconds_left))
+                    await asyncio.sleep(min(300, seconds_left))
                     continue
         except Exception:
             session.setStatus("Error checking upgrade/building progress")
 
         break
 
-def wait_for_upgrade_start(session, city_id, position, tab):
+async def wait_for_upgrade_start(session, city_id, position, tab):
     session.setStatus("Waiting for upgrade to start...")
     max_attempts = 30  # ~30 seconds with 1-second sleeps
     attempts = 0
     while attempts < max_attempts:
-        html = session.get(city_url + str(city_id))
+        html = await session.get(city_url + str(city_id))
         action_request = getActionRequestFromHTML(html)
-        response = getWorkshopTab(session, city_id, position, action_request, tab)
+        response = await getWorkshopTab(session, city_id, position, action_request, tab)
 
         try:
             data = json.loads(response, strict=False)
@@ -159,7 +158,7 @@ def wait_for_upgrade_start(session, city_id, position, tab):
         except Exception:
             pass
 
-        time.sleep(1)
+        await asyncio.sleep(1)
         attempts += 1
 
 from ikabot.helpers.decorators import configurator, task
@@ -169,10 +168,10 @@ TABS = ("tabUnits", "tabShips")
 MAX_UPGRADE_LEVEL = 25
 
 
-def workshop_tab_data(session, city_id, position, tab):
+async def workshop_tab_data(session, city_id, position, tab):
     """The workshop tab's template data ("completeData", "unitDetails", "inProgress"), or None"""
-    html = session.get(city_url + str(city_id))
-    response = getWorkshopTab(session, city_id, position, getActionRequestFromHTML(html), tab)
+    html = await session.get(city_url + str(city_id))
+    response = await getWorkshopTab(session, city_id, position, getActionRequestFromHTML(html), tab)
     try:
         data = json.loads(response, strict=False)
     except Exception:
@@ -180,14 +179,14 @@ def workshop_tab_data(session, city_id, position, tab):
     return next((b[1] for b in data if isinstance(b, list) and b[0] == "updateTemplateData"), None)
 
 
-def find_workshop(session, city_id):
+async def find_workshop(session, city_id):
     """The city and its workshop (a "position" entry, with "position" and "level"), or None"""
-    city = getCityById(session, city_id)
+    city = await getCityById(session, city_id)
     workshop = next((b for b in city["position"] if b.get("building") == "workshop"), None)
     return city, workshop
 
 
-def workshop_upgrades(session, city_id, position, tabs=TABS):
+async def workshop_upgrades(session, city_id, position, tabs=TABS):
     """What the workshop can upgrade, from the game
     Returns
     -------
@@ -196,7 +195,7 @@ def workshop_upgrades(session, city_id, position, tabs=TABS):
     """
     upgrades = {}
     for tab in tabs:
-        data = workshop_tab_data(session, city_id, position, tab) or {}
+        data = await workshop_tab_data(session, city_id, position, tab) or {}
         names = data.get("unitDetails")
         if not isinstance(names, dict):
             names = {}
@@ -244,7 +243,7 @@ def job_from_saved(job):
     }
 
 
-def prepare_UpgradeUnits(session, jobs):
+async def prepare_UpgradeUnits(session, jobs):
     """Checks the config of an UpgradeUnits task started from the CLI
     Parameters
     ----------
@@ -268,7 +267,7 @@ def prepare_UpgradeUnits(session, jobs):
         job = job_from_saved(job)
         if not isinstance(job, dict):
             raise ValueError("{} must be {}, got {!r}".format(name, usage, job))
-        city_id = requireOwnCity(session, job.get("city_id"), name + ".city_id")
+        city_id = await requireOwnCity(session, job.get("city_id"), name + ".city_id")
         if city_id in cities_seen:
             raise ValueError("{}.city_id {} is already in jobs[{}]".format(name, city_id, cities_seen[city_id]))
         cities_seen[city_id] = i
@@ -277,12 +276,12 @@ def prepare_UpgradeUnits(session, jobs):
             raise ValueError(
                 '{}.upgrades must be a list of {{"unitId": ..., "upgradeType": "offensive", "target": ...}}, got {!r}'.format(name, upgrades)
             )
-        city, workshop = find_workshop(session, city_id)
+        city, workshop = await find_workshop(session, city_id)
         city_name = city["name"]
         if workshop is None:
             raise ValueError("{}.city_id {}: {} has no workshop".format(name, city_id, city_name))
         max_level = min(MAX_UPGRADE_LEVEL, int(workshop.get("level") or 0))
-        available = workshop_upgrades(session, city_id, workshop["position"])
+        available = await workshop_upgrades(session, city_id, workshop["position"])
 
         checked_upgrades = []
         for j, upgrade in enumerate(upgrades):
@@ -312,16 +311,16 @@ def prepare_UpgradeUnits(session, jobs):
     return {"jobs": checked}
 
 
-def run_city_upgrades(session, city_id, upgrades):
+async def run_city_upgrades(session, city_id, upgrades):
     """Takes each upgrade of one city's workshop to its target level, one level at a time"""
-    city, workshop = find_workshop(session, city_id)
+    city, workshop = await find_workshop(session, city_id)
     city_name = city["name"]
     if workshop is None:
         session.setStatus("{}: no workshop".format(city_name))
-        sendToBot(session, "Upgrade aborted in city {}: it has no workshop.".format(city_name))
+        await sendToBot(session, "Upgrade aborted in city {}: it has no workshop.".format(city_name))
         return
     position = workshop["position"]
-    available = workshop_upgrades(session, city_id, position)
+    available = await workshop_upgrades(session, city_id, position)
     # the workshop does one upgrade at a time across both tabs (units and ships)
     pending = list(upgrades)
     while pending:
@@ -329,42 +328,42 @@ def run_city_upgrades(session, city_id, upgrades):
         unit_id, upgrade_type, target = str(upgrade["unitId"]), upgrade["upgradeType"], int(upgrade["target"])
         if unit_id not in available or upgrade_type not in available[unit_id]["types"]:
             session.setStatus("{}: unit {} cannot be upgraded".format(city_name, unit_id))
-            sendToBot(session, "Upgrade aborted in city {}: the workshop cannot upgrade unit {} ({}).".format(city_name, unit_id, upgrade_type))
+            await sendToBot(session, "Upgrade aborted in city {}: the workshop cannot upgrade unit {} ({}).".format(city_name, unit_id, upgrade_type))
             return
         tab = available[unit_id]["tab"]
         for t in TABS:
-            wait_for_upgrade_completion(session, city_id, position, t, label=city_name)
+            await wait_for_upgrade_completion(session, city_id, position, t, label=city_name)
 
         # the level is read from the game each time, so a relaunched task goes on where it was
-        available.update(workshop_upgrades(session, city_id, position, tabs=(tab,)))
+        available.update(await workshop_upgrades(session, city_id, position, tabs=(tab,)))
         unit = available[unit_id]
         level = unit["types"][upgrade_type]["level"]
         if level >= target:
             pending.pop(0)
             continue
 
-        html = session.get(city_url + str(city_id))
+        html = await session.get(city_url + str(city_id))
         action_request = getActionRequestFromHTML(html)
         desc = unit["types"][upgrade_type]["desc"]
         session.setStatus("{}: upgrading {} ({}) {}→{}, target {}".format(city_name, unit["name"], desc, level, level + 1, target))
-        success, error = send_upgrade_request(session, city_id, position, unit_id, upgrade_type, action_request, tab)
+        success, error = await send_upgrade_request(session, city_id, position, unit_id, upgrade_type, action_request, tab)
         if not success:
             if error in ("insufficient_resources", "insufficient_workshop_level", "feedback"):
                 session.setStatus("{}: upgrade aborted: {}".format(city_name, error))
                 try:
-                    sendToBot(session, f"Upgrade aborted in city {city_name}: {error} for {unit['name']} ({desc}).")
+                    await sendToBot(session, f"Upgrade aborted in city {city_name}: {error} for {unit['name']} ({desc}).")
                 except Exception:
                     session.setStatus("Failed to send Telegram notification")
                 return
-            time.sleep(60)
+            await asyncio.sleep(60)
         else:
-            wait_for_upgrade_start(session, city_id, position, tab)
+            await wait_for_upgrade_start(session, city_id, position, tab)
 
     session.setStatus("{}: all workshop upgrades completed @{}".format(city_name, getDateTime()))
 
 
 @task("UpgradeUnits", prepare=prepare_UpgradeUnits)
-def execute_sequential_upgrades(session, jobs):
+async def execute_sequential_upgrades(session, jobs):
     """
     Parameters
     ----------
@@ -377,25 +376,28 @@ def execute_sequential_upgrades(session, jobs):
     plural = "city" if len(jobs) == 1 else "cities"
     info = f"Workshop upgrade: {len(jobs)} {plural} queued"
     setInfoSignal(session, info)
-    threads = []
-    for job in jobs:
-        t = threading.Thread(
-            target=run_city_upgrades,
-            args=(session, job["city_id"], job["upgrades"]),
-        )
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
+    results = await asyncio.gather(
+        *(
+            run_city_upgrades(session, job["city_id"], job["upgrades"])
+            for job in jobs
+        ),
+        return_exceptions=True,
+    )
+    errors = [r for r in results if isinstance(r, BaseException)]
+    for err in errors:
+        if isinstance(err, asyncio.CancelledError):
+            raise err
+    if errors:
+        raise errors[0]
 
 
 @configurator
-def UpgradeUnits(session, event, stdin_fd, predetermined_input):
-    cities_ids, cities_info = getIdsOfCities(session)
+async def UpgradeUnits(session, event, stdin_fd, predetermined_input):
+    cities_ids, cities_info = await getIdsOfCities(session)
 
     workshops = []
     for city_id in cities_ids:
-        html = session.get(city_url + str(city_id))
+        html = await session.get(city_url + str(city_id))
         action_request = getActionRequestFromHTML(html)
         city_data = getCity(html)
         for building in city_data.get("position", []):
@@ -443,7 +445,7 @@ def UpgradeUnits(session, event, stdin_fd, predetermined_input):
     jobs = []
     for w in selected_workshops:
         print(f"\n=== City {w['name']} (id {w['city_id']}) ===")
-        job = run_workshop_upgrade_interface(
+        job = await run_workshop_upgrade_interface(
             session,
             w["city_id"],
             w["name"],
@@ -463,7 +465,7 @@ def UpgradeUnits(session, event, stdin_fd, predetermined_input):
     }
 
 
-def run_workshop_upgrade_interface(session, city_id, city_name, position, action_request, workshop_level=0):
+async def run_workshop_upgrade_interface(session, city_id, city_name, position, action_request, workshop_level=0):
     print("\nWhat would you like to upgrade?")
     print("[1] Units")
     print("[2] Ships")
@@ -480,7 +482,7 @@ def run_workshop_upgrade_interface(session, city_id, city_name, position, action
 
     print(f"Workshop level: {workshop_level}")
 
-    response = getWorkshopTab(session, city_id, position, action_request, filter_type)
+    response = await getWorkshopTab(session, city_id, position, action_request, filter_type)
 
     try:
         data = json.loads(response, strict=False)

@@ -1,9 +1,9 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import traceback
 import datetime
-import time
 
 from ikabot.config import *
 from ikabot.helpers.botComm import *
@@ -28,7 +28,7 @@ SHIP_TYPE_NAMES = {
     SHIP_TYPE_BOTH: 'Trade ships and freighters',
 }
 
-def prepare_consolidateResources(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, shipType=SHIP_TYPE_TRADE_SHIPS):
+async def prepare_consolidateResources(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, shipType=SHIP_TYPE_TRADE_SHIPS):
     """Checks the config of a consolidateResources task started from the CLI
     Parameters
     ----------
@@ -52,8 +52,8 @@ def prepare_consolidateResources(session, limits, sourceCityIds, destinationCity
         )
     if not isinstance(sourceCityIds, (list, tuple)):
         raise ValueError("sourceCityIds must be a list of city ids, got {!r}".format(sourceCityIds))
-    destination = requireOwnCity(session, destinationCityId, "destinationCityId")
-    sources = [requireOwnCity(session, city_id, "sourceCityIds") for city_id in sourceCityIds]
+    destination = await requireOwnCity(session, destinationCityId, "destinationCityId")
+    sources = [await requireOwnCity(session, city_id, "sourceCityIds") for city_id in sourceCityIds]
     # the configurator also drops the destination from the sources
     sources = [city_id for city_id in dict.fromkeys(sources) if city_id != destination]
     if not sources:
@@ -68,7 +68,7 @@ def prepare_consolidateResources(session, limits, sourceCityIds, destinationCity
 
 
 @task("consolidateResources", prepare=prepare_consolidateResources)
-def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, shipType=SHIP_TYPE_TRADE_SHIPS):
+async def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, shipType=SHIP_TYPE_TRADE_SHIPS):
     """
     Parameters
     ----------
@@ -80,9 +80,9 @@ def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, 
     shipType : int
         one of SHIP_TYPE_TRADE_SHIPS, SHIP_TYPE_FREIGHTERS or SHIP_TYPE_BOTH
     """
-    source_city_names = [getCity(session.get(city_url + str(city_id)))['name'] for city_id in sourceCityIds]
+    source_city_names = [getCity(await session.get(city_url + str(city_id)))['name'] for city_id in sourceCityIds]
     source_city_names_str = ', '.join(source_city_names)
-    destinationCityName = getCity(session.get(city_url + str(destinationCityId)))['name']
+    destinationCityName = getCity(await session.get(city_url + str(destinationCityId)))['name']
     info = 'Consolidate resources from {} to {} every {:d} hours using {}'.format(source_city_names_str, destinationCityName, intervalInHours, SHIP_TYPE_NAMES[shipType].lower())
     setInfoSignal(session, info)
 
@@ -94,14 +94,14 @@ def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, 
         currentTime = datetime.datetime.now()
         loop_amount_sent = 0
         if currentTime < nextRunTime and not firstRun:
-            time.sleep(60)
+            await asyncio.sleep(60)
             continue
             
         # Loop through each source city ID in the provided list
         for sourceCityId in sourceCityIds:
             try:
-                sourceCity = getCity(session.get(city_url + str(sourceCityId)))
-                destinationCity = getCity(session.get(city_url + str(destinationCityId)))
+                sourceCity = getCity(await session.get(city_url + str(sourceCityId)))
+                destinationCity = getCity(await session.get(city_url + str(destinationCityId)))
             except Exception as e:
                 print(f"Failed to get data for source city ID {sourceCityId}: {e}")
                 continue # Skip to the next city if one fails
@@ -129,7 +129,7 @@ def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, 
 
             if totalToSend != 0:
                 if shipType == SHIP_TYPE_BOTH:
-                    tradeShipCargo, freighterCargo = splitCargoBetweenFleets(session, toSend)
+                    tradeShipCargo, freighterCargo = await splitCargoBetweenFleets(session, toSend)
                 elif shipType == SHIP_TYPE_FREIGHTERS:
                     tradeShipCargo, freighterCargo = [0] * len(toSend), toSend
                 else:
@@ -144,7 +144,7 @@ def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, 
                         destinationCity["islandId"],
                         *cargo,
                     )
-                    executeRoutes(session, [route], useFreighters=useFreighters)
+                    await executeRoutes(session, [route], useFreighters=useFreighters)
 
                 loop_amount_sent += totalToSend
                 total_amount_sent += totalToSend
@@ -152,10 +152,10 @@ def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, 
         nextRunTime = datetime.datetime.now() + datetime.timedelta(hours=intervalInHours)
         
         # Get the name of each source city by its ID for the final status message
-        source_city_names = [getCity(session.get(city_url + str(city_id)))['name'] for city_id in sourceCityIds]
+        source_city_names = [getCity(await session.get(city_url + str(city_id)))['name'] for city_id in sourceCityIds]
         source_city_names_str = ', '.join(source_city_names)
         # Get the destination city's name for the status message
-        destinationCityName = getCity(session.get(city_url + str(destinationCityId)))['name']
+        destinationCityName = getCity(await session.get(city_url + str(destinationCityId)))['name']
 
         session.setStatus(
             f"Sent {addThousandSeparator(loop_amount_sent)} resources from {source_city_names_str} -> {destinationCityName} | Total sent: {addThousandSeparator(total_amount_sent)} | Next shipment at {getDateTime(nextRunTime.timestamp())}"
@@ -163,9 +163,9 @@ def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, 
 
         firstRun = False
 
-        time.sleep(60 * 60)
+        await asyncio.sleep(60 * 60)
 @configurator
-def consolidateResources(session, event, stdin_fd, predetermined_input):
+async def consolidateResources(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -176,7 +176,7 @@ def consolidateResources(session, event, stdin_fd, predetermined_input):
     """
     banner()
 
-    citiesIds, __ = getIdsOfCities(session)
+    citiesIds, __ = await getIdsOfCities(session)
     if len(citiesIds) == 0:
         return None
 
@@ -195,14 +195,14 @@ def consolidateResources(session, event, stdin_fd, predetermined_input):
 
     banner()
     source_msg = 'Select source cities to send resources from:'
-    sourceCities, sourceCitiesDict = ignoreCities(session, msg=source_msg)
+    sourceCities, sourceCitiesDict = await ignoreCities(session, msg=source_msg)
     
     if sourceCities is None:
         return None
 
     banner()
     print('Select destination cities to receive resources:')
-    destinationCity = chooseCity(session)
+    destinationCity = await chooseCity(session)
 
     if destinationCity is None:
         return None

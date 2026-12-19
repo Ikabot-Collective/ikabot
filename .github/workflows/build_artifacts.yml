@@ -26,14 +26,30 @@ jobs:
     - name: Install PyInstaller
       run: python -m pip install PyInstaller
 
-    - name: Install flask
-      run: python -m pip install flask
+    - name: Install flask and runtime dependencies
+      run: python -m pip install "httpx[socks]>=0.27" "prompt_toolkit>=3.0" flask
 
     - name: Install ikabot
-      run: python -m pip install ikabot
+      run: python -m pip install .
 
     - name: Build ikabot
-      run: python -m PyInstaller --onedir ikabot/command_line.py
+      run: >
+        python -m PyInstaller --onedir
+        --hidden-import=httpx
+        --hidden-import=socksio
+        --hidden-import=prompt_toolkit
+        --hidden-import=ikabot.executor.daemon
+        --hidden-import=ikabot.executor.legacy_adapter
+        --hidden-import=ikabot.helpers.tui
+        --hidden-import=ikabot.helpers.tui.app
+        --hidden-import=ikabot.helpers.tui.prompts
+        --collect-submodules=httpx
+        --collect-submodules=socksio
+        --collect-submodules=prompt_toolkit
+        --collect-submodules=ikabot.executor
+        --collect-submodules=ikabot.helpers.tui
+        --collect-submodules=ikabot.function
+        ikabot/command_line.py
 
     - name: Rename
       run: |

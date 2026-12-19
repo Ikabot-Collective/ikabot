@@ -2,9 +2,6 @@
 # -*- coding: utf-8 -*-
 
 import re
-import sys
-import time
-import traceback
 
 from ikabot.config import *
 from ikabot.helpers.botComm import *
@@ -12,10 +9,10 @@ from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getIsland
 from ikabot.helpers.gui import enter
 from ikabot.helpers.pedirInfo import getIslandsIds
-from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, asId, asInt, requireNotifications
 from ikabot.helpers.varios import getDateTime, wait
+
 
 def checked_status(coords):
     """Returns the status shown in the process list after a search
@@ -31,11 +28,11 @@ def checked_status(coords):
     return "Checked islands [{}] @ {}".format(",".join(coords), getDateTime()[-8:])
 
 
-def islandIdFromCoords(session, coords):
+async def islandIdFromCoords(session, coords):
     """Returns the id of the island at "X:Y"
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     coords : str
 
     Returns
@@ -44,7 +41,7 @@ def islandIdFromCoords(session, coords):
     """
     x_raw, y_raw = coords.replace(" ", "").split(":")
     x, y = int(x_raw), int(y_raw)
-    html = session.get("view=island&xcoord={}&ycoord={}".format(x, y))
+    html = await session.get("view=island&xcoord={}&ycoord={}".format(x, y))
     try:
         island = getIsland(html)
         island_id = island["id"]
@@ -56,11 +53,11 @@ def islandIdFromCoords(session, coords):
     return island_id
 
 
-def prepare_searchForIslandSpaces(session, time, islandList=None, fights="n"):
+async def prepare_searchForIslandSpaces(session, time, islandList=None, fights="n"):
     """Checks the config of a searchForIslandSpaces task started from the CLI
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     time : int
         minutes between two searches
     islandList : list
@@ -81,7 +78,7 @@ def prepare_searchForIslandSpaces(session, time, islandList=None, fights="n"):
     island_ids = []
     for island in islandList:
         if isinstance(island, str) and re.fullmatch(r"\s*\d+\s*:\s*\d+\s*", island):
-            resolved = str(islandIdFromCoords(session, island))
+            resolved = str(await islandIdFromCoords(session, island))
         else:
             resolved = asId(island, "islandList")
         if resolved not in island_ids:
@@ -94,16 +91,16 @@ def prepare_searchForIslandSpaces(session, time, islandList=None, fights="n"):
 
 
 @task("searchForIslandSpaces", prepare=prepare_searchForIslandSpaces)
-def do_it(session, time, islandList=None, fights="n"):
+async def do_it(session, time, islandList=None, fights="n"):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
-    islandList : list[dict]
-        A list containing island objects which should be searched, if an empty list is passed, all the user's colonised islands are searched
+    islandList : list[str]
+        A list containing island ids which should be searched, if an empty list is passed, all the user's colonised islands are searched
     time : int
-        The time in minutes between two consecutive seraches
+        The time in minutes between two consecutive searches
     fights : str
         String that can either be y or n. Indicates whether or not to scan for fight activity on islands
     """
@@ -111,7 +108,7 @@ def do_it(session, time, islandList=None, fights="n"):
     setInfoSignal(session, info)
 
     # this dict will contain all the cities from each island
-    # as they where in last scan
+    # as they were in last scan
     cities_before_per_island = {}
 
     while True:
@@ -119,10 +116,10 @@ def do_it(session, time, islandList=None, fights="n"):
         if islandList:
             islandsIds = islandList
         else:
-            islandsIds = getIslandsIds(session)
+            islandsIds = await getIslandsIds(session)
         checked_coords = []
         for islandId in islandsIds:
-            html = session.get(island_url + islandId)
+            html = await session.get(island_url + islandId)
             island = getIsland(html)
             checked_coords.append("{}:{}".format(island["x"], island["y"]))
             # cities in the current island
@@ -132,7 +129,7 @@ def do_it(session, time, islandList=None, fights="n"):
                 if city_space["type"] != "empty"
             ]  # loads the islands non empty cities into ciudades
 
-            # if we haven't scaned this island before,
+            # if we haven't scanned this island before,
             # save it and do nothing
             if islandId not in cities_before_per_island:
                 cities_before_per_island[islandId] = cities_now.copy()
@@ -155,7 +152,7 @@ def do_it(session, time, islandList=None, fights="n"):
                             island["resourceLevel"],
                             island["tradegoodLevel"],
                         )
-                        sendToBot(session, msg)
+                        await sendToBot(session, msg)
 
                     if fights.lower() == "y":
                         for city_now in cities_now:
@@ -174,7 +171,7 @@ def do_it(session, time, islandList=None, fights="n"):
                                         island["y"],
                                         island["name"],
                                     )
-                                    sendToBot(session, msg)
+                                    await sendToBot(session, msg)
                                 if (
                                     "infos" not in city_now
                                     and "infos" in city_before
@@ -189,7 +186,7 @@ def do_it(session, time, islandList=None, fights="n"):
                                         island["y"],
                                         island["name"],
                                     )
-                                    sendToBot(session, msg)
+                                    await sendToBot(session, msg)
 
                 # someone colonised
                 for city_now in cities_now:
@@ -205,26 +202,27 @@ def do_it(session, time, islandList=None, fights="n"):
                             island["y"],
                             island["name"],
                         )
-                        sendToBot(session, msg)
+                        await sendToBot(session, msg)
 
                 cities_before_per_island[islandId] = (
                     cities_now.copy()
                 )  # update cities_before_per_island for the current island
         session.setStatus(checked_status(checked_coords))
-        wait(time * 60)
+        await wait(time * 60)
+
 
 @configurator
-def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
+async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     event : multiprocessing.Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
     try:
-        if checkTelegramData(session) is False:
+        if await checkTelegramData(session) is False:
             return None
         banner()
         print(
@@ -248,7 +246,7 @@ def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
             for coord in coords:
                 coord = "&xcoord=" + coord
                 coord = coord.replace(":", "&ycoord=")
-                html = session.get("view=island" + coord)
+                html = await session.get("view=island" + coord)
                 island = getIsland(html)
                 islandList.append(island["id"])
         else:

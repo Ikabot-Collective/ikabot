@@ -34,12 +34,12 @@ def route_from_saved(route):
     return route
 
 
-def get_island(session, value, name):
+async def get_island(session, value, name):
     """The island with this id or "X:Y" coordinates, as returned by getIsland"""
     text = str(value).strip()
     if re.fullmatch(r"\d+\s*:\s*\d+", text):
         x, y = (int(p) for p in text.replace(" ", "").split(":"))
-        html = session.get("view=island&xcoord={}&ycoord={}".format(x, y))
+        html = await session.get("view=island&xcoord={}&ycoord={}".format(x, y))
         try:
             island = getIsland(html)
         except (AttributeError, KeyError, TypeError, ValueError):
@@ -49,7 +49,7 @@ def get_island(session, value, name):
         return island
     island_id = asId(value, name)
     try:
-        return getIsland(session.get(island_url + island_id))
+        return getIsland(await session.get(island_url + island_id))
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("{}: island {} was not found".format(name, island_id))
 
@@ -70,7 +70,7 @@ def resource_amounts(value, name):
     return amounts
 
 
-def prepare_sendResources(session, routes, useFreighters=False):
+async def prepare_sendResources(session, routes, useFreighters=False):
     """Checks the config of a sendResources task started from the CLI
     Parameters
     ----------
@@ -86,7 +86,7 @@ def prepare_sendResources(session, routes, useFreighters=False):
     """
     if not isinstance(routes, (list, tuple)) or not routes:
         raise ValueError('routes must be a list of {{"from": ..., "to": ..., "resources": [...]}}, got {!r}'.format(routes))
-    own_ids, _ = getIdsOfCities(session)
+    own_ids, _ = await getIdsOfCities(session)
     checked = []
     asked = {}  # origin id -> amounts asked by all its routes
     for i, route in enumerate(routes):
@@ -94,7 +94,7 @@ def prepare_sendResources(session, routes, useFreighters=False):
         route = route_from_saved(route)
         if not isinstance(route, dict):
             raise ValueError('{} must be {{"from": ..., "to": ..., "resources": [...]}}, got {!r}'.format(name, route))
-        origin = requireOwnCity(session, route.get("from"), name + ".from")
+        origin = await requireOwnCity(session, route.get("from"), name + ".from")
         destination = asId(route.get("to"), name + ".to")
         if destination == origin:
             raise ValueError("{} sends from city {} to itself".format(name, origin))
@@ -106,7 +106,7 @@ def prepare_sendResources(session, routes, useFreighters=False):
                 raise ValueError(
                     '{}.island is needed when "to" is not your city: the id of its island or its "X:Y" coordinates'.format(name)
                 )
-            island = get_island(session, route["island"], name + ".island")
+            island = await get_island(session, route["island"], name + ".island")
             if not any(str(city.get("id")) == destination for city in island["cities"] if city.get("type") == "city"):
                 raise ValueError(
                     "{}.to {} is not on island {}:{}".format(name, destination, island["x"], island["y"])
@@ -117,7 +117,7 @@ def prepare_sendResources(session, routes, useFreighters=False):
 
     # like the menu, which only lets you send what the origin has
     for origin, amounts in asked.items():
-        city = getCityById(session, origin)
+        city = await getCityById(session, origin)
         for key, amount, available in zip(RESOURCE_KEYS, amounts, city["availableResources"]):
             if amount > int(available):
                 raise ValueError(
@@ -130,7 +130,7 @@ def prepare_sendResources(session, routes, useFreighters=False):
 
 
 @task("sendResources", prepare=prepare_sendResources)
-def do_it(session, routes, useFreighters=False):
+async def do_it(session, routes, useFreighters=False):
     """
     Parameters
     ----------
@@ -142,16 +142,16 @@ def do_it(session, routes, useFreighters=False):
     """
     info = "\nSend resources\n"
     setInfoSignal(session, info)
-    own_ids, own_cities = getIdsOfCities(session)
+    own_ids, own_cities = await getIdsOfCities(session)
     shipments = []
     for route in map(route_from_saved, routes):
         origin = str(route["from"])
         destination = str(route["to"])
         if destination in own_ids:
-            island_id = getCityById(session, destination)["islandId"]
+            island_id = (await getCityById(session, destination))["islandId"]
             destination_name = decodeUnicodeEscape(own_cities[destination]["name"])
         else:
-            island = getIsland(session.get(island_url + str(route["island"])))
+            island = getIsland(await session.get(island_url + str(route["island"])))
             island_id = island["id"]
             destination_name = next(
                 (city["name"] for city in island["cities"] if str(city.get("id")) == destination), destination
@@ -164,11 +164,11 @@ def do_it(session, routes, useFreighters=False):
                 *route["resources"],
             )
         )
-    executeRoutes(session, shipments, useFreighters)
+    await executeRoutes(session, shipments, useFreighters)
 
 
 @configurator
-def sendResources(session, event, stdin_fd, predetermined_input):
+async def sendResources(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -194,7 +194,7 @@ def sendResources(session, event, stdin_fd, predetermined_input):
             banner()
             print("Origin city:")
             try:
-                cityO = chooseCity(session)
+                cityO = await chooseCity(session)
             except KeyboardInterrupt:
                 if routes:
                     print("Send shipment? [Y/n]")
@@ -205,7 +205,7 @@ def sendResources(session, event, stdin_fd, predetermined_input):
 
             banner()
             print("Destination city")
-            cityD = chooseCity(session, foreign=True)
+            cityD = await chooseCity(session, foreign=True)
             idIsland = cityD["islandId"]
 
             if cityO["id"] == cityD["id"]:

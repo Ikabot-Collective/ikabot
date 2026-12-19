@@ -1,9 +1,9 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import json
 import re
-import time
 
 from ikabot.config import *
 from ikabot.helpers.getJson import *
@@ -16,7 +16,7 @@ from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asInt
 
 
-def findShrine(session):
+async def findShrine(session):
     """Finding the city with Shrine and it's position
     Parameters
     ----------
@@ -26,9 +26,9 @@ def findShrine(session):
     -------
     shrineCity[int], shrinePos[int]
     """
-    cities_ids = getIdsOfCities(session)[0]
+    cities_ids = (await getIdsOfCities(session))[0]
     for city_id in cities_ids:
-        html = session.get(city_url + city_id)
+        html = await session.get(city_url + city_id)
         city = getCity(html)
         for pos, building in enumerate(city["position"]):
             if building["building"] == "shrineOfOlympus":
@@ -59,7 +59,7 @@ def gods(godid):
     return names.get(godid, None)
 
 
-def getFavor(session, cityid, pos):
+async def getFavor(session, cityid, pos):
     """Extracts the currentFavor amount from Ikariam
     Parameters
     ----------
@@ -72,7 +72,7 @@ def getFavor(session, cityid, pos):
     """
     try:
         fav_url = f"view=shrineOfOlympus&cityId={cityid}&position={pos}&activeTab=tabOverview&backgroundView=city&currentCityId={cityid}&templateView=shrineOfOlympus&actionRequest={actionRequest}&ajax=1"
-        get_fav = session.get(fav_url, noIndex=True)
+        get_fav = await session.get(fav_url, noIndex=True)
         load_fav = json.loads(get_fav, strict=False)
         favor = load_fav[2][1]["currentFavor"]
         return favor
@@ -81,7 +81,7 @@ def getFavor(session, cityid, pos):
         return 0
 
 
-def donateShrine(session, godid, cityid, pos, selected_gods):
+async def donateShrine(session, godid, cityid, pos, selected_gods):
     """Donates to the selected Gods and updates the task status accordingly
     Parameters
     ----------
@@ -92,8 +92,8 @@ def donateShrine(session, godid, cityid, pos, selected_gods):
     selected_gods : str
     """
     url = f"action=DonateFavorToGod&godId={godid}&position={pos}&backgroundView=city&currentCityId={cityid}&templateView=shrineOfOlympus&currentTab=tabOverview&actionRequest={actionRequest}&ajax=1"
-    session.post(url)
-    current_favor = getFavor(session, cityid, pos)
+    await session.post(url)
+    current_favor = await getFavor(session, cityid, pos)
     last_donation_time = getDateTime()
     last_donation_status = f"Activated {selected_gods} @{last_donation_time}, current favor: {current_favor}"
     session.setStatus(last_donation_status)
@@ -103,7 +103,7 @@ def donateShrine(session, godid, cityid, pos, selected_gods):
 WAIT_TIME = 60 * 60 * 12  # 12 hours, WAIT_TIME*6 equals total shrine grace time of 72h
 
 
-def prepare_activateShrine(session, godids, mode, times=0, selected_gods=None, wait_time=WAIT_TIME):
+async def prepare_activateShrine(session, godids, mode, times=0, selected_gods=None, wait_time=WAIT_TIME):
     """Checks the config of an activateShrine task started from the CLI
     Parameters
     ----------
@@ -127,7 +127,7 @@ def prepare_activateShrine(session, godids, mode, times=0, selected_gods=None, w
     godids = [asInt(godid, "godids", minimum=1, maximum=6) for godid in godids]
     mode = asInt(mode, "mode", minimum=1, maximum=3)
     times = 0 if mode == 2 else asInt(times, "times", minimum=1, maximum=10)
-    if findShrine(session) == (None, None):
+    if await findShrine(session) == (None, None):
         raise ValueError("none of your cities has the Shrine of Olympus")
     return {
         "godids": godids,
@@ -139,7 +139,7 @@ def prepare_activateShrine(session, godids, mode, times=0, selected_gods=None, w
 
 
 @task("activateShrine", prepare=prepare_activateShrine)
-def do_it(session, godids, mode, times=0, selected_gods=None, wait_time=WAIT_TIME):
+async def do_it(session, godids, mode, times=0, selected_gods=None, wait_time=WAIT_TIME):
     """
     Parameters
     ----------
@@ -159,26 +159,26 @@ def do_it(session, godids, mode, times=0, selected_gods=None, wait_time=WAIT_TIM
         favor_needed = (
             len(godids) * 100
         )  # Calculate the required amount of favor to donate all selected gods at once
-        shrineCity, shrinePos = findShrine(session)
+        shrineCity, shrinePos = await findShrine(session)
         if shrineCity is not None and shrinePos is not None:
             cityid, pos = shrineCity, shrinePos
         else:
             msg = "Shrine city or building position was not found."
-            sendToBot(session, msg)
+            await sendToBot(session, msg)
             return
 
         if mode == 1 or mode == 3:
             for _ in range(times):
-                favor = getFavor(session, cityid, pos)
+                favor = await getFavor(session, cityid, pos)
                 while favor < favor_needed:
                     session.setStatus(
                         f"Not enough favor @{getDateTime()}, re-trying in 3h."
                     )
-                    time.sleep(wait_time / 4)  # 12h / 4 = 3 hours
-                    favor = getFavor(session, cityid, pos)
+                    await asyncio.sleep(wait_time / 4)  # 12h / 4 = 3 hours
+                    favor = await getFavor(session, cityid, pos)
                 for godid in godids:
-                    current_favor, last_donation_time, last_donation_status = donateShrine(session, godid, cityid, pos, selected_gods)
-                    time.sleep(2)
+                    current_favor, last_donation_time, last_donation_status = await donateShrine(session, godid, cityid, pos, selected_gods)
+                    await asyncio.sleep(2)
 
             if mode == 1:
                 return
@@ -186,32 +186,34 @@ def do_it(session, godids, mode, times=0, selected_gods=None, wait_time=WAIT_TIM
 
         if mode == 2:
             while True:
-                favor = getFavor(session, cityid, pos)
+                favor = await getFavor(session, cityid, pos)
                 while favor < favor_needed:
                     session.setStatus(
                         f"Not enough favor @{getDateTime()}, re-trying in 3h."
                     )
-                    time.sleep(wait_time / 4)  # 12h / 4 = 3 hours
-                    favor = getFavor(session, cityid, pos)
+                    await asyncio.sleep(wait_time / 4)  # 12h / 4 = 3 hours
+                    favor = await getFavor(session, cityid, pos)
                 for godid in godids:
-                    current_favor, last_donation_time, last_donation_status = donateShrine(session, godid, cityid, pos, selected_gods)
-                    time.sleep(2)
+                    current_favor, last_donation_time, last_donation_status = await donateShrine(session, godid, cityid, pos, selected_gods)
+                    await asyncio.sleep(2)
                 for i in range(6):  # 12h * 6 = 72 hours
-                    time.sleep(wait_time)  # 12h
-                    current_favor = getFavor(session, cityid, pos)
+                    await asyncio.sleep(wait_time)  # 12h
+                    current_favor = await getFavor(session, cityid, pos)
                     last_donation_status = f"Activated {selected_gods} @{last_donation_time}, current favor: {current_favor}"
                     session.setStatus(
                         last_donation_status
                     )  # Update only current favor value in the task status message, activation/donation time remains
 
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         msg = f"Error in activateShrine:\n\n{e}"
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
         return
 
 
 @configurator
-def activateShrine(session, event, stdin_fd, predetermined_input):
+async def activateShrine(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------

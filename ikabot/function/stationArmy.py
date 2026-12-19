@@ -7,7 +7,7 @@ from ikabot.helpers.pedirInfo import *
 from ikabot.helpers.varios import addThousandSeparator
 from ikabot.helpers.pedirInfo import getShipCapacity
 
-def getCityMilitaryData(session, city_id):
+async def getCityMilitaryData(session, city_id):
     """
     Parameters
     ----------
@@ -28,7 +28,7 @@ def getCityMilitaryData(session, city_id):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    data = session.post(params=params)
+    data = await session.post(params=params)
     data = json.loads(data, strict=False)
     return data[1][1][1]
 
@@ -61,7 +61,7 @@ def calculateTotals(tooltips, values):
     return desc_value_dict, total_units, total_ships
 
 
-def getArmyAvailable(session, type_army, destination_city_id, origin_city_id, event):
+async def getArmyAvailable(session, type_army, destination_city_id, origin_city_id, event):
     params = {
         "view": "deployment",
         "deploymentType": "army" if type_army else "fleet",
@@ -71,16 +71,16 @@ def getArmyAvailable(session, type_army, destination_city_id, origin_city_id, ev
         "actionRequest": actionRequest,
         "ajax": 1,
     }
-    ship_capacity, freighter_capacity = getShipCapacity(session)
+    ship_capacity, freighter_capacity = await getShipCapacity(session)
 
-    data = session.post(params=params)
+    data = await session.post(params=params)
     amount_results = re.findall(r'<div class=\\"amount\\">(.*?)<\\/div>', data)
 
     if type_army:
         army_results = re.findall(
             r'name=\\"cargo_army_([^\\]+)_upkeep\\"\\n\s+value=\\"([^\\"]+)\\"', data
         )
-        weight_total_ships = int(getAvailableShips(session)) * ship_capacity if type_army else 0
+        weight_total_ships = int(await getAvailableShips(session)) * ship_capacity if type_army else 0
         weight_results = re.findall(r'<div class=\\"weight\\">(.*?)<\\/div>', data)
     else:
         army_results = re.findall(
@@ -115,7 +115,7 @@ def getArmyAvailable(session, type_army, destination_city_id, origin_city_id, ev
     return None
 
 
-def sendArmy(session, origin_city, destination_city, type_army, army_available):
+async def sendArmy(session, origin_city, destination_city, type_army, army_available):
     params = {
         "action": "transportOperations",
         "function": "deployArmy" if type_army else "deployFleet",
@@ -132,23 +132,23 @@ def sendArmy(session, origin_city, destination_city, type_army, army_available):
     for army in army_available:
         params[army] = army_available[army]
 
-    session.post(params=params)
+    await session.post(params=params)
 
 
 @configurator
-def stationArmy(session, event, stdin_fd, predetermined_input):
+async def stationArmy(session, event, stdin_fd, predetermined_input):
     type_army = True
     try:
         banner()
 
-        ids, cities = getIdsOfCities(session)
+        ids, cities = await getIdsOfCities(session)
         army = {}
         print("Total:")
         print("{:>19}|{:>19}|{:>19}|".format("", "Units", "Ships"))
 
         for city_id in cities:
             city = cities[city_id]
-            data = getCityMilitaryData(session, city["id"])
+            data = await getCityMilitaryData(session, city["id"])
             desc, values = extractTooltipsAndValues(data)
             army, total_units, total_ships = calculateTotals(desc, values)
 
@@ -174,10 +174,10 @@ def stationArmy(session, event, stdin_fd, predetermined_input):
             return
         elif selected in (1, 2):
             print("Origin city:")
-            origin_city = chooseCity(session)
+            origin_city = await chooseCity(session)
             print()
             print("Destination city:")
-            destination_city = chooseCity(session)
+            destination_city = await chooseCity(session)
             if origin_city["id"] == destination_city["id"]:
                 banner()
                 print("The city of origin and the destination city cannot be the same!")
@@ -185,11 +185,11 @@ def stationArmy(session, event, stdin_fd, predetermined_input):
                 event.set()
             else:
                 type_army = selected == 1
-                army_available = getArmyAvailable(
+                army_available = await getArmyAvailable(
                     session, type_army, destination_city["id"], origin_city["id"], event
                 )
                 if army_available != None:
-                    sendArmy(
+                    await sendArmy(
                         session,
                         origin_city,
                         destination_city,
@@ -210,15 +210,15 @@ def stationArmy(session, event, stdin_fd, predetermined_input):
                     event.set()
         elif selected in (3, 4, 5):
             print("Destination city:")
-            destination_city = chooseCity(session)
-            ids, cities = getIdsOfCities(session)
+            destination_city = await chooseCity(session)
+            ids, cities = await getIdsOfCities(session)
 
             if selected in (3, 5):
                 type_army = True
                 for city_id in cities:
                     if city_id != destination_city["id"]:
                         city = cities[city_id]
-                        army_available = getArmyAvailable(
+                        army_available = await getArmyAvailable(
                             session,
                             type_army,
                             destination_city["id"],
@@ -226,7 +226,7 @@ def stationArmy(session, event, stdin_fd, predetermined_input):
                             event,
                         )
                         if army_available != None:
-                            sendArmy(
+                            await sendArmy(
                                 session,
                                 city,
                                 destination_city,
@@ -242,7 +242,7 @@ def stationArmy(session, event, stdin_fd, predetermined_input):
                 for city_id in cities:
                     if city_id != destination_city["id"]:
                         city = cities[city_id]
-                        army_available = getArmyAvailable(
+                        army_available = await getArmyAvailable(
                             session,
                             type_army,
                             destination_city["id"],
@@ -250,7 +250,7 @@ def stationArmy(session, event, stdin_fd, predetermined_input):
                             event,
                         )
                         if army_available != None:
-                            sendArmy(
+                            await sendArmy(
                                 session,
                                 city,
                                 destination_city,

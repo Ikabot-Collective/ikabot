@@ -10,7 +10,7 @@ from ikabot.helpers.pedirInfo import *
 from ikabot.helpers.varios import addThousandSeparator, wait, decodeUnicodeEscape
 
 
-def getCityMilitaryData(session, city_id):
+async def getCityMilitaryData(session, city_id):
     params = {
         "view": "cityMilitary",
         "activeTab": "tabUnits",
@@ -21,7 +21,7 @@ def getCityMilitaryData(session, city_id):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    data = session.post(params=params)
+    data = await session.post(params=params)
     data = json.loads(data, strict=False)
     return data[1][1][1]
 
@@ -138,7 +138,7 @@ def displaySections(city_names, ids, city_ground, city_ships, cities, show_ships
 
 
 @configurator
-def viewArmy(session, event, stdin_fd, predetermined_input):
+async def viewArmy(session, event, stdin_fd, predetermined_input):
     try:
         banner()
         print("(0) Back")
@@ -153,7 +153,7 @@ def viewArmy(session, event, stdin_fd, predetermined_input):
         banner()
         print("Gathering military data...\n")
 
-        ids, cities = getIdsOfCities(session)
+        ids, cities = await getIdsOfCities(session)
 
         city_names = {}
         city_ground = {}
@@ -164,11 +164,11 @@ def viewArmy(session, event, stdin_fd, predetermined_input):
             clean_name = decodeUnicodeEscape(city["name"])
             city_names[city_id] = clean_name
             print("  Reading {}...".format(clean_name))
-            html = getCityMilitaryData(session, city["id"])
+            html = await getCityMilitaryData(session, city["id"])
             ground, ships = parseUnits(html)
             city_ground[city_id] = ground
             city_ships[city_id] = ships
-            wait(0.3, maxrandom=0.7)
+            await wait(0.3, maxrandom=0.7)
 
         show_ships = selected == 2
         table_format = True

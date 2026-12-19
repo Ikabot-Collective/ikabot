@@ -1,14 +1,39 @@
-from ikabot.helpers.decorators import configurator
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import inspect
 import sys
 
-import requests
+import httpx
 
 import ikabot.config as config
+from ikabot.helpers.decorators import configurator
 from ikabot.helpers.gui import *
 from ikabot.helpers.pedirInfo import read
+
+
+def _extract_proxy_url(proxy_dict):
+    if not isinstance(proxy_dict, dict):
+        return None
+    return proxy_dict.get("https") or proxy_dict.get("http") or None
+
+
+def _test_proxy_sync(session, proxy_dict):
+    try:
+        proxy_url = _extract_proxy_url(proxy_dict)
+        client_kwargs = {
+            "verify": config.do_ssl_verify,
+            "timeout": 10.0,
+            "follow_redirects": True,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        with httpx.Client(**client_kwargs) as client:
+            client.get(session.urlBase)
+    except Exception as e:
+        print("Proxy test failure. Error: " + str(e))
+        return False
+    return True
 
 
 def show_proxy(session):
@@ -16,7 +41,7 @@ def show_proxy(session):
     msg = "using proxy:"
     if "proxy" in session_data and session_data["proxy"]["set"] is True:
         curr_proxy = session_data["proxy"]["conf"]["https"]
-        if test_proxy(session, session_data["proxy"]["conf"]) is False:
+        if _test_proxy_sync(session, session_data["proxy"]["conf"]) is False:
             session_data["proxy"]["set"] = False
             session.setSessionData(session_data)
             sys.exit(
@@ -39,25 +64,27 @@ def show_proxy(session):
         )
 
 
-def test_proxy(session, proxy_dict):
+async def test_proxy(session, proxy_dict):
     try:
-        requests.get(
-            session.urlBase,
-            proxies=proxy_dict,
-            verify=config.do_ssl_verify,
-            timeout=10,
-        )
+        proxy_url = _extract_proxy_url(proxy_dict)
+        client_kwargs = {
+            "verify": config.do_ssl_verify,
+            "timeout": 10.0,
+            "follow_redirects": True,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            await client.get(session.urlBase)
     except Exception as e:
-        print('Proxy test failure. Error: ' + str(e))
+        print("Proxy test failure. Error: " + str(e))
         return False
     return True
 
 
-def read_proxy(session):
+async def read_proxy(session):
     print(
-        
         "Enter the proxy: protocol://username:password@address:port\n(examples: socks5://127.0.0.1:9050, https://45.117.163.22:8080):"
-        
     )
     print("Enter 0 to go back.")
     while True:
@@ -69,7 +96,7 @@ def read_proxy(session):
             continue
         break
     proxy_dict = {"http": proxy_str, "https": proxy_str}
-    if test_proxy(session, proxy_dict) is False:
+    if await test_proxy(session, proxy_dict) is False:
         print("The proxy does not work.")
         enter()
         return None
@@ -79,14 +106,14 @@ def read_proxy(session):
 
 
 @configurator
-def proxyConf(session, event, stdin_fd, predetermined_input):
+async def proxyConf(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
+    session : ikabot.web.session.AsyncSession
+    event : Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
     try:
         banner()
@@ -95,9 +122,11 @@ def proxyConf(session, event, stdin_fd, predetermined_input):
         )
 
         session_data = session.getSessionData()
+        if inspect.isawaitable(session_data):
+            session_data = await session_data
         if "proxy" not in session_data or session_data["proxy"]["set"] is False:
             print("Right now, there is no proxy configured.")
-            proxy_dict = read_proxy(session)
+            proxy_dict = await read_proxy(session)
             if proxy_dict is None:
                 event.set()
                 return
@@ -117,7 +146,7 @@ def proxyConf(session, event, stdin_fd, predetermined_input):
                 event.set()
                 return
             if rta == 1:
-                proxy_dict = read_proxy(session)
+                proxy_dict = await read_proxy(session)
                 if proxy_dict is None:
                     event.set()
                     return
@@ -128,7 +157,9 @@ def proxyConf(session, event, stdin_fd, predetermined_input):
                 print("The proxy has been removed.")
                 enter()
 
-        session.setSessionData(session_data)
+        set_res = session.setSessionData(session_data)
+        if inspect.isawaitable(set_res):
+            await set_res
         event.set()
     except KeyboardInterrupt:
         event.set()

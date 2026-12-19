@@ -6,7 +6,7 @@ import traceback
 
 from ikabot.config import *
 from ikabot.helpers.botComm import *
-from ikabot.helpers.getJson import getCity
+from ikabot.helpers.getJson import getCity, getInventoryItem
 from ikabot.helpers.gui import *
 from ikabot.helpers.pedirInfo import *
 from ikabot.helpers.decorators import configurator, task
@@ -101,7 +101,7 @@ DEFAULT_PERCENTAGE = {1: 80, 2: 50, 3: 10000}
 NO_DONATION_PERCENTAGE = {1: 100, 2: 0, 3: 0}
 
 
-def prepare_donationBot(session, cities_dict, waiting_time=24 * 60, donate_method=1, cities_ids=None):
+async def prepare_donationBot(session, cities_dict, waiting_time=24 * 60, donate_method=1, cities_ids=None):
     """Checks the config of a donationBot task started from the CLI
     Parameters
     ----------
@@ -124,7 +124,7 @@ def prepare_donationBot(session, cities_dict, waiting_time=24 * 60, donate_metho
         raise ValueError(
             'cities_dict must map city ids (or "all") to {{"donation_type": ..., "percentage": ...}}, got {!r}'.format(cities_dict)
         )
-    own_ids = getIdsOfCities(session)[0]
+    own_ids = (await getIdsOfCities(session))[0]
     settings = {}
     if "all" in cities_dict:
         for city_id in own_ids:
@@ -134,7 +134,7 @@ def prepare_donationBot(session, cities_dict, waiting_time=24 * 60, donate_metho
             continue
         city_id = asId(key, "cities_dict")
         if city_id not in own_ids:
-            requireOwnCity(session, city_id, "cities_dict")  # raises, listing the own cities
+            await requireOwnCity(session, city_id, "cities_dict")  # raises, listing the own cities
         settings[city_id] = value
 
     normalized = {}
@@ -168,7 +168,7 @@ def prepare_donationBot(session, cities_dict, waiting_time=24 * 60, donate_metho
 
 
 @task("donationBot", prepare=prepare_donationBot)
-def do_it(
+async def do_it(
     session,
     cities_dict,
     waiting_time=24 * 60,
@@ -181,7 +181,7 @@ def do_it(
     setInfoSignal(session, info)
     for cityId in cities_ids:
         try:
-            html = session.get(city_url + cityId)
+            html = await session.get(city_url + cityId)
             city = getCity(html)
             cities_dict[cityId]["island"] = city["islandId"]
         except Exception:
@@ -198,12 +198,12 @@ def do_it(
                 continue
 
             try:
-                html_init = session.get(city_url + cityId)
+                html_init = await session.get(city_url + cityId)
                 city_init = getCity(html_init)
                 wood_init = int(city_init["availableResources"][0])
                 storage = int(city_init["storageCapacity"])
                 
-                inv_init = getInventoryItem(session, 2201)
+                inv_init = await getInventoryItem(session, 2201)
                 amount_inv_init = 0
                 if inv_init is not None:
                     raw_count = str(inv_init.get("count", "0"))
@@ -216,7 +216,7 @@ def do_it(
                     max_keep = int(storage * (float(cities_dict[cityId]["percentage"]) / 100))
                     to_donate = current_total_init - max_keep
                 elif donate_method == 2:
-                    (wood_prod, _, _) = getProductionPerHour(session, cityId)
+                    (wood_prod, _, _) = await getProductionPerHour(session, cityId)
                     to_donate = int((float(wood_prod) * float(cities_dict[cityId]["percentage"]) / 100) * (waiting_time / 60))
                 elif donate_method == 3:
                     to_donate = int(cities_dict[cityId]["percentage"])
@@ -226,15 +226,15 @@ def do_it(
 
                 islandId = cities_dict[cityId]["island"]
                 
-                def execute_donation(d_type, d_amount):
+                async def execute_donation(d_type, d_amount):
                     if d_amount <= 0:
                         return 0
                     
                     # Baseline before this specific donation
-                    inv_ref = getInventoryItem(session, 2201)
+                    inv_ref = await getInventoryItem(session, 2201)
                     amount_ref = int(re.sub(r'[^0-9]', '', str(inv_ref.get("count", "0")))) if inv_ref else 0
                     
-                    resp = session.post(params={
+                    resp = await session.post(params={
                         "islandId": islandId,
                         "type": d_type,
                         "action": "IslandScreen",
@@ -256,8 +256,8 @@ def do_it(
                     
                     # 2. Verify wood reduction in inventory
                     # We wait a brief moment for the server to update the inventory count
-                    wait(1)
-                    inv_post = getInventoryItem(session, 2201)
+                    await wait(1)
+                    inv_post = await getInventoryItem(session, 2201)
                     amount_post = int(re.sub(r'[^0-9]', '', str(inv_post.get("count", "0")))) if inv_post else 0
                     
                     # Actual spent wood is the difference
@@ -267,7 +267,7 @@ def do_it(
                     # from city wood instead of inventory. We return d_amount as fallback.
                     if spent <= 0:
                         # Scan city wood to be sure
-                        html_city = session.get(city_url + cityId)
+                        html_city = await session.get(city_url + cityId)
                         wood_city_post = int(getCity(html_city)["availableResources"][0])
                         spent = wood_init - wood_city_post
                     
@@ -276,22 +276,22 @@ def do_it(
                 city_total = 0
                 if donation_type == "both":
                     half = to_donate // 2
-                    city_total += execute_donation("resource", half + (to_donate % 2))
-                    wait(2, maxrandom=4)
-                    city_total += execute_donation("tradegood", half)
+                    city_total += await execute_donation("resource", half + (to_donate % 2))
+                    await wait(2, maxrandom=4)
+                    city_total += await execute_donation("tradegood", half)
                 else:
-                    city_total += execute_donation(donation_type, to_donate)
+                    city_total += await execute_donation(donation_type, to_donate)
 
                 if city_total > 0:
                     total_general_donated += city_total
                     session.setStatus(f"Donated: {city_total} | Total: {total_general_donated} @{getDateTime()}")
                 
-                wait(2, maxrandom=5)
+                await wait(2, maxrandom=5)
             except Exception:
                 continue
 
         session.setStatus(checked_status(waiting_time, total_general_donated))
-        wait(waiting_time * 60)
+        await wait(waiting_time * 60)
 
 
 def checked_status(waiting_time, total_donated):
@@ -301,7 +301,7 @@ def checked_status(waiting_time, total_donated):
 
 
 @configurator
-def donationBot(session, event, stdin_fd, predetermined_input):
+async def donationBot(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -311,7 +311,7 @@ def donationBot(session, event, stdin_fd, predetermined_input):
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
     banner()
-    (cities_ids, cities) = getIdsOfCities(session)
+    (cities_ids, cities) = await getIdsOfCities(session)
     cities_dict = {}
     initials = [material_name[0] for material_name in materials_names]
     print(

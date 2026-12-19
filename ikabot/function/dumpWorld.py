@@ -2,14 +2,12 @@
 # -*- coding: utf-8 -*-
 
 import ast
+import asyncio
 import gzip
 import json
 import os
 import re
-import sys
-import threading
 import time
-import traceback
 from pathlib import Path
 import ikabot.config as config
 from ikabot.config import *
@@ -17,20 +15,20 @@ from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.getJson import getIsland
 from ikabot.helpers.gui import banner, bcolors, enter
 from ikabot.helpers.pedirInfo import read
-from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
-from ikabot.helpers.varios import getDateTime, wait
+from ikabot.helpers.varios import getDateTime
 
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asBool, asInt
 
 home = "USERPROFILE" if isWindows else "HOME"
 
-def prepare_dumpWorld(session, waiting_time=1.5, coords=None, radius=None, shallow=False, non_empty_islands=False, show_progress=False):
+
+async def prepare_dumpWorld(session, waiting_time=1.5, coords=None, radius=None, shallow=False, non_empty_islands=False, show_progress=False):
     """Checks the config of a dumpWorld task started from the CLI
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     waiting_time : float
         seconds between two island requests (the menu asks in milliseconds)
     coords : list or str
@@ -42,7 +40,7 @@ def prepare_dumpWorld(session, waiting_time=1.5, coords=None, radius=None, shall
     non_empty_islands : bool
         only islands with at least one town
     show_progress : bool
-        the menu's progress screen, never from the CLI (no console)
+        deprecated legacy flag (progress is always reported via session.setStatus)
 
     Returns
     -------
@@ -82,55 +80,29 @@ def prepare_dumpWorld(session, waiting_time=1.5, coords=None, radius=None, shall
 
 
 @task("dumpWorld", prepare=prepare_dumpWorld)
-def do_dumpWorld(session, waiting_time=1.5, coords=None, radius=None, shallow=False, non_empty_islands=False, show_progress=False):
-    stop_updating = threading.Event()
-    lock = threading.Lock()
-    shared_data = ["", "", 0, stop_updating, lock]
-
-    # without a console (CLI) the progress goes to the task's status instead of the screen
-    target = update_terminal if show_progress else update_task_status
-    args = (shared_data,) if show_progress else (shared_data, session)
-    thread = threading.Thread(target=target, args=args, daemon=True)
-    thread.start()
-
+async def do_dumpWorld(session, waiting_time=1.5, coords=None, radius=None, shallow=False, non_empty_islands=False, show_progress=False):
     info = "\nDumped world data\n"
     setInfoSignal(session, info)
 
     start_time = time.time()
-    dump_path = do_it(
-        session, waiting_time, coords, radius, shallow, non_empty_islands, shared_data
+    dump_path = await do_it(
+        session, waiting_time, coords, radius, shallow, non_empty_islands
     )
 
-    shared_data[3].set()
-    if not show_progress:
-        seconds = round(time.time() - shared_data[2])
-        session.setStatus("Dumped to {} in {}s".format(dump_path, seconds))
-        sendToBot(session, "World data has been dumped to {} in {}s".format(dump_path, seconds))
-        return
-    shared_data[4].acquire()
-    time.sleep(5)
-
-    banner()
-    print(
-        "\n{}SUCCESS!{} World data has been dumped to {} in {}s \n".format(
-            bcolors.GREEN,
-            bcolors.ENDC,
-            dump_path,
-            str(round(time.time() - shared_data[2])),
-        )
-    )
-    enter()
+    seconds = round(time.time() - start_time)
+    session.setStatus("Dumped to {} in {}s".format(dump_path, seconds))
+    await sendToBot(session, "World data has been dumped to {} in {}s".format(dump_path, seconds))
 
 
 @configurator(blocking=True)
-def dumpWorld(session, event, stdin_fd, predetermined_input):
+async def dumpWorld(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     event : multiprocessing.Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
     banner()
     if os.path.exists(os.getenv(home) + "/ikabot_world_dumps"):
@@ -189,31 +161,30 @@ def dumpWorld(session, event, stdin_fd, predetermined_input):
         "radius": radius,
         "shallow": shallow,
         "non_empty_islands": non_empty_islands,
-        "show_progress": True,
     }
 
 
-def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands, shared_data):
+async def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
-    waiting_time : int
+    waiting_time : float
         Time to wait between each network request (to prevent getting rate limited)
-    start_id : int
-        Id of the island to start the dump from (0 starts from beginning)
-    shallow : str
-        String that determines if the data should be shallow (only map accessible data)
-    shared_data : list
-        State sharing list for terminal updates
+    coords : tuple or list or None
+        Center point (x, y) for partial dump
+    radius : int or None
+        Max distance from coords for partial dump
+    shallow : bool
+        Determines if the data should be shallow (only map accessible data)
+    non_empty_islands : bool
+        If True, only dump islands with at least 1 town
 
     Returns
     -------
     dump_path: str
     """
-
-    shared_data[2] = time.time()
     partial = (
         True if (coords is not None and radius is not None and radius >= 0) or non_empty_islands else False
     )
@@ -226,12 +197,11 @@ def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands, sha
         "shallow": shallow,
         "partial": partial,
     }
-    shared_data.append(world)
     # scan 0 to 50 x and y
     shallow_islands = []
-    update_status("Initiating first map sweep", 0, 0, shared_data, True)
-    update_status("Getting (0-50,0-50) islands", 25, 1.25, shared_data)
-    data = session.post(
+    update_status(session, "Initiating first map sweep", 0, 0)
+    update_status(session, "Getting (0-50,0-50) islands", 25, 1.25)
+    data = await session.post(
         "action=WorldMap&function=getJSONArea&x_min=0&x_max=50&y_min=0&y_max=50"
     )
     for x, val in json.loads(data)["data"].items():
@@ -248,9 +218,9 @@ def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands, sha
                     "players": val2[7],
                 }
             )
-    update_status("Getting (50-100,0-50) islands", 50, 2.5, shared_data)
-    time.sleep(0.5)
-    data = session.post(
+    update_status(session, "Getting (50-100,0-50) islands", 50, 2.5)
+    await asyncio.sleep(0.5)
+    data = await session.post(
         "action=WorldMap&function=getJSONArea&x_min=50&x_max=100&y_min=0&y_max=50"
     )
     for x, val in json.loads(data)["data"].items():
@@ -267,9 +237,9 @@ def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands, sha
                     "players": val2[7],
                 }
             )
-    update_status("Getting (0-50,50-100) islands", 75, 3.75, shared_data)
-    time.sleep(0.5)
-    data = session.post(
+    update_status(session, "Getting (0-50,50-100) islands", 75, 3.75)
+    await asyncio.sleep(0.5)
+    data = await session.post(
         "action=WorldMap&function=getJSONArea&x_min=0&x_max=50&y_min=50&y_max=100"
     )
     for x, val in json.loads(data)["data"].items():
@@ -286,9 +256,9 @@ def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands, sha
                     "players": val2[7],
                 }
             )
-    update_status("Getting (50-100,50-100) islands", 100, 5, shared_data)
-    time.sleep(0.5)
-    data = session.post(
+    update_status(session, "Getting (50-100,50-100) islands", 100, 5)
+    await asyncio.sleep(0.5)
+    data = await session.post(
         "action=WorldMap&function=getJSONArea&x_min=50&x_max=100&y_min=50&y_max=100"
     )
     for x, val in json.loads(data)["data"].items():
@@ -334,9 +304,9 @@ def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands, sha
 
     if shallow:
         dump_name = dump_name.replace(".json.gz", "_shallow") + ".json.gz"
-        update_status("Shallow dump is on. Dumping data...", 100, 100, shared_data, True)
+        update_status(session, "Shallow dump is on. Dumping data...", 100, 100)
         world["islands"] = shallow_islands
-        dump(world, dump_path, dump_name)
+        await asyncio.to_thread(dump, world, dump_path, dump_name)
         return dump_path + dump_name
 
     all_island = set()
@@ -357,26 +327,24 @@ def do_it(session, waiting_time, coords, radius, shallow, non_empty_islands, sha
         total_settlements += int(island["players"])
 
     update_status(
+        session,
         "Got {} islands with {} towns in total".format(
             len(all_island), str(total_settlements)
         ),
         100,
         5,
-        shared_data,
-        True,
     )
-    update_status("Getting data for each island. This will take a while...", 0, 5, shared_data, True)
+    update_status(session, "Getting data for each island. This will take a while...", 0, 5)
 
     # scan each island
-
     all_island = sorted(all_island)
-    dump_islands(shared_data, all_island, waiting_time, session)
-    update_status("Got {} individual islands".format(len(all_island)), 100, 100, shared_data, True)
+    await dump_islands(world, all_island, waiting_time, session)
+    update_status(session, "Got {} individual islands".format(len(all_island)), 100, 100)
 
     name_suffix = "_partial" if partial else ""
     dump_name = dump_name.replace(".json.gz", name_suffix) + ".json.gz"
-    update_status("Dumping data to {}".format(dump_path + dump_name), 100, 100, shared_data, True)
-    dump(shared_data[5], dump_path, dump_name)
+    update_status(session, "Dumping data to {}".format(dump_path + dump_name), 100, 100)
+    await asyncio.to_thread(dump, world, dump_path, dump_name)
     return dump_path + dump_name
 
 
@@ -389,80 +357,38 @@ def dump(world, dump_path, dump_name):
         file.write(json_string)
 
 
-def dump_islands(shared_data, all_island, waiting_time, session):
+async def dump_islands(world, all_island, waiting_time, session):
     world_islands_number = len(all_island)
     for island in all_island:
         island_id = island[0]
         island_coords = (island[1], island[2])
         update_status(
+            session,
             "Getting island id: {}, x: {}, y: {}".format(
                 island_id, island_coords[0], island_coords[1]
             ),
-            len(shared_data[5]["islands"]) / world_islands_number * 100,
-            5 + (len(shared_data[5]["islands"]) / world_islands_number * 95),
-            shared_data
+            len(world["islands"]) / world_islands_number * 100,
+            5 + (len(world["islands"]) / world_islands_number * 95),
         )
-        html = ""
         try:
-            html = session.get("view=island&islandId=" + str(island_id))
-        except Exception:
+            html = await session.get("view=island&islandId=" + str(island_id))
+        except Exception as e:
+            if type(e).__name__ == "SessionExpiredError":
+                raise
             # try again
-            html = session.get("view=island&islandId=" + str(island_id))
+            html = await session.get("view=island&islandId=" + str(island_id))
         island_data = getIsland(html)
-        shared_data[4].acquire()
-        shared_data[5]["islands"].append(island_data)
-        shared_data[4].release()
-        time.sleep(waiting_time)
+        world["islands"].append(island_data)
+        await asyncio.sleep(waiting_time)
 
 
-def update_terminal(shared_data):
-    while True:
-        banner()
-        print("\n")
-        shared_data[4].acquire()
-        print(shared_data[1])
-        shared_data[4].release()
-        chars = ["\\", "|", "/", "─"]
-        for i in range(20):
-            shared_data[4].acquire()
-            print(" " * 120, end="\r")
-            print(
-                shared_data[0]
-                + ",\tdt: "
-                + str(round(time.time() - shared_data[2], 2))
-                + "s\t"
-                + chars[i % 4],
-                end="\r",
-            )
-            shared_data[4].release()
-            time.sleep(0.05)
-        if shared_data[3].is_set():
-            return
-
-
-def update_task_status(shared_data, session):
-    """Copies the progress line to the task's status every 30 seconds"""
-    while not shared_data[3].wait(30):
-        shared_data[4].acquire()
-        message = " ".join(shared_data[0].split())
-        shared_data[4].release()
-        if message:
-            session.setStatus(message)
-
-
-def update_status(message, percent, percent_total, shared_data, add_history=False):
-    shared_data[4].acquire()
-    shared_data[0] = (
-        message
-        + "\t"
-        + str(round(percent, 1))
-        + "%,\ttotal: "
-        + str(round(percent_total, 1))
-        + "%"
+def update_status(session, message, percent, percent_total):
+    status = "{} {}%, total: {}%".format(
+        message,
+        round(percent, 1),
+        round(percent_total, 1),
     )
-    if add_history:
-        shared_data[1] += shared_data[0] + "\n"
-    shared_data[4].release()
+    session.setStatus(status)
 
 
 def view_dump(session):

@@ -1,6 +1,7 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import re
 import time
 import datetime
@@ -22,39 +23,39 @@ from ikabot.helpers.planRoutes import *
 
 getcontext().prec = 30
 
-def getMovementsFromHtml(session):
+async def getMovementsFromHtml(session):
     """
     Extract fleet movements using the same approach as See movements.
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     Returns
     -------
     list
         A list of movements.
     """
-    html = session.get()
+    html = await session.get()
     cityId = re.search(r"currentCityId:\s*(\d+),", html).group(1)
     url = "view=militaryAdvisor&oldView=city&oldBackgroundView=city&backgroundView=city&currentCityId={}&actionRequest={}&ajax=1".format(
         cityId, actionRequest
     )
-    resp = session.post(url)
+    resp = await session.post(url)
     resp = json.loads(resp, strict=False)
     movements = resp[1][1][2]["viewScriptParams"]["militaryAndFleetMovements"]
     return movements
 
-def isWineTransportInProgress(session, destinationCityId):
+async def isWineTransportInProgress(session, destinationCityId):
     """
     Check if there is an ongoing wine transport to the specified city.
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     destinationCityId : str
     Returns
     -------
-    bool
+    str or None
     """
-    movements = getMovementsFromHtml(session)
+    movements = await getMovementsFromHtml(session)
     for movement in movements:
         target = movement.get("target", {})
         resources = movement.get("resources", [])
@@ -86,11 +87,11 @@ def check_status():
     return "Every {} min, last check {}".format(CHECK_MINUTES, time.strftime("%H:%M"))
 
 
-def prepare_alertLowWine(session, hours, auto_transfer=False, transfer_amount=0):
+async def prepare_alertLowWine(session, hours, auto_transfer=False, transfer_amount=0):
     """Checks the config of an alertLowWine task started from the CLI
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     hours : int
     auto_transfer : bool
     transfer_amount : int
@@ -109,11 +110,11 @@ def prepare_alertLowWine(session, hours, auto_transfer=False, transfer_amount=0)
 
 
 @task("alertLowWine", prepare=prepare_alertLowWine)
-def do_it(session, hours, auto_transfer=False, transfer_amount=0):
+async def do_it(session, hours, auto_transfer=False, transfer_amount=0):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     hours : int
     auto_transfer : bool
     transfer_amount : int
@@ -132,14 +133,14 @@ def do_it(session, hours, auto_transfer=False, transfer_amount=0):
             was_alerted.clear()  # Reset all alerts
             last_reset_time = current_time  # Update the last time reseted the list
             
-        ids, cities = getIdsOfCities(session)
+        ids, cities = await getIdsOfCities(session)
 
         for cityId in cities:
             if cityId not in was_alerted:
                 was_alerted[cityId] = False
 
         for cityId in cities:
-            html = session.get(city_url + cityId)
+            html = await session.get(city_url + cityId)
             city = getCity(html)
 
             if "tavern" not in [building["building"] for building in city["position"]]:
@@ -175,7 +176,7 @@ def do_it(session, hours, auto_transfer=False, transfer_amount=0):
                     message_log.append(f"In {city['name']} you have: {city['availableResources'][1]:,.0f} wine. Consumption: {consumption_per_hour:.2f} per hour.\nThe wine will run out in {time_left}")
 
                     if auto_transfer:
-                        transport_status = isWineTransportInProgress(session, cityId)
+                        transport_status = await isWineTransportInProgress(session, cityId)
                         if transport_status:
                             message_log.append(transport_status)
                             message_log.append(f"A wine transport is already in progress to {city['name']}. No additional transport initiated.")
@@ -188,12 +189,12 @@ def do_it(session, hours, auto_transfer=False, transfer_amount=0):
                         # Find the donor city among wine-producing cities with the most wine available
                         max_wine_available = 0
                         for donor_id, donor in cities.items():
-                            wood_prod, luxury_prod, tradegood = getProductionPerHour(session, donor_id)
+                            wood_prod, luxury_prod, tradegood = await getProductionPerHour(session, donor_id)
                                 
                             if tradegood != 1:  # Skip if not wine-producing
                                 continue
 
-                            donor_html = session.get(city_url + donor_id)
+                            donor_html = await session.get(city_url + donor_id)
                             donor_info = getCity(donor_html)
 
                             if donor_id == cityId:
@@ -231,24 +232,26 @@ def do_it(session, hours, auto_transfer=False, transfer_amount=0):
 
         if message_log:
 
-            sendToBot(session, "\n".join(message_log))
+            await sendToBot(session, "\n".join(message_log))
             message_log.clear()
 
         if routes:
-            executeRoutes(session, routes, useFreighters=False)
+            await executeRoutes(session, routes, useFreighters=False)
             routes.clear()
-        time.sleep(CHECK_MINUTES * 60)
+        await asyncio.sleep(CHECK_MINUTES * 60)
+
+
 @configurator
-def alertLowWine(session, event, stdin_fd, predetermined_input):
+async def alertLowWine(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     event : multiprocessing.Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
-    if checkTelegramData(session) is False:
+    if await checkTelegramData(session) is False:
         return None
     banner()
     hours = read(

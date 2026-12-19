@@ -1,14 +1,17 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import traceback
 import time
 import datetime
 import json
 import os
 import re
+import weakref
 
 from ikabot.config import *
+from ikabot.executor.context import get_current_task_id
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity, getIsland
 from ikabot.helpers.gui import *
@@ -42,6 +45,95 @@ def print_module_banner(page_title=None):
     print("")
 
 
+# Per-(id(loop), account_key, ship_type) asyncio.Lock registry so tasks on the
+# same account & ship type coordinate cooperatively inside the single Executor,
+# while different accounts (or merchant ships vs freighters) never block each
+# other and separate event loops (e.g. across tests) never collide.
+_SHIPPING_LOCKS = {}
+_SHIPPING_LOCK_HOLDERS = {}
+_LOOP_FINALIZERS = {}
+
+
+def _evict_loop_locks(loop_id):
+    _LOOP_FINALIZERS.pop(loop_id, None)
+    for key in [k for k in list(_SHIPPING_LOCKS) if k[0] == loop_id]:
+        _SHIPPING_LOCKS.pop(key, None)
+        _SHIPPING_LOCK_HOLDERS.pop(key, None)
+
+
+def _clean_session_attr(session, attr):
+    val = getattr(session, attr, None)
+    if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+        return str(val)
+    return ""
+
+
+def _shipping_account_key(session):
+    ak = getattr(session, "account_key", None)
+    if isinstance(ak, (tuple, list)) and len(ak) == 4:
+        return (
+            str(ak[0] or "").strip().lower(),
+            str(ak[1] or ""),
+            str(ak[2] if ak[2] is not None else ""),
+            str(ak[3] or ""),
+        )
+    account_key_fn = getattr(session, "_account_key", None)
+    if callable(account_key_fn):
+        try:
+            ak = account_key_fn()
+            if isinstance(ak, (tuple, list)) and len(ak) == 4:
+                return (
+                    str(ak[0] or "").strip().lower(),
+                    str(ak[1] or ""),
+                    str(ak[2] if ak[2] is not None else ""),
+                    str(ak[3] or ""),
+                )
+        except Exception:
+            pass
+    return (
+        _clean_session_attr(session, "mail").strip().lower(),
+        _clean_session_attr(session, "username"),
+        _clean_session_attr(session, "mundo"),
+        _clean_session_attr(session, "servidor"),
+    )
+
+
+def _shipping_lock_key(session, use_freighters=False, loop=None):
+    if loop is None:
+        loop = asyncio.get_running_loop()
+    ship_type = "freighters" if use_freighters else "merchant_ships"
+    return (id(loop), _shipping_account_key(session), ship_type)
+
+
+def _get_shipping_lock(session, use_freighters=False):
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+    if loop_id not in _LOOP_FINALIZERS:
+        try:
+            _LOOP_FINALIZERS[loop_id] = weakref.finalize(loop, _evict_loop_locks, loop_id)
+        except TypeError:
+            pass
+    key = _shipping_lock_key(session, use_freighters, loop=loop)
+    entry = _SHIPPING_LOCKS.get(key)
+    if entry is not None:
+        loop_ref, lock = entry
+        if loop_ref() is loop:
+            return key, lock
+        _SHIPPING_LOCKS.pop(key, None)
+        _SHIPPING_LOCK_HOLDERS.pop(key, None)
+    lock = asyncio.Lock()
+    try:
+        loop_ref = weakref.ref(loop)
+    except TypeError:
+        loop_ref = lambda: loop
+    _SHIPPING_LOCKS[key] = (loop_ref, lock)
+    return key, lock
+
+
+def _lock_owner_id():
+    return f"{os.getpid()}:{get_current_task_id() or 0}"
+
+
 def get_lock_file_path(session, use_freighters=False):
     """
     Get the path to the SHARED shipping lock file
@@ -63,25 +155,34 @@ def get_lock_file_path(session, use_freighters=False):
     lock_file_path : str
     """
     ship_type = "freighters" if use_freighters else "merchant_ships"
+    _, username, mundo, servidor = _shipping_account_key(session)
     # Sanitize server and username to be filesystem-safe
-    safe_server = session.servidor.replace('/', '_').replace('\\', '_')
-    safe_username = session.username.replace('/', '_').replace('\\', '_')
+    safe_mundo = mundo.replace('/', '_').replace('\\', '_')
+    safe_server = servidor.replace('/', '_').replace('\\', '_')
+    safe_username = username.replace('/', '_').replace('\\', '_')
+    server_tag = f"s{safe_mundo}-{safe_server}" if safe_mundo else safe_server
     # SHARED lock file format - recognized by all scripts
-    lock_filename = f".ikabot_shared_{ship_type}_{safe_server}_{safe_username}.lock"
+    lock_filename = f".ikabot_shared_{ship_type}_{server_tag}_{safe_username}.lock"
     return os.path.join(os.path.expanduser("~"), lock_filename)
 
 
 
-def acquire_shipping_lock(session, use_freighters=False, timeout=300):
+async def acquire_shipping_lock(session, use_freighters=False, timeout=300):
     """
-    Try to acquire shipping lock, wait up to timeout seconds
+    Try to acquire shipping lock, wait up to timeout seconds.
+
+    Inside the Executor, contention between tasks for the same
+    ``(account_key, ship_type)`` is coordinated via a per-loop ``asyncio.Lock``
+    so multi-account tasks never block each other. A shared lockfile with owner
+    ``f"{os.getpid()}:{get_current_task_id() or 0}"`` is also created so
+    coexisting legacy subprocesses coordinate safely.
     
     Parameters
     ----------
     session : ikabot.web.session.Session
     use_freighters : bool
         If True, use freighter lock file, otherwise use merchant lock file
-    timeout : int
+    timeout : int or float
         Maximum seconds to wait for lock
     
     Returns
@@ -89,52 +190,85 @@ def acquire_shipping_lock(session, use_freighters=False, timeout=300):
     success : bool
         True if lock acquired, False if timeout
     """
-    lock_file = get_lock_file_path(session, use_freighters)
-    start_time = time.time()
-    
-    while time.time() - start_time < timeout:
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    key, lock = _get_shipping_lock(session, use_freighters)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if lock.locked():
+            return False
+        await lock.acquire()
+    else:
         try:
-            # Try to check if lock file exists
-            if not os.path.exists(lock_file):
-                # Create lock file
-                with open(lock_file, 'w') as f:
-                    lock_data = {
-                        'pid': os.getpid(),
-                        'timestamp': time.time(),
-                        'ship_type': 'freighters' if use_freighters else 'merchant_ships',
-                        'server': session.servidor,
-                        'username': session.username
-                    }
-                    json.dump(lock_data, f)
+            await asyncio.wait_for(lock.acquire(), timeout=remaining)
+        except asyncio.TimeoutError:
+            return False
+
+    _SHIPPING_LOCK_HOLDERS[key] = asyncio.current_task()
+    lock_file = get_lock_file_path(session, use_freighters)
+    owner = _lock_owner_id()
+    _, username, _, servidor = _shipping_account_key(session)
+    file_acquired = False
+
+    try:
+        while True:
+            try:
+                fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    with os.fdopen(fd, 'w') as f:
+                        lock_data = {
+                            'pid': os.getpid(),
+                            'owner': owner,
+                            'timestamp': time.time(),
+                            'ship_type': 'freighters' if use_freighters else 'merchant_ships',
+                            'server': servidor,
+                            'username': username,
+                        }
+                        json.dump(lock_data, f)
+                except BaseException:
+                    try:
+                        os.remove(lock_file)
+                    except OSError:
+                        pass
+                    raise
+                file_acquired = True
                 return True
-            else:
-                # Lock exists, check if it's stale (older than 10 minutes)
+            except FileExistsError:
+                # Lock exists, check if it's stale (older than 10 minutes) or corrupted
+                removed = False
                 try:
                     with open(lock_file, 'r') as f:
                         lock_data = json.load(f)
-                        if time.time() - lock_data['timestamp'] > 600:
-                            # Stale lock, remove it
-                            os.remove(lock_file)
-                            continue
-                except:
-                    # Corrupted lock file, remove it
+                    is_stale = time.time() - float(lock_data['timestamp']) > 600
+                except Exception:
+                    is_stale = True
+                if is_stale:
                     try:
                         os.remove(lock_file)
-                    except:
+                        removed = True
+                    except OSError:
                         pass
+                if removed:
                     continue
-        except Exception as e:
-            pass
-        
-        # Wait before trying again
-        time.sleep(5)
-    
-    return False  # Timeout
+            except OSError:
+                pass
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            # Wait asynchronously before trying again
+            await asyncio.sleep(min(5.0, remaining))
+    finally:
+        if not file_acquired:
+            if _SHIPPING_LOCK_HOLDERS.get(key) is asyncio.current_task():
+                _SHIPPING_LOCK_HOLDERS.pop(key, None)
+                if lock.locked():
+                    lock.release()
 
 
 def release_shipping_lock(session, use_freighters=False):
     """
-    Release the shipping lock by deleting the lock file
+    Release the shipping lock by deleting the lock file and releasing the
+    per-(account_key, ship_type) asyncio.Lock.
     
     Parameters
     ----------
@@ -143,19 +277,45 @@ def release_shipping_lock(session, use_freighters=False):
         If True, release freighter lock, otherwise release merchant lock
     """
     lock_file = get_lock_file_path(session, use_freighters)
+    owner = _lock_owner_id()
     try:
         if os.path.exists(lock_file):
-            # Verify this process owns the lock before removing
+            # Verify this task/process owns the lock before removing
+            should_remove = False
             try:
                 with open(lock_file, 'r') as f:
                     lock_data = json.load(f)
-                    if lock_data['pid'] == os.getpid():
-                        os.remove(lock_file)
-            except:
+                lock_owner = lock_data.get('owner')
+                if lock_owner == owner or (lock_owner is None and lock_data.get('pid') == os.getpid()):
+                    should_remove = True
+            except Exception:
                 # If we can't read it, just try to remove it
-                os.remove(lock_file)
-    except Exception as e:
+                should_remove = True
+            if should_remove:
+                try:
+                    os.remove(lock_file)
+                except OSError:
+                    pass
+    except Exception:
         pass
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    key = _shipping_lock_key(session, use_freighters, loop=loop)
+    entry = _SHIPPING_LOCKS.get(key)
+    if entry is None:
+        return
+    loop_ref, lock = entry
+    if loop_ref() is not loop:
+        return
+    current = asyncio.current_task()
+    holder = _SHIPPING_LOCK_HOLDERS.get(key)
+    if lock.locked() and (holder is None or holder is current):
+        _SHIPPING_LOCK_HOLDERS.pop(key, None)
+        lock.release()
 
 
 def readResourceAmount(resource_name):
@@ -242,7 +402,7 @@ def notify_from_saved(notify, telegram_enabled, notify_on_start):
     return "none"
 
 
-def prepare_resourceTransportManager(
+async def prepare_resourceTransportManager(
     session, mode, origin_cities=None, destination_city=None, island=None, interval_hours=0, resource_config=None,
     useFreighters=False, send_mode=None, notify=None, origin_city=None, destination_cities=None,
     info=None, telegram_enabled=None, notify_on_start=None,
@@ -284,7 +444,7 @@ def prepare_resourceTransportManager(
         raise ValueError('notify must be "none", "start" or "all", got {!r}'.format(notify))
     if notify != "none" and not (telegramDataIsValid(session) or discordDataIsValid(session)):
         raise ValueError('notify "{}" needs Telegram or Discord, set one of them up first (Options > Notifications) or use "none"'.format(notify))
-    own_ids, _ = getIdsOfCities(session)
+    own_ids, _ = await getIdsOfCities(session)
     config = {"mode": mode, "interval_hours": interval_hours, "useFreighters": useFreighters, "notify": notify}
 
     if mode == "consolidate":
@@ -300,7 +460,7 @@ def prepare_resourceTransportManager(
             raise ValueError("origin_cities must be a list of your city ids, got {!r}".format(origin_cities))
         origins = []
         for i, city in enumerate(origin_cities):
-            city_id = requireOwnCity(session, city_id_from_saved(city), "origin_cities[{}]".format(i))
+            city_id = await requireOwnCity(session, city_id_from_saved(city), "origin_cities[{}]".format(i))
             # like the menu, the destination does not send to itself
             if city_id != destination and city_id not in origins:
                 origins.append(city_id)
@@ -316,7 +476,7 @@ def prepare_resourceTransportManager(
                 island = island.get("id")
             if island is None:
                 raise ValueError('island is needed when destination_city is not your city: the id of its island or its "X:Y" coordinates')
-            found = get_island(session, island, "island")
+            found = await get_island(session, island, "island")
             if not any(str(c.get("id")) == destination for c in found["cities"] if c.get("type") == "city"):
                 raise ValueError("destination_city {} is not on island {}:{}".format(destination, found["x"], found["y"]))
             config["island"] = str(found["id"])
@@ -324,12 +484,12 @@ def prepare_resourceTransportManager(
 
     if origin_city is None:
         raise ValueError("origin_city is needed")
-    origin = requireOwnCity(session, city_id_from_saved(origin_city), "origin_city")
+    origin = await requireOwnCity(session, city_id_from_saved(origin_city), "origin_city")
     if not isinstance(destination_cities, (list, tuple)) or not destination_cities:
         raise ValueError("destination_cities must be a list of your city ids, got {!r}".format(destination_cities))
     destinations = []
     for i, city in enumerate(destination_cities):
-        city_id = requireOwnCity(session, city_id_from_saved(city), "destination_cities[{}]".format(i))
+        city_id = await requireOwnCity(session, city_id_from_saved(city), "destination_cities[{}]".format(i))
         if city_id != origin and city_id not in destinations:
             destinations.append(city_id)
     if not destinations:
@@ -342,44 +502,44 @@ def prepare_resourceTransportManager(
 
 
 @task("resourceTransportManager", prepare=prepare_resourceTransportManager)
-def do_it_unified(session, mode, origin_cities=None, destination_city=None, island=None, interval_hours=0, resource_config=None,
-                  useFreighters=False, send_mode=None, notify=None, origin_city=None, destination_cities=None,
-                  info="", telegram_enabled=None, notify_on_start=None):
+async def do_it_unified(session, mode, origin_cities=None, destination_city=None, island=None, interval_hours=0, resource_config=None,
+                        useFreighters=False, send_mode=None, notify=None, origin_city=None, destination_cities=None,
+                        info="", telegram_enabled=None, notify_on_start=None):
     """The config holds city ids; the task reads the cities and islands from the game"""
     notify = notify_from_saved(notify, telegram_enabled, notify_on_start)
     # telegram_enabled: a message for every shipment; notify_on_start: one when each round starts
     every_shipment = True if notify == "all" else None
     on_start = notify in ("all", "start")
-    own_ids, _ = getIdsOfCities(session)
+    own_ids, _ = await getIdsOfCities(session)
 
     if mode == "consolidate":
-        origins = [getCity(session.get(city_url + str(city_id_from_saved(city_id)))) for city_id in origin_cities]
+        origins = [getCity(await session.get(city_url + str(city_id_from_saved(city_id)))) for city_id in origin_cities]
         destination_id = str(city_id_from_saved(destination_city))
         if destination_id in own_ids:
-            destination = getCity(session.get(city_url + destination_id))
-            dest_island = getIsland(session.get(island_url + str(destination["islandId"])))
+            destination = getCity(await session.get(city_url + destination_id))
+            dest_island = getIsland(await session.get(island_url + str(destination["islandId"])))
         else:
             island_id = island.get("id") if isinstance(island, dict) else island
-            dest_island = getIsland(session.get(island_url + str(island_id)))
+            dest_island = getIsland(await session.get(island_url + str(island_id)))
             name = next((c.get("name") for c in dest_island["cities"] if str(c.get("id")) == destination_id), destination_id)
             destination = {"id": destination_id, "name": name, "islandId": str(dest_island["id"])}
         destination["isOwnCity"] = destination_id in own_ids
         setInfoSignal(session, "\nAuto-send resources from {} to {} every {} hour(s)\n".format(
             ", ".join(c["name"] for c in origins), destination["name"], interval_hours))
         send_mode = SEND_MODES.get(send_mode, send_mode)
-        do_it(session, origins, destination, dest_island, interval_hours, resource_config, useFreighters, send_mode, every_shipment, on_start)
+        await do_it(session, origins, destination, dest_island, interval_hours, resource_config, useFreighters, send_mode, every_shipment, on_start)
     elif mode == "distribute":
-        origin = getCity(session.get(city_url + str(city_id_from_saved(origin_city))))
-        destinations = [getCity(session.get(city_url + str(city_id_from_saved(city_id)))) for city_id in destination_cities]
+        origin = getCity(await session.get(city_url + str(city_id_from_saved(origin_city))))
+        destinations = [getCity(await session.get(city_url + str(city_id_from_saved(city_id)))) for city_id in destination_cities]
         setInfoSignal(session, "\nDistribute resources from {} to {} cities every {} hour(s)\n".format(
             origin["name"], len(destinations), interval_hours))
-        do_it_distribute(session, origin, destinations, interval_hours, [a or 0 for a in resource_config], useFreighters, every_shipment, on_start)
+        await do_it_distribute(session, origin, destinations, interval_hours, [a or 0 for a in resource_config], useFreighters, every_shipment, on_start)
 
 
 @configurator
-def resourceTransportManager(session, event, stdin_fd, predetermined_input):
+async def resourceTransportManager(session, event, stdin_fd, predetermined_input):
     # Check telegram with skip option
-    telegram_enabled = checkTelegramData(session)
+    telegram_enabled = await checkTelegramData(session)
     if telegram_enabled is False:
         print_module_banner()
         print("Telegram notifications are not configured.")
@@ -403,12 +563,12 @@ def resourceTransportManager(session, event, stdin_fd, predetermined_input):
 
     if shipping_mode == 1:
         # Existing consolidate mode
-        return consolidateMode(session, telegram_enabled)
+        return await consolidateMode(session, telegram_enabled)
     else:
         # New distribute mode
-        return distributeMode(session, telegram_enabled)
+        return await distributeMode(session, telegram_enabled)
 
-def consolidateMode(session, telegram_enabled):
+async def consolidateMode(session, telegram_enabled):
     """
     Multiple source cities → Single destination city
     """
@@ -443,13 +603,13 @@ def consolidateMode(session, telegram_enabled):
             print("Select source city:")
             print("Island Luxury: (W) Wine | (M) Marble | (C) Crystal | (S) Sulfur")
             print("")
-            origin_city = chooseCity(session)
+            origin_city = await chooseCity(session)
             origin_cities.append(origin_city)
         else:
             # Multiple cities
             print_module_banner("Multiple Source Cities")
             source_msg = 'Select source cities (cities to send resources from):'
-            source_city_ids, source_cities_dict = ignoreCities(session, msg=source_msg)
+            source_city_ids, source_cities_dict = await ignoreCities(session, msg=source_msg)
             
             if not source_city_ids:
                 print("No cities selected!")
@@ -458,7 +618,7 @@ def consolidateMode(session, telegram_enabled):
             
             # Get full city data for each selected city
             for city_id in source_city_ids:
-                html = session.get(city_url + city_id)
+                html = await session.get(city_url + city_id)
                 city = getCity(html)
                 origin_cities.append(city)
         
@@ -504,7 +664,7 @@ def consolidateMode(session, telegram_enabled):
             
             # Show available resources for single source city
             if len(origin_cities) == 1:
-                html = session.get(city_url + str(origin_cities[0]['id']))
+                html = await session.get(city_url + str(origin_cities[0]['id']))
                 single_city_data = getCity(html)
                 print(f"Available resources in {origin_cities[0]['name']}:")
                 # Header row with resource names
@@ -606,7 +766,7 @@ def consolidateMode(session, telegram_enabled):
                     continue
                 
                 island_coords = f"xcoord={x_coord}&ycoord={y_coord}"
-                html = session.get(f"view=island&{island_coords}")
+                html = await session.get(f"view=island&{island_coords}")
                 island = getIsland(html)
                 
                 # Get all cities on the island
@@ -672,7 +832,7 @@ def consolidateMode(session, telegram_enabled):
 
                 # Only own cities can be opened via view=city; foreign ids render our own active city
                 if is_own_city:
-                    html = session.get(city_url + str(destination_city_id))
+                    html = await session.get(city_url + str(destination_city_id))
                     destination_city = getCity(html)
                 else:
                     destination_city = {
@@ -711,15 +871,15 @@ def consolidateMode(session, telegram_enabled):
             print("Select destination city from your cities:")
             print("Island Luxury: (W) Wine | (M) Marble | (C) Crystal | (S) Sulfur")
             print("")
-            destination_city = chooseCity(session)
+            destination_city = await chooseCity(session)
             
             # Get the island data for this city
-            html = session.get(city_url + str(destination_city['id']))
+            html = await session.get(city_url + str(destination_city['id']))
             destination_city = getCity(html)
             island_id = destination_city['islandId']
             
             # Get island information
-            html = session.get(island_url + island_id)
+            html = await session.get(island_url + island_id)
             island = getIsland(html)
             
             destination_city["isOwnCity"] = True
@@ -795,7 +955,7 @@ def consolidateMode(session, telegram_enabled):
         grand_total = 0
         
         for origin_city in origin_cities:
-            html = session.get(city_url + str(origin_city['id']))
+            html = await session.get(city_url + str(origin_city['id']))
             origin_city_data = getCity(html)
             
             for i, resource in enumerate(materials_names):
@@ -886,7 +1046,7 @@ def consolidateMode(session, telegram_enabled):
     return config
 
 
-def distributeMode(session, telegram_enabled):
+async def distributeMode(session, telegram_enabled):
     """
     Single source city → Multiple destination cities
     """
@@ -909,7 +1069,7 @@ def distributeMode(session, telegram_enabled):
         print("Select source city:")
         print("Island Luxury: (W) Wine | (M) Marble | (C) Crystal | (S) Sulfur")
         print("")
-        origin_city = chooseCity(session)
+        origin_city = await chooseCity(session)
         
         banner()
         
@@ -919,7 +1079,7 @@ def distributeMode(session, telegram_enabled):
         print("Note: Source city will be automatically excluded from destinations")
         print("")
         dest_msg = 'Select destination cities (cities to receive resources):'
-        destination_city_ids, destination_cities_dict = ignoreCities(session, msg=dest_msg)
+        destination_city_ids, destination_cities_dict = await ignoreCities(session, msg=dest_msg)
         
         # Remove source city from destinations if it was selected
         source_city_id = str(origin_city['id'])
@@ -935,7 +1095,7 @@ def distributeMode(session, telegram_enabled):
         # Get full city data for each destination
         destination_cities = []
         for city_id in destination_city_ids:
-            html = session.get(city_url + city_id)
+            html = await session.get(city_url + city_id)
             city = getCity(html)
             destination_cities.append(city)
         
@@ -1079,7 +1239,7 @@ def distributeMode(session, telegram_enabled):
     }
 
 
-def do_it(session, origin_cities, destination_city, island, interval_hours, resource_config, useFreighters, send_mode, telegram_enabled, notify_on_start):
+async def do_it(session, origin_cities, destination_city, island, interval_hours, resource_config, useFreighters, send_mode, telegram_enabled, notify_on_start):
     """
     Parameters
     ----------
@@ -1104,7 +1264,7 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
         current_time = datetime.datetime.now()
         
         if current_time < next_run_time and not first_run:
-            time.sleep(60)
+            await asyncio.sleep(60)
             continue
         
         # Send start notification if enabled
@@ -1114,7 +1274,7 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
             grand_total_this_cycle = 0
             
             for origin_city in origin_cities:
-                html_temp = session.get(city_url + str(origin_city['id']))
+                html_temp = await session.get(city_url + str(origin_city['id']))
                 origin_city_temp = getCity(html_temp)
                 
                 for i, resource in enumerate(materials_names):
@@ -1147,18 +1307,18 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
                 source_cities_names = ', '.join([city['name'] for city in origin_cities])
                 ship_type_name = "freighters" if useFreighters else "merchant ships"
                 start_msg = f"🚢 SHIPMENT STARTING\nAccount: {session.username}\nFrom: {source_cities_names}\nTo: [{island['x']}:{island['y']}] {destination_city['name']}\nShip type: {ship_type_name}\nTotal resources: {', '.join(resources_list)}\nGrand total: {addThousandSeparator(grand_total_this_cycle)}"
-                sendToBot(session, start_msg)
+                await sendToBot(session, start_msg)
         
         # Get updated destination city data once per cycle. Only for an own city: getCity
         # marks every city as own, and another player's city has no storage data for us
         if destination_city.get('isOwnCity', False):
-            html = session.get(city_url + str(destination_city['id']))
+            html = await session.get(city_url + str(destination_city['id']))
             destination_city = getCity(html)
         
         # Loop through each origin city
         for origin_city in origin_cities:
             # Get updated origin city data
-            html = session.get(city_url + str(origin_city['id']))
+            html = await session.get(city_url + str(origin_city['id']))
             origin_city = getCity(html)
         
             # Calculate resources to send
@@ -1208,9 +1368,9 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
                 while not ships_available:
                     # Check ship availability
                     if useFreighters:
-                        available_ships = getAvailableFreighters(session)
+                        available_ships = await getAvailableFreighters(session)
                     else:
-                        available_ships = getAvailableShips(session)
+                        available_ships = await getAvailableShips(session)
                     
                     if available_ships > 0:
                         ships_available = True
@@ -1224,7 +1384,7 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
                         session.setStatus(
                             f"{origin_city['name']} -> {destination_city['name']} | Waiting for {ship_type} (checked for {elapsed}s)..."
                         )
-                        time.sleep(wait_time)
+                        await asyncio.sleep(wait_time)
                 
                 # Try to acquire shipping lock with retries
                 max_retries = 3
@@ -1236,14 +1396,14 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
                         f"{origin_city['name']} -> {destination_city['name']} | Waiting for shipping lock (attempt {retry_count + 1}/{max_retries})..."
                     )
                     
-                    if acquire_shipping_lock(session, use_freighters=useFreighters, timeout=300):
+                    if await acquire_shipping_lock(session, use_freighters=useFreighters, timeout=300):
                         lock_acquired = True
                     else:
                         retry_count += 1
                         if retry_count < max_retries and telegram_enabled:
                             msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{island['x']}:{island['y']}] {destination_city['name']}\nProblem: Failed to acquire shipping lock on attempt {retry_count}/{max_retries}\nAction: Retrying in 1 minute..."
-                            sendToBot(session, msg)
-                        time.sleep(60)  # Wait 1 minute before retry
+                            await sendToBot(session, msg)
+                        await asyncio.sleep(60)  # Wait 1 minute before retry
             
                 if lock_acquired:
                     try:
@@ -1258,14 +1418,14 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
                             f"{origin_city['name']} -> {destination_city['name']} | Sending resources..."
                         )
                         
-                        executeRoutes(session, [route], useFreighters)
+                        await executeRoutes(session, [route], useFreighters)
                         total_shipments += 1
                         
                         # Reset consecutive failures on success
                         consecutive_failures = 0
                         
                         # Calculate ships used
-                        ship_capacity, freighter_capacity = getShipCapacity(session)
+                        ship_capacity, freighter_capacity = await getShipCapacity(session)
                         capacity = freighter_capacity if useFreighters else ship_capacity
                         ships_used = (total_to_send + capacity - 1) // capacity  # Ceiling division
                         ship_type_name = "freighters" if useFreighters else "merchant ships"
@@ -1278,7 +1438,7 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
                         
                         if telegram_enabled:
                             msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{island['x']}:{island['y']}] {destination_city['name']}\nShips: {ships_used} {ship_type_name}\nSent: {', '.join(resources_sent)}"
-                            sendToBot(session, msg)
+                            await sendToBot(session, msg)
                         
                     finally:
                         release_shipping_lock(session, use_freighters=useFreighters)
@@ -1287,16 +1447,16 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
                     consecutive_failures += 1
                     if telegram_enabled:
                         msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{island['x']}:{island['y']}] {destination_city['name']}\nProblem: Could not acquire shipping lock\nAttempts: {max_retries}\nConsecutive failures: {consecutive_failures}\nAction: Skipping this cycle"
-                        sendToBot(session, msg)
+                        await sendToBot(session, msg)
                     
                     # Alert if too many consecutive failures
                     if consecutive_failures >= 3 and telegram_enabled:
                         alert_msg = f"⚠️ WARNING\nAccount: {session.username}\nFrom: {origin_city['name']}\nTo: [{island['x']}:{island['y']}] {destination_city['name']}\nProblem: {consecutive_failures} consecutive shipping failures\nPlease check for issues!"
-                        sendToBot(session, alert_msg)
+                        await sendToBot(session, alert_msg)
             else:
                 if telegram_enabled:
                     msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{island['x']}:{island['y']}] {destination_city['name']}\nStatus: No resources to send (all below thresholds or no space)"
-                    sendToBot(session, msg)
+                    await sendToBot(session, msg)
         
         # End of origin cities loop
         
@@ -1317,10 +1477,10 @@ def do_it(session, origin_cities, destination_city, island, interval_hours, reso
         )
         
         first_run = False
-        time.sleep(60 * 60)  # Sleep for 1 hour, then check if it's time
+        await asyncio.sleep(60 * 60)  # Sleep for 1 hour, then check if it's time
 
 
-def do_it_distribute(session, origin_city, destination_cities, interval_hours, resource_config, useFreighters, telegram_enabled, notify_on_start):
+async def do_it_distribute(session, origin_city, destination_cities, interval_hours, resource_config, useFreighters, telegram_enabled, notify_on_start):
     """
     Distribute resources from one city to multiple destinations
     
@@ -1345,7 +1505,7 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
         current_time = datetime.datetime.now()
         
         if current_time < next_run_time and not first_run:
-            time.sleep(60)
+            await asyncio.sleep(60)
             continue
         
         # Send start notification if enabled
@@ -1363,26 +1523,26 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
                 dest_names = ', '.join([city['name'] for city in destination_cities])
                 ship_type_name = "freighters" if useFreighters else "merchant ships"
                 start_msg = f"🚢 SHIPMENT STARTING\nAccount: {session.username}\nFrom: {origin_city['name']}\nTo: {len(destination_cities)} cities ({dest_names})\nShip type: {ship_type_name}\nTotal resources: {', '.join(resources_list)}\nGrand total: {addThousandSeparator(grand_total)}"
-                sendToBot(session, start_msg)
+                await sendToBot(session, start_msg)
         
         # Get updated origin city data once per cycle
-        html = session.get(city_url + str(origin_city['id']))
+        html = await session.get(city_url + str(origin_city['id']))
         origin_city = getCity(html)
         
         # Get origin island data
         origin_island_id = origin_city['islandId']
-        html_island = session.get(island_url + str(origin_island_id))
+        html_island = await session.get(island_url + str(origin_island_id))
         origin_island = getIsland(html_island)
         
         # Loop through each destination city
         for destination_city in destination_cities:
             # Get updated destination city data
-            html = session.get(city_url + str(destination_city['id']))
+            html = await session.get(city_url + str(destination_city['id']))
             destination_city = getCity(html)
             
             # Get destination island data
             dest_island_id = destination_city['islandId']
-            html_dest_island = session.get(island_url + str(dest_island_id))
+            html_dest_island = await session.get(island_url + str(dest_island_id))
             dest_island = getIsland(html_dest_island)
             
             # Calculate resources to send
@@ -1418,9 +1578,9 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
                 
                 while not ships_available:
                     if useFreighters:
-                        available_ships = getAvailableFreighters(session)
+                        available_ships = await getAvailableFreighters(session)
                     else:
-                        available_ships = getAvailableShips(session)
+                        available_ships = await getAvailableShips(session)
                     
                     if available_ships > 0:
                         ships_available = True
@@ -1433,7 +1593,7 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
                         session.setStatus(
                             f"{origin_city['name']} -> {destination_city['name']} | Waiting for {ship_type} (checked for {elapsed}s)..."
                         )
-                        time.sleep(wait_time)
+                        await asyncio.sleep(wait_time)
                 
                 # Try to acquire shipping lock with retries
                 max_retries = 3
@@ -1445,14 +1605,14 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
                         f"{origin_city['name']} -> {destination_city['name']} | Waiting for shipping lock (attempt {retry_count + 1}/{max_retries})..."
                     )
                     
-                    if acquire_shipping_lock(session, use_freighters=useFreighters, timeout=300):
+                    if await acquire_shipping_lock(session, use_freighters=useFreighters, timeout=300):
                         lock_acquired = True
                     else:
                         retry_count += 1
                         if retry_count < max_retries and telegram_enabled:
                             msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{dest_island['x']}:{dest_island['y']}] {destination_city['name']}\nProblem: Failed to acquire shipping lock on attempt {retry_count}/{max_retries}\nAction: Retrying in 1 minute..."
-                            sendToBot(session, msg)
-                        time.sleep(60)
+                            await sendToBot(session, msg)
+                        await asyncio.sleep(60)
                 
                 if lock_acquired:
                     try:
@@ -1467,14 +1627,14 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
                             f"{origin_city['name']} -> {destination_city['name']} | Sending resources..."
                         )
                         
-                        executeRoutes(session, [route], useFreighters)
+                        await executeRoutes(session, [route], useFreighters)
                         total_shipments += 1
                         
                         # Reset consecutive failures on success
                         consecutive_failures = 0
                         
                         # Calculate ships used
-                        ship_capacity, freighter_capacity = getShipCapacity(session)
+                        ship_capacity, freighter_capacity = await getShipCapacity(session)
                         capacity = freighter_capacity if useFreighters else ship_capacity
                         ships_used = (total_to_send + capacity - 1) // capacity  # Ceiling division
                         ship_type_name = "freighters" if useFreighters else "merchant ships"
@@ -1487,7 +1647,7 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
                         
                         if telegram_enabled:
                             msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{dest_island['x']}:{dest_island['y']}] {destination_city['name']}\nShips: {ships_used} {ship_type_name}\nSent: {', '.join(resources_sent)}"
-                            sendToBot(session, msg)
+                            await sendToBot(session, msg)
                         
                     finally:
                         release_shipping_lock(session, use_freighters=useFreighters)
@@ -1496,15 +1656,15 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
                     consecutive_failures += 1
                     if telegram_enabled:
                         msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{dest_island['x']}:{dest_island['y']}] {destination_city['name']}\nProblem: Could not acquire shipping lock\nAttempts: {max_retries}\nConsecutive failures: {consecutive_failures}\nAction: Skipping this destination"
-                        sendToBot(session, msg)
+                        await sendToBot(session, msg)
                     
                     if consecutive_failures >= 3 and telegram_enabled:
                         alert_msg = f"⚠️ WARNING\nAccount: {session.username}\nFrom: {origin_city['name']}\nTo: [{dest_island['x']}:{dest_island['y']}] {destination_city['name']}\nProblem: {consecutive_failures} consecutive shipping failures\nPlease check for issues!"
-                        sendToBot(session, alert_msg)
+                        await sendToBot(session, alert_msg)
             else:
                 if telegram_enabled:
                     msg = f"Account: {session.username}\nFrom: {origin_city['name']}\nTo: [{dest_island['x']}:{dest_island['y']}] {destination_city['name']}\nStatus: No resources to send (insufficient or no space)"
-                    sendToBot(session, msg)
+                    await sendToBot(session, msg)
         
         # End of destination cities loop
         
@@ -1523,5 +1683,5 @@ def do_it_distribute(session, origin_city, destination_cities, interval_hours, r
         )
         
         first_run = False
-        time.sleep(60 * 60)  # Sleep for 1 hour, then check if it's time
+        await asyncio.sleep(60 * 60)  # Sleep for 1 hour, then check if it's time
 

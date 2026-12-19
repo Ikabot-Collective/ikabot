@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.modifyProduction import (
     prepare_modifyAcademyWorkers, prepare_modifyProduction, prepare_modifyTempleWorkers, workers_for,
@@ -23,14 +23,14 @@ class TestWorkers(unittest.TestCase):
         self.assertEqual(workers_for(500, 100, 0), 0)
 
 
-@patch("ikabot.function.modifyProduction.getCityById", side_effect=lambda session, city_id: city(city_id))
-@patch("ikabot.function.modifyProduction.getIdsOfCities", return_value=OWN)
-@patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
-class TestPrepare(unittest.TestCase):
-    def test_production(self, *_):
-        self.assertEqual(prepare_modifyProduction(MagicMock()),
+@patch("ikabot.function.modifyProduction.getCityById", new_callable=AsyncMock, side_effect=lambda session, city_id: city(city_id))
+@patch("ikabot.function.modifyProduction.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestPrepare(unittest.IsolatedAsyncioTestCase):
+    async def test_production(self, *_):
+        self.assertEqual(await prepare_modifyProduction(MagicMock()),
                          {"cities_ids": None, "resources": "both", "percentage": 100, "overcharge": False})
-        self.assertEqual(prepare_modifyProduction(MagicMock(), cities_ids=[222, "111", 222], resources="Wood", percentage="60"),
+        self.assertEqual(await prepare_modifyProduction(MagicMock(), cities_ids=[222, "111", 222], resources="Wood", percentage="60"),
                          {"cities_ids": ["222", "111"], "resources": "wood", "percentage": 60, "overcharge": False})
         bad = [
             (dict(resources="gold"), 'resources must be "wood", "tradegood" or "both"'),
@@ -42,18 +42,18 @@ class TestPrepare(unittest.TestCase):
         for config, error in bad:
             with self.subTest(error):
                 with self.assertRaisesRegex(ValueError, error):
-                    prepare_modifyProduction(MagicMock(), **config)
+                    await prepare_modifyProduction(MagicMock(), **config)
 
-    def test_academy_and_temple_need_the_building(self, *_):
-        self.assertEqual(prepare_modifyAcademyWorkers(MagicMock(), percentage=80), {"cities_ids": None, "percentage": 80})
-        self.assertEqual(prepare_modifyTempleWorkers(MagicMock(), cities_ids=[111]), {"cities_ids": ["111"], "percentage": 100})
+    async def test_academy_and_temple_need_the_building(self, *_):
+        self.assertEqual(await prepare_modifyAcademyWorkers(MagicMock(), percentage=80), {"cities_ids": None, "percentage": 80})
+        self.assertEqual(await prepare_modifyTempleWorkers(MagicMock(), cities_ids=[111]), {"cities_ids": ["111"], "percentage": 100})
         with self.assertRaisesRegex(ValueError, "Beta \\(222\\) has no temple"):
-            prepare_modifyTempleWorkers(MagicMock(), cities_ids=[111, 222])
+            await prepare_modifyTempleWorkers(MagicMock(), cities_ids=[111, 222])
         with self.assertRaisesRegex(ValueError, "Gamma \\(333\\) has no academy"):
-            prepare_modifyAcademyWorkers(MagicMock(), cities_ids=[333])
-        with patch("ikabot.function.modifyProduction.getCityById", side_effect=lambda session, city_id: city("333")):
+            await prepare_modifyAcademyWorkers(MagicMock(), cities_ids=[333])
+        with patch("ikabot.function.modifyProduction.getCityById", new_callable=AsyncMock, side_effect=lambda session, city_id: city("333")):
             with self.assertRaisesRegex(ValueError, "none of your cities has an academy"):
-                prepare_modifyAcademyWorkers(MagicMock())
+                await prepare_modifyAcademyWorkers(MagicMock())
 
 
 if __name__ == "__main__":

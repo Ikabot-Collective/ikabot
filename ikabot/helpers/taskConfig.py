@@ -17,18 +17,18 @@ from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.varios import decodeUnicodeEscape
 
 
-def getCityById(session, city_id):
+async def getCityById(session, city_id):
     """Fetches a city
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     city_id : int or str
 
     Returns
     -------
     city : dict
     """
-    return getCity(session.get(city_url + str(city_id)))
+    return getCity(await session.get(city_url + str(city_id)))
 
 
 def findBuildingPosition(city, building):
@@ -126,11 +126,11 @@ def asBool(value, name):
     raise ValueError("{} must be true or false, got {!r}".format(name, value))
 
 
-def requireOwnCity(session, value, name):
+async def requireOwnCity(session, value, name):
     """Returns the id of one of the user's cities
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     value : int or str
     name : str
         config key, for the error message
@@ -140,7 +140,7 @@ def requireOwnCity(session, value, name):
     city_id : str
     """
     city_id = asId(value, name)
-    ids, cities = getIdsOfCities(session)
+    ids, cities = await getIdsOfCities(session)
     if city_id not in ids:
         own = ", ".join("{} ({})".format(i, decodeUnicodeEscape(cities[i]["name"])) for i in ids)
         raise ValueError("{} {} is not one of your cities. Your cities: {}".format(name, city_id, own))

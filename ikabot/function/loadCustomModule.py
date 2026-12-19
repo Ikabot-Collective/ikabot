@@ -1,22 +1,30 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
-import sys
+import asyncio
+import inspect
 import os
+import sys
 import traceback
-from ikabot.helpers.pedirInfo import read, enter
-from ikabot.helpers.gui import *
-from ikabot.config import *
 from importlib.machinery import SourceFileLoader
 
+import httpx
+
+from ikabot.config import *
+from ikabot.executor.legacy_adapter import run_custom_module, run_custom_module_async
 from ikabot.helpers.decorators import configurator
+from ikabot.helpers.gui import *
+from ikabot.helpers.pedirInfo import enter, read
+
 
 @configurator
-def loadCustomModule(session, event, stdin_fd, predetermined_input):
+async def loadCustomModule(session, event, stdin_fd, predetermined_input):
     while True:
         try:
             banner()
             sessionData = session.getSessionData()
-            shared_data = sessionData.get('shared', {})
+            if inspect.isawaitable(sessionData):
+                sessionData = await sessionData
+            shared_data = (sessionData or {}).get('shared', {})
             
             # Load only files that actually exist on the system
             modules = [path for path in shared_data.get('customModules', []) if os.path.exists(path)]
@@ -51,14 +59,17 @@ def loadCustomModule(session, event, stdin_fd, predetermined_input):
                 
                 if is_url:
                     try:
-                        import urllib.request
                         custom_dir = os.path.join(os.path.dirname(__file__), 'custom')
                         os.makedirs(custom_dir, exist_ok=True)
                         
                         filename = os.path.basename(input_val)
                         local_path = os.path.join(custom_dir, filename)
                         
-                        urllib.request.urlretrieve(input_val, local_path)
+                        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as http_client:
+                            resp = await http_client.get(input_val)
+                            resp.raise_for_status()
+                            with open(local_path, 'wb') as f:
+                                f.write(resp.content)
                         
                         if not os.path.isfile(local_path):
                             print(f'\nError: Failed to download file from {input_val}')
@@ -81,7 +92,9 @@ def loadCustomModule(session, event, stdin_fd, predetermined_input):
                 if path not in modules:
                     modules.append(path)
                     shared_data['customModules'] = modules
-                    session.setSessionData(shared_data, shared=True)
+                    set_res = session.setSessionData(shared_data, shared=True)
+                    if inspect.isawaitable(set_res):
+                        await set_res
                     print("\nModule added successfully.")
                     enter()
                 continue
@@ -103,7 +116,9 @@ def loadCustomModule(session, event, stdin_fd, predetermined_input):
                 
                 shared_data['customModules'] = modules
                 # Persist deletion to session file
-                session.setSessionData(shared_data, shared=True)
+                set_res = session.setSessionData(shared_data, shared=True)
+                if inspect.isawaitable(set_res):
+                    await set_res
                 
                 print(f"\nModule {os.path.basename(removed)} removed.")
                 enter()
@@ -112,27 +127,68 @@ def loadCustomModule(session, event, stdin_fd, predetermined_input):
             else:
                 # Execution logic
                 path = modules[choice - 3]
-                name = os.path.basename(path).replace('.py', '')
+                name = os.path.splitext(os.path.basename(path))[0]
 
-                # Rewrite our entry in processList so ikabot's running-task
-                # display (main menu, killTasks, web server) shows the actual
-                # module name instead of 'loadCustomModule'. The processList
-                # row was created by the menu launcher with action set to the
-                # loader's __name__; replace it now that we know which module
-                # was picked.
+                banner()
+                print(f'Running module: {name}...\n')
+
+                client = getattr(session, '_executor_client', None)
+                if client is not None and hasattr(client, 'start_task'):
+                    if inspect.iscoroutinefunction(client.start_task):
+                        result = await run_custom_module_async(
+                            session,
+                            path,
+                            name=name,
+                            stdin_fd=stdin_fd,
+                            predetermined_input=predetermined_input,
+                        )
+                    else:
+                        result = run_custom_module(
+                            session,
+                            path,
+                            name=name,
+                            stdin_fd=stdin_fd,
+                            predetermined_input=predetermined_input,
+                        )
+                        if inspect.isawaitable(result):
+                            result = await result
+                    tid = result.get('task_id')
+                    if result.get('blocking') and tid is not None:
+                        try:
+                            while True:
+                                task_resp = client.get_task(tid)
+                                if inspect.isawaitable(task_resp):
+                                    task_resp = await task_resp
+                                task_info = task_resp.get('task', {})
+                                if task_info.get('state') != 'running':
+                                    break
+                                await asyncio.sleep(0.2)
+                        except KeyboardInterrupt:
+                            try:
+                                stop_res = client.stop_task(task_id=tid)
+                                if inspect.isawaitable(stop_res):
+                                    await stop_res
+                            except Exception:
+                                pass
+                    elif tid is not None:
+                        print(f"Started custom module '{name}' (task_id={tid}).")
+                    return None
+
+                # Standalone fallback (outside Executor): rewrite our entry in
+                # processList so ikabot's running-task display shows the actual
+                # module name instead of 'loadCustomModule'.
                 try:
                     session.updateProcessEntry(os.getpid(), action='lcm_' + name)
                 except Exception:
                     pass
 
-                banner()
-                print(f'Running module: {name}...\n')
-
                 # Dynamic module loading
                 module = SourceFileLoader(name, path).load_module()
 
                 # Execute the function (must match filename)
-                getattr(module, name)(session, event, stdin_fd, predetermined_input)
+                res = getattr(module, name)(session, event, stdin_fd, predetermined_input)
+                if inspect.isawaitable(res):
+                    await res
 
                 return None
 

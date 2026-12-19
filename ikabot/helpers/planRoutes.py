@@ -1,11 +1,11 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import json
 import math
 import random
 import re
-import time
 from collections import deque
 from decimal import *
 
@@ -16,11 +16,11 @@ from ikabot.helpers.varios import wait
 from ikabot.helpers.pedirInfo import getShipCapacity
 
 
-def sendGoods(session, originCityId, destinationCityId, islandId, ships, send, useFreighters=False):
+async def sendGoods(session, originCityId, destinationCityId, islandId, ships, send, useFreighters=False):
     """This function will execute one route
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     originCityId : int
         integer representing the ID of the origin city
@@ -35,9 +35,9 @@ def sendGoods(session, originCityId, destinationCityId, islandId, ships, send, u
     """
     # this can fail if a random request is made in between this two posts
     while True:
-        html = session.get()
+        html = await session.get()
         current_city = getCity(html)  # the city the bot is right now
-        city = getCity(session.get(city_url + originCityId))  # the origin city
+        city = getCity(await session.get(city_url + str(originCityId)))  # the origin city
         currId = current_city["id"]
 
         # Change from the city the bot is sitting right now to the city we want to load resources from
@@ -52,7 +52,7 @@ def sendGoods(session, originCityId, destinationCityId, islandId, ships, send, u
             "ajax": "1",
         }
 
-        session.post(params=data)
+        await session.post(params=data)
 
         # Request to send the resources from the origin to the target
         data = {
@@ -92,25 +92,25 @@ def sendGoods(session, originCityId, destinationCityId, islandId, ships, send, u
                 key = "cargo_resource" if i == 0 else "cargo_tradegood{:d}".format(i)
                 data[key] = send[i]
 
-        resp = session.post(params=data)
+        resp = await session.post(params=data)
         resp = json.loads(resp, strict=False)
         if resp[3][1][0]["type"] == 10:
             break
         elif resp[3][1][0]["type"] == 11:
-            wait(getMinimumWaitingTime(session))
-        time.sleep(5)
+            await wait(await getMinimumWaitingTime(session))
+        await asyncio.sleep(5)
 
 
-def executeRoutes(session, routes, useFreighters=False):
+async def executeRoutes(session, routes, useFreighters=False):
     """This function will execute all the routes passed to it, regardless if there are enough ships available to do so
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     routes : list
         a list of tuples, each of which represent a route. A route is defined like so : (originCity,destinationCity,islandId,wood,wine,marble,crystal,sulfur). originCity and destintionCity should be passed as City objects
     """
-    ship_capacity, freighter_capacity = getShipCapacity(session)
+    ship_capacity, freighter_capacity = await getShipCapacity(session)
     pending = deque()
     for (origin, destination, island, *toSend) in routes:
         clamped = [max(0, amount) for amount in toSend]
@@ -128,15 +128,15 @@ def executeRoutes(session, routes, useFreighters=False):
         session.setStatus(
             f' Sending {toSend[0]}W, {toSend[1]}V, {toSend[2]}M, {toSend[3]}C, {toSend[4]}S | {origin_city["name"]} ---> {destination_city["name"]} '
         )
-        ships_available = waitForArrival(session, useFreighters)
+        ships_available = await waitForArrival(session, useFreighters)
         if useFreighters is False:
             storageCapacityInShips = ships_available * ship_capacity
         else:
             storageCapacityInShips = ships_available * freighter_capacity
 
-        html = session.get(city_url + str(origin_city["id"]))
+        html = await session.get(city_url + str(origin_city["id"]))
         origin_city = getCity(html)
-        html = session.get(city_url + str(destination_city_id))
+        html = await session.get(city_url + str(destination_city_id))
         fetched_destination = getCity(html)
         foreign = str(fetched_destination["id"]) != str(destination_city_id)
         if foreign is False:
@@ -170,7 +170,7 @@ def executeRoutes(session, routes, useFreighters=False):
             pending.rotate(-1)
             blocked += 1
             if blocked >= len(pending):
-                wait(60 * 60)
+                await wait(60 * 60)
                 blocked = 0
             continue
         blocked = 0
@@ -185,7 +185,7 @@ def executeRoutes(session, routes, useFreighters=False):
             available_ships = int(
                 math.ceil((Decimal(resources_to_send) / Decimal(freighter_capacity)))
             )
-        sendGoods(
+        await sendGoods(
             session,
             origin_city["id"],
             destination_city_id,
@@ -194,14 +194,14 @@ def executeRoutes(session, routes, useFreighters=False):
             send,
             useFreighters,
         )
-        time.sleep(random.randint(5, 15))
+        await asyncio.sleep(random.randint(5, 15))
 
 
-def splitCargoBetweenFleets(session, toSend):
+async def splitCargoBetweenFleets(session, toSend):
     """This function splits a cargo between trade ships and freighters. Trade ships are filled first because they are faster, and whatever doesn't fit in the currently available trade ships is assigned to the freighters. If only one of the two fleets has ships available, the whole cargo is assigned to it
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     toSend : list
         array of resources to send
@@ -214,11 +214,11 @@ def splitCargoBetweenFleets(session, toSend):
     tradeShipCargo = [0] * len(toSend)
     freighterCargo = [0] * len(toSend)
 
-    if getAvailableFreighters(session) == 0:
+    if await getAvailableFreighters(session) == 0:
         return list(toSend), freighterCargo
 
-    ship_capacity, _ = getShipCapacity(session)
-    tradeShipSpace = getAvailableShips(session) * ship_capacity
+    ship_capacity, _ = await getShipCapacity(session)
+    tradeShipSpace = (await getAvailableShips(session)) * ship_capacity
     if tradeShipSpace == 0:
         return tradeShipCargo, list(toSend)
 
@@ -234,11 +234,11 @@ def get_random_wait_time():
     return random.randint(0, 20) * 3
 
 
-def getMinimumWaitingTime(session):
+async def getMinimumWaitingTime(session):
     """This function returns the time needed to wait for the closest fleet to arrive. If all ships are unavailable, this represents the minimum time needed to wait for any ships to become available. A random waiting time between 0 and 10 seconds is added to the waiting time to avoid race conditions between multiple concurrently running processes.
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -246,12 +246,12 @@ def getMinimumWaitingTime(session):
     timeToWait : int
         the minimum waiting time for the closest fleet to arrive
     """
-    html = session.get()
+    html = await session.get()
     idCiudad = re.search(r"currentCityId:\s(\d+),", html).group(1)
     url = "view=militaryAdvisor&oldView=city&oldBackgroundView=city&backgroundView=city&currentCityId={}&actionRequest={}&ajax=1".format(
         idCiudad, actionRequest
     )
-    posted = session.post(url)
+    posted = await session.post(url)
     postdata = json.loads(posted, strict=False)
     militaryMovements = postdata[1][1][2]["viewScriptParams"][
         "militaryAndFleetMovements"
@@ -267,11 +267,11 @@ def getMinimumWaitingTime(session):
         return 0
 
 
-def waitForArrival(session, useFreighters=False):
+async def waitForArrival(session, useFreighters=False):
     """This function will return the number of available ships, and if there aren't any, it will wait for the closest fleet to arrive and then return the number of available ships
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -279,11 +279,15 @@ def waitForArrival(session, useFreighters=False):
     ships : int
         number of available ships
     """
-    if useFreighters is False: available_ships = getAvailableShips(session)
-    elif useFreighters is True: available_ships = getAvailableFreighters(session)
+    if useFreighters is False:
+        available_ships = await getAvailableShips(session)
+    else:
+        available_ships = await getAvailableFreighters(session)
     while available_ships == 0:
-        minimum_waiting_time_for_ship = getMinimumWaitingTime(session)
-        wait(minimum_waiting_time_for_ship)
-        if useFreighters is False: available_ships = getAvailableShips(session)
-        elif useFreighters is True: available_ships = getAvailableFreighters(session)
+        minimum_waiting_time_for_ship = await getMinimumWaitingTime(session)
+        await wait(minimum_waiting_time_for_ship)
+        if useFreighters is False:
+            available_ships = await getAvailableShips(session)
+        else:
+            available_ships = await getAvailableFreighters(session)
     return available_ships

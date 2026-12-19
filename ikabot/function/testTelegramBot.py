@@ -9,16 +9,16 @@ from ikabot.helpers.decorators import configurator
 
 
 @configurator
-def testTelegramBot(session, event, stdin_fd, predetermined_input):
+async def testTelegramBot(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
+    session : ikabot.web.session.AsyncSession
+    event : Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
-    input = read(msg="Enter the massage you wish to see: ")
-    msg = "Test message: {}".format(input)
-    sendToBot(session, msg)
+    user_input = read(msg="Enter the massage you wish to see: ")
+    msg = "Test message: {}".format(user_input)
+    await sendToBot(session, msg)
     enter()

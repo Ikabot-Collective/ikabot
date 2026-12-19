@@ -2,8 +2,8 @@ from ikabot.helpers.decorators import configurator
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import random
-import time
 from collections import defaultdict
 
 from ikabot.config import *
@@ -84,7 +84,7 @@ def _compute_moves(template_city, target_city):
 
 
 @configurator
-def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input):
+async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -96,17 +96,17 @@ def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input):
     try:
         banner()
         print('Select the template city (the layout to copy from):')
-        template_city = chooseCity(session)
+        template_city = await chooseCity(session)
 
         banner()
         print('Select the cities to reorganize:')
-        target_city_ids, _ = ignoreCities(session, msg='Select target cities:')
+        target_city_ids, _ = await ignoreCities(session, msg='Select target cities:')
 
         for city_id in target_city_ids:
             if str(city_id) == str(template_city['id']):
                 continue
 
-            html = session.get(city_url + city_id)
+            html = await session.get(city_url + city_id)
             target_city = getCity(html)
 
             moves = _compute_moves(template_city, target_city)
@@ -125,13 +125,13 @@ def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input):
                 '&actionRequest={actionRequest}'
                 '&ajax=1'
             ).format(city_id=city_id, actionRequest=actionRequest)
-            session.post(dialog_params, noIndex=True)
+            await session.post(dialog_params, noIndex=True)
 
             # Simulate time spent looking at the layout before dragging
-            time.sleep(random.uniform(2.0, 5.0))
+            await asyncio.sleep(random.uniform(2.0, 5.0))
 
             # Simulate drag-and-drop: ~1–3 s per move
-            time.sleep(random.uniform(1.0, 3.0) * len(moves))
+            await asyncio.sleep(random.uniform(1.0, 3.0) * len(moves))
 
             params = {
                 'action': 'SaveBuildingPositions',
@@ -146,12 +146,12 @@ def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input):
                 params['moves[{}][from]'.format(i)] = from_pos
                 params['moves[{}][to]'.format(i)] = to_pos
 
-            session.post(params=params, noIndex=True)
+            await session.post(params=params, noIndex=True)
             print('{}: reorganized with {} move(s).'.format(
                 target_city['cityName'], len(moves)))
 
             # Pause between cities to avoid looking like a bot
-            time.sleep(random.uniform(3.0, 7.0))
+            await asyncio.sleep(random.uniform(3.0, 7.0))
 
         enter()
         event.set()

@@ -72,11 +72,11 @@ def getWineConsumptionPerHour(html):
     return 0
 
 
-def getProductionPerHour(session, city_id):
+async def getProductionPerHour(session, city_id):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     city_id : int
 
     Returns
@@ -90,7 +90,7 @@ def getProductionPerHour(session, city_id):
         4: "js_GlobalMenu_production_sulfur",
     }
 
-    prod = session.get('?view=city&cityId=' + city_id)
+    prod = await session.get('?view=city&cityId=' + str(city_id))
     luxury_type_match = re.search(r'tradegood&type=(\d+)', prod)
     if not luxury_type_match:
         raise ValueError(f"Could not determine luxury resource type for city {city_id}")

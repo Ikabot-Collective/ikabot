@@ -403,7 +403,7 @@ def loadCache(session):
     return data
 
 
-def collectData(session):
+async def collectData(session):
     """Scan the whole account in a single pass, with no unnecessary requests.
 
     For each city exactly two pages are fetched (the city page and one global
@@ -413,7 +413,7 @@ def collectData(session):
     screens afterwards read from the returned dict. This is also used by the
     (3) refresh option.
     """
-    (ids, __) = getIdsOfCities(session)
+    (ids, __) = await getIdsOfCities(session)
     total_resources = [0] * len(materials_names)
     total_production = [0] * len(materials_names)
     total_wine_consumption = 0
@@ -433,9 +433,9 @@ def collectData(session):
     city_buildings = {}
 
     for id in ids:
-        html = session.get("view=city&cityId={}".format(id), noIndex=True)
-        data = session.get("view=updateGlobalData&ajax=1", noIndex=True)
-        wait(0.5)
+        html = await session.get("view=city&cityId={}".format(id), noIndex=True)
+        data = await session.get("view=updateGlobalData&ajax=1", noIndex=True)
+        await wait(0.5)
         json_data = json.loads(data, strict=False)
         json_data = json_data[0][1]["headerData"]
         if json_data["relatedCity"]["owncity"] != 1:
@@ -488,7 +488,7 @@ def collectData(session):
 
     pirate_points = None
     if pirate_city_id is not None:
-        points = getPirateFortressPoints(session, int(pirate_city_id))
+        points = await getPirateFortressPoints(session, int(pirate_city_id))
         if points is not None:
             (capture_points, crew_points) = points
             pirate_points = "Pirate fortress: {} capture points, {} crew strength".format(
@@ -518,7 +518,7 @@ def collectData(session):
 
 
 @configurator
-def getStatus(session, event, stdin_fd, predetermined_input):
+async def getStatus(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -544,7 +544,7 @@ def getStatus(session, event, stdin_fd, predetermined_input):
 
         data = loadCache(session)
         if data is None:
-            data = collectData(session)
+            data = await collectData(session)
             saveCache(session, data)
         else:
             saved_at = data.get("saved_at")
@@ -581,7 +581,7 @@ def getStatus(session, event, stdin_fd, predetermined_input):
                 # Re-scan the account on demand and refresh the cache.
                 banner()
                 print("Refreshing data...")
-                data = collectData(session)
+                data = await collectData(session)
                 saveCache(session, data)
                 own_ids = data["own_ids"]
                 continue

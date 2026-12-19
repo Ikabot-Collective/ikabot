@@ -2,21 +2,22 @@
 # -*- coding: utf-8 -*-
 
 
+import asyncio
 import hashlib
 import html
+import inspect
 import json
 import math
 import random
 import re
-import threading
 import time
 import traceback
 from decimal import *
 from urllib.parse import parse_qs, urlparse
 
-import requests
-from functools import cache
+import httpx
 
+import ikabot.config as config
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
@@ -26,7 +27,6 @@ from ikabot.helpers.planRoutes import *
 from ikabot.helpers.resources import getAvailableResources
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.varios import *
-from ikabot.web.session import normal_get
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
 from ikabot.function.sendResources import RESOURCE_KEYS
@@ -56,7 +56,7 @@ _DEFAULT_TIME_UNITS = {
 _time_units = {}
 
 
-def getTimeUnits(session):
+async def getTimeUnits(session):
     """Returns the units of the durations, as the game writes them in the language of the server
     Parameters
     ----------
@@ -70,7 +70,7 @@ def getTimeUnits(session):
     units = _time_units.get(session.servidor)
     if units is None:
         try:
-            match = re.search(r'"timeunits"\s*:\s*\{\s*"short"\s*:\s*(\{[^{}]*\})', session.get())
+            match = re.search(r'"timeunits"\s*:\s*\{\s*"short"\s*:\s*(\{[^{}]*\})', await session.get())
             names = json.loads(match.group(1))
             units = {names[unit]: seconds for unit, seconds in _UNIT_SECONDS.items() if names.get(unit)}
             _time_units[session.servidor] = units
@@ -173,7 +173,7 @@ def _getFreeSpeedupParams(response, city_id, position):
     }
 
 
-def tryFreeBuildingSpeedup(session, city_id, building):
+async def tryFreeBuildingSpeedup(session, city_id, building):
     popup_params = {
         "view": "buildingSpeedup",
         "cityId": city_id,
@@ -183,23 +183,23 @@ def tryFreeBuildingSpeedup(session, city_id, building):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    response = session.post(params=popup_params)
+    response = await session.post(params=popup_params)
     speedup_params = _getFreeSpeedupParams(response, city_id, building["position"])
     if speedup_params is None:
         return False
 
-    wait(random.randint(1, SPEEDUP_RANDOMWAIT)) # random wait
+    await wait(random.randint(1, SPEEDUP_RANDOMWAIT)) # random wait
     # Recheck the current price and target after the delay before activating.
-    response = session.post(params=popup_params)
+    response = await session.post(params=popup_params)
     speedup_params = _getFreeSpeedupParams(response, city_id, building["position"])
     if speedup_params is None:
         return False
 
-    session.post(params=speedup_params)
+    await session.post(params=speedup_params)
     return True
 
 
-def waitForConstruction(session, city_id, final_lvl, construction_queue=None):
+async def waitForConstruction(session, city_id, final_lvl, construction_queue=None):
     """
     Parameters
     ----------
@@ -213,7 +213,7 @@ def waitForConstruction(session, city_id, final_lvl, construction_queue=None):
     """
     while True:
 
-        html = session.get(city_url + city_id)
+        html = await session.get(city_url + city_id)
         city = getCity(html)
 
         construction_buildings = [
@@ -240,15 +240,15 @@ def waitForConstruction(session, city_id, final_lvl, construction_queue=None):
         session.setStatus(status)
 
         if CONSTRUCTION_FREE_SPEEDUP and 0 < seconds_to_wait <= 300:
-            if tryFreeBuildingSpeedup(session, city_id, construction_building):
+            if await tryFreeBuildingSpeedup(session, city_id, construction_building):
                 session.setStatus(status + ", free speedup sent")
                 msg = "{}: Finished {} for 0 Ambrosia".format(
                     city["cityName"], construction_building["name"]
                 )
-                sendToBotDebug(session, msg, debugON_constructionList)
+                await sendToBotDebug(session, msg, debugON_constructionList)
             else:
                 session.setStatus(status + ", waiting for zero-cost speedup")
-            wait(5)
+            await wait(5)
             continue
 
         msg = "{}: I wait {:d} seconds so that {} gets to the level {:d}".format(
@@ -257,18 +257,18 @@ def waitForConstruction(session, city_id, final_lvl, construction_queue=None):
             construction_building["name"],
             construction_building["level"] + 1,
         )
-        sendToBotDebug(session, msg, debugON_constructionList)
+        await sendToBotDebug(session, msg, debugON_constructionList)
         if CONSTRUCTION_FREE_SPEEDUP:
-            wait(max(5, seconds_to_wait - 300))
+            await wait(max(5, seconds_to_wait - 300))
         else:
-            wait(max(5, seconds_to_wait + 10))
+            await wait(max(5, seconds_to_wait + 10))
 
-    html = session.get(city_url + city_id)
+    html = await session.get(city_url + city_id)
     city = getCity(html)
     return city
 
 
-def expandBuilding(session, cityId, building, waitForResources, construction_queue=None, delay_before=True):
+async def expandBuilding(session, cityId, building, waitForResources, construction_queue=None, delay_before=True):
     """
     Parameters
     ----------
@@ -292,32 +292,32 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
     position = building["position"]
     upgradeTo = building["upgradeTo"]
     if delay_before:
-        time.sleep(
+        await asyncio.sleep(
             random.randint(5, 15)
         )  # to avoid race conditions with sendResourcesNeeded
 
     for lv in range(levels_to_upgrade):
-        city = waitForConstruction(session, cityId, upgradeTo, construction_queue)
+        city = await waitForConstruction(session, cityId, upgradeTo, construction_queue)
         building = city["position"][position]
 
         if building["canUpgrade"] is False and waitForResources is True:
             while building["canUpgrade"] is False:
-                time.sleep(60)
-                seconds = getMinimumWaitingTime(session)
-                html = session.get(city_url + cityId)
+                await asyncio.sleep(60)
+                seconds = await getMinimumWaitingTime(session)
+                html = await session.get(city_url + cityId)
                 city = getCity(html)
                 building = city["position"][position]
                 # if no ships are comming, exit no matter if the building can or can't upgrade
                 if seconds == 0:
                     break
-                wait(seconds + 5)
+                await wait(seconds + 5)
 
         if building["canUpgrade"] is False:
             msg = "City:{}\n".format(city["cityName"])
             msg += "Building:{}\n".format(building["name"])
             msg += "The building could not be completed due to lack of resources.\n"
             msg += "Missed {:d} levels".format(levels_to_upgrade - lv)
-            sendToBot(session, msg)
+            await sendToBot(session, msg)
             return False
 
         url = "action=UpgradeExistingBuilding&actionRequest={}&cityId={}&position={:d}&level={}&activeTab=tabSendTransporter&backgroundView=city&currentCityId={}&templateView={}&ajax=1".format(
@@ -328,16 +328,16 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
             cityId,
             building["building"],
         )
-        resp = session.post(url)
-        html = session.get(city_url + cityId)
+        resp = await session.post(url)
+        html = await session.get(city_url + cityId)
         city = getCity(html)
         building = city["position"][position]
         if building["isBusy"] is False:
             msg = "{}: The building {} was not extended".format(
                 city["cityName"], building["name"]
             )
-            sendToBot(session, msg)
-            sendToBot(session, resp)
+            await sendToBot(session, msg)
+            await sendToBot(session, resp)
             return False
         if construction_queue:
             construction_queue.pop(0)
@@ -345,14 +345,14 @@ def expandBuilding(session, cityId, building, waitForResources, construction_que
         msg = "{}: The building {} is being extended to level {:d}.".format(
             city["cityName"], building["name"], building["level"] + 1
         )
-        sendToBotDebug(session, msg, debugON_constructionList)
+        await sendToBotDebug(session, msg, debugON_constructionList)
 
-    city = waitForConstruction(session, cityId, upgradeTo, construction_queue)
+    city = await waitForConstruction(session, cityId, upgradeTo, construction_queue)
     building = city["position"][position]
     msg = "{}: The building {} finished extending to level: {:d}.".format(
         city["cityName"], building["name"], building["level"]
     )
-    sendToBotDebug(session, msg, debugON_constructionList)
+    await sendToBotDebug(session, msg, debugON_constructionList)
     return True
 
 
@@ -386,7 +386,7 @@ def getCostsReducers(city):
     return reducers_per_material
 
 
-def _getBuildingHelpTable(session, city, building_type):
+async def _getBuildingHelpTable(session, city, building_type):
     """Returns the html of the help (Ikipedia) page of a building, the one with the table of costs per level
     Parameters
     ----------
@@ -399,7 +399,7 @@ def _getBuildingHelpTable(session, city, building_type):
     building_detail_url = "view=buildingDetail&buildingId=0&helpId=1&backgroundView=city&currentCityId={}&templateView=ikipedia&actionRequest={}&ajax=1".format(
         city["id"], actionRequest
     )
-    building_detail_response = session.post(building_detail_url)
+    building_detail_response = await session.post(building_detail_url)
     building_detail = json.loads(building_detail_response, strict=False)
     building_html = building_detail[1][1][1]
 
@@ -414,7 +414,7 @@ def _getBuildingHelpTable(session, city, building_type):
     building_costs_url += "backgroundView=city&currentCityId={}&templateView=buildingDetail&actionRequest={}&ajax=1".format(
         city["id"], actionRequest
     )
-    building_costs_response = session.post(building_costs_url)
+    building_costs_response = await session.post(building_costs_url)
     building_costs = json.loads(building_costs_response, strict=False)
     return building_costs[1][1][1]
 
@@ -447,7 +447,7 @@ def _parseChronosForgeReductions(html_table):
 _chronos_forge_reductions = {}
 
 
-def getChronosForgeReduction(session, city):
+async def getChronosForgeReduction(session, city):
     """Returns the construction time reduction given by the Chronoforge of the city
     Parameters
     ----------
@@ -468,14 +468,14 @@ def getChronosForgeReduction(session, city):
         return 0, 0.0
     if not _chronos_forge_reductions:
         try:
-            html_table = _getBuildingHelpTable(session, city, "chronosForge")
+            html_table = await _getBuildingHelpTable(session, city, "chronosForge")
             _chronos_forge_reductions.update(_parseChronosForgeReductions(html_table))
         except Exception:
             session.logger.warning("Could not read the Chronoforge help table", exc_info=True)
     return level, _chronos_forge_reductions.get(level)
 
 
-def research_cost_factor(session, city):
+async def research_cost_factor(session, city):
     """What is left of the costs after the resource saving studies, e.g. 0.86 with the three of them
     Parameters
     ----------
@@ -488,6 +488,8 @@ def research_cost_factor(session, city):
     """
     # if the user has all the resource saving studies, we save that in the session data (one less request)
     sessionData = session.getSessionData()
+    if inspect.isawaitable(sessionData):
+        sessionData = await sessionData
     if "reduccion_inv_max" in sessionData:
         costs_reduction = 14
     else:
@@ -495,7 +497,7 @@ def research_cost_factor(session, city):
         url = "view=noViewChange&researchType=economy&backgroundView=city&currentCityId={}&templateView=researchAdvisor&actionRequest={}&ajax=1".format(
             city["id"], actionRequest
         )
-        rta = session.post(url)
+        rta = await session.post(url)
         rta = json.loads(rta, strict=False)
         studies = rta[2][1]["new_js_params"]
         studies = json.loads(studies, strict=False)
@@ -517,13 +519,15 @@ def research_cost_factor(session, city):
         # if the user has all the resource saving studies, save that in the session data
         if costs_reduction == 14:
             sessionData["reduccion_inv_max"] = True
-            session.setSessionData(sessionData)
+            set_res = session.setSessionData(sessionData)
+            if inspect.isawaitable(set_res):
+                await set_res
 
     costs_reduction /= 100
     return 1 - costs_reduction
 
 
-def level_table(session, city, building_type):
+async def level_table(session, city, building_type):
     """The costs and the base time of every level of a building, from its help page. The game
     shows the costs with the studies already applied, but without the cost reducers
     Parameters
@@ -538,7 +542,7 @@ def level_table(session, city, building_type):
     levels : dict[int, dict]
         level -> {"costs": list[int], "time": seconds or None}
     """
-    html_costs = _getBuildingHelpTable(session, city, building_type)
+    html_costs = await _getBuildingHelpTable(session, city, building_type)
 
     # get the type of resources that this upgrade will cost (wood, marble, etc)
     resources_types = re.findall(
@@ -550,7 +554,7 @@ def level_table(session, city, building_type):
         r'<td class="level">\d+</td>(?:\s+<td class="costs">.*?</td>)+', html_costs
     )
 
-    time_units = getTimeUnits(session)
+    time_units = await getTimeUnits(session)
     levels = {}
     for match in matches:
         lv = int(re.search(r'"level">(\d+)</td>', match).group(1))
@@ -560,7 +564,7 @@ def level_table(session, city, building_type):
         level_costs = [0] * len(materials_names)
         for i in range(len(costs)):
             # get hash from CDN images to identify the resource type
-            resource_type = checkhash("https:" + resources_types[i] + ".png")
+            resource_type = await checkhash("https:" + resources_types[i] + ".png")
             resource_index = materials_names_tec.index(resource_type)
             cost = costs[i].replace(",", "").replace(".", "")
             level_costs[resource_index] += 0 if cost == "" else int(cost)
@@ -601,7 +605,7 @@ def raise_reducer(reducers, building_type):
         reducers[i] = min(50, reducers[i] + 1)
 
 
-def getResourcesNeeded(session, city, building, current_level, final_level, simulated_reducers=None, time_reduction=0.0):
+async def getResourcesNeeded(session, city, building, current_level, final_level, simulated_reducers=None, time_reduction=0.0):
     """
     Parameters
     ----------
@@ -619,8 +623,8 @@ def getResourcesNeeded(session, city, building, current_level, final_level, simu
     -------
     costs_per_material : list[int]
     """
-    levels = level_table(session, city, building["building"])
-    factor = research_cost_factor(session, city)
+    levels = await level_table(session, city, building["building"])
+    factor = await research_cost_factor(session, city)
     reducers = getCostsReducers(city) if simulated_reducers is None else simulated_reducers
 
     final_costs = [0] * len(materials_names)
@@ -658,7 +662,7 @@ def _round_up_resources(amount):
         return math.ceil(amount / 1000) * 1000
 
 
-def sendResourcesNeeded(session, destination_city_id, city_origins, missing_resources, useFreighters=False, useRounding=False):
+async def sendResourcesNeeded(session, destination_city_id, city_origins, missing_resources, useFreighters=False, useRounding=False):
     """
     Parameters
     ----------
@@ -673,7 +677,7 @@ def sendResourcesNeeded(session, destination_city_id, city_origins, missing_reso
     info = "\nTransport resources to upload building\n"
 
     try:
-        html = session.get(city_url + destination_city_id)
+        html = await session.get(city_url + destination_city_id)
         cityD = getCity(html)
 
         # build combined routes per origin city so multiple resources
@@ -706,14 +710,16 @@ def sendResourcesNeeded(session, destination_city_id, city_origins, missing_reso
             route = (cityOrigin, cityD, cityD["islandId"], *toSend)
             routes.append(route)
 
-        executeRoutes(session, routes, useFreighters)
+        await executeRoutes(session, routes, useFreighters)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         msg = "Error in:\n{}\nCause:\n{}".format(info, traceback.format_exc())
-        sendToBot(session, msg)
-        # no s.logout() because this is a thread, not a process
+        await sendToBot(session, msg)
+        # no s.logout() because this is a child task
 
 
-def chooseResourceProviders(session, cities_ids, cities, city_id, resource, missing):
+async def chooseResourceProviders(session, cities_ids, cities, city_id, resource, missing):
     """
     Parameters
     ----------
@@ -741,7 +747,7 @@ def chooseResourceProviders(session, cities_ids, cities, city_id, resource, miss
         if cityId == city_id:
             continue
 
-        html = session.get(city_url + cityId)
+        html = await session.get(city_url + cityId)
         city = getCity(html)
 
         available = city["availableResources"][resource]
@@ -787,7 +793,7 @@ def chooseResourceProviders(session, cities_ids, cities, city_id, resource, miss
     return origin_cities, send_resources_flag, expand_flag
 
 
-def sendResourcesMenu(session, city_id, missing):
+async def sendResourcesMenu(session, city_id, missing):
     """
     Parameters
     ----------
@@ -795,7 +801,7 @@ def sendResourcesMenu(session, city_id, missing):
     city_id : int
     missing : list[int, int]
     """
-    cities_ids, cities = getIdsOfCities(session)
+    cities_ids, cities = await getIdsOfCities(session)
     origins = {}
     
     send_resources_flag = True
@@ -806,7 +812,7 @@ def sendResourcesMenu(session, city_id, missing):
         if missing[resource] <= 0:
             continue
 
-        origin_cities, current_send_resources, current_expand = chooseResourceProviders(
+        origin_cities, current_send_resources, current_expand = await chooseResourceProviders(
             session, cities_ids, cities, city_id, resource, missing[resource]
         )
         send_resources_flag = current_send_resources
@@ -829,24 +835,34 @@ def sendResourcesMenu(session, city_id, missing):
     return origins, expand_flag
 
 
-@cache
-def checkhash(url):
+_hash_cache = {}
+
+
+async def checkhash(url):
+    if url in _hash_cache:
+        return _hash_cache[url]
     m = hashlib.md5()
-    r = requests.get(url)
-    for data in r.iter_content(8192):
-        m.update(data)
-        if m.hexdigest() == config.material_img_hash[0]:
-            material = "wood"
-        elif m.hexdigest() == config.material_img_hash[1]:
-            material = "wine"
-        elif m.hexdigest() == config.material_img_hash[2]:
-            material = "marble"
-        elif m.hexdigest() == config.material_img_hash[3]:
-            material = "glass"
-        elif m.hexdigest() == config.material_img_hash[4]:
-            material = "sulfur"
-        else:
-            continue
+    async with httpx.AsyncClient(
+        verify=config.do_ssl_verify,
+        timeout=httpx.Timeout(60.0, connect=30.0),
+    ) as client:
+        async with client.stream("GET", url) as r:
+            async for data in r.aiter_bytes(8192):
+                m.update(data)
+                digest = m.hexdigest()
+                if digest == config.material_img_hash[0]:
+                    material = "wood"
+                elif digest == config.material_img_hash[1]:
+                    material = "wine"
+                elif digest == config.material_img_hash[2]:
+                    material = "marble"
+                elif digest == config.material_img_hash[3]:
+                    material = "glass"
+                elif digest == config.material_img_hash[4]:
+                    material = "sulfur"
+                else:
+                    continue
+    _hash_cache[url] = material
     return material
 
 
@@ -911,7 +927,7 @@ def splitBuildingBlocks(html):
     return blocks
 
 
-def ground_options(session, city, position):
+async def ground_options(session, city, position):
     """The buildings the game offers for a free place of the city
     Parameters
     ----------
@@ -934,7 +950,7 @@ def ground_options(session, city, position):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    parsed_response = json.loads(session.post(params=params, noIndex=True), strict=False)
+    parsed_response = json.loads(await session.post(params=params, noIndex=True), strict=False)
     action_request = actionRequest
     try:
         update_global = [item for item in parsed_response if item[0] == "updateGlobalData"]
@@ -968,7 +984,7 @@ def ground_options(session, city, position):
     return buildings, action_request
 
 
-def buildable_buildings(session, city):
+async def buildable_buildings(session, city):
     """The buildings that can be built in the free places of the city
     Parameters
     ----------
@@ -989,7 +1005,7 @@ def buildable_buildings(session, city):
     for type_space in ["sea", "land", "shore", "wall", "dockyard"]:
         # the first unlocked place of each kind is enough: they all offer the same buildings
         for free_space in [place for place in free_spaces if place["type"] == type_space]:
-            options, current_action_request = ground_options(session, city, free_space["position"])
+            options, current_action_request = await ground_options(session, city, free_space["position"])
             if not options:
                 continue
             for option in options:
@@ -1035,7 +1051,7 @@ def game_feedback(response):
     return None, False
 
 
-def build_new(session, city_id, target, wait_for_resources, construction_queue=None, delay_before=True):
+async def build_new(session, city_id, target, wait_for_resources, construction_queue=None, delay_before=True):
     """Starts a new building in a free place, when the city builds nothing else
     Parameters
     ----------
@@ -1054,22 +1070,22 @@ def build_new(session, city_id, target, wait_for_resources, construction_queue=N
     """
     position = target["position"]
     if delay_before:
-        time.sleep(random.randint(5, 15))  # to avoid race conditions with sendResourcesNeeded
+        await asyncio.sleep(random.randint(5, 15))  # to avoid race conditions with sendResourcesNeeded
     waited = False
     while True:
-        city = waitForConstruction(session, city_id, 1, construction_queue)
+        city = await waitForConstruction(session, city_id, 1, construction_queue)
         place = city["position"][position]
         if place["building"] == target["building"]:
             # already started, e.g. by hand
             return True
         if place["building"] != "empty":
-            sendToBot(session, "{}: {} cannot be built at position {:d}, it holds {}".format(
+            await sendToBot(session, "{}: {} cannot be built at position {:d}, it holds {}".format(
                 city["name"], target["name"], position, place["name"]))
             return False
-        options, action_request = ground_options(session, city, position)
+        options, action_request = await ground_options(session, city, position)
         option = next((o for o in options if o["building"] == target["building"]), None)
         if option is None:
-            sendToBot(session, "{}: {} cannot be built at position {:d} anymore".format(city["name"], target["name"], position))
+            await sendToBot(session, "{}: {} cannot be built at position {:d} anymore".format(city["name"], target["name"], position))
             return False
         if option["canAfford"]:
             break
@@ -1077,17 +1093,17 @@ def build_new(session, city_id, target, wait_for_resources, construction_queue=N
         if wait_for_resources:
             if not waited:
                 # the shipments may not have left yet
-                time.sleep(60)
+                await asyncio.sleep(60)
                 waited = True
-            seconds = getMinimumWaitingTime(session)
+            seconds = await getMinimumWaitingTime(session)
         if seconds == 0:
             msg = "City:{}\n".format(city["name"])
             msg += "Building:{}\n".format(option["name"])
             msg += "The building could not be built due to lack of resources: {}".format(missing_text(city, option))
-            sendToBot(session, msg)
+            await sendToBot(session, msg)
             return False
         session.setStatus("{}: {} at position {:d} waits for resources".format(city["name"], option["name"], position))
-        wait(seconds + 5)
+        await wait(seconds + 5)
 
     params = {
         "action": "BuildNewBuilding",
@@ -1100,17 +1116,17 @@ def build_new(session, city_id, target, wait_for_resources, construction_queue=N
         "actionRequest": action_request,
         "ajax": "1",
     }
-    response = session.post(params=params, noIndex=True)
+    response = await session.post(params=params, noIndex=True)
     feedback, _ = game_feedback(response)
-    city = getCity(session.get(city_url + city_id))
+    city = getCity(await session.get(city_url + city_id))
     if city["position"][position]["building"] == "empty":
-        sendToBot(session, "{}: {} was not built at position {:d}: {}".format(
+        await sendToBot(session, "{}: {} was not built at position {:d}: {}".format(
             city["name"], option["name"], position, feedback or "the game did not start it"))
         return False
     if construction_queue:
         construction_queue.pop(0)
     msg = "{}: {} is being built at position {:d}.".format(city["name"], option["name"], position)
-    sendToBotDebug(session, msg, debugON_constructionList)
+    await sendToBotDebug(session, msg, debugON_constructionList)
     return True
 
 
@@ -1128,7 +1144,7 @@ def _is_kind(building, text):
     return text in (str(building["building"]).lower(), str(building.get("name", "")).lower())
 
 
-def resolve_targets(session, city, items, name="buildings"):
+async def resolve_targets(session, city, items, name="buildings"):
     """The place each item of the list is about, and what is left to build there
     Parameters
     ----------
@@ -1194,7 +1210,7 @@ def resolve_targets(session, city, items, name="buildings"):
             if kind_text is None:
                 raise ValueError('{}: position {} is empty, add "building" with what to build there'.format(item_name, place["position"]))
             if offers is None:
-                offers, _ = buildable_buildings(session, city)
+                offers, _ = await buildable_buildings(session, city)
             offer = next((o for o in offers if kind_text in (o["building"].lower(), o["name"].lower(), str(o["buildingId"]))), None)
             if offer is None:
                 raise ValueError("{}: {!r} cannot be built in {}. Buildings: {}".format(
@@ -1240,7 +1256,7 @@ def order_steps(steps, order):
     return result
 
 
-def plan_steps(session, city, targets, order="priority", time_reduction=0.0, cache=None):
+async def plan_steps(session, city, targets, order="priority", time_reduction=0.0, cache=None):
     """Works out the levels to build, in the order they will be built, and for each one what it
     costs and what the city lacks for it: each level spends from what the previous ones left,
     and a cost reducer lowers the costs of the levels built after it
@@ -1267,12 +1283,12 @@ def plan_steps(session, city, targets, order="priority", time_reduction=0.0, cac
     cache = {} if cache is None else cache
     tables = cache.setdefault("tables", {})
     if "factor" not in cache:
-        cache["factor"] = research_cost_factor(session, city)
+        cache["factor"] = await research_cost_factor(session, city)
     steps = []
     summaries = []
     for index, target in enumerate(targets):
         if target["building"] not in tables:
-            tables[target["building"]] = level_table(session, city, target["building"])
+            tables[target["building"]] = await level_table(session, city, target["building"])
         levels = tables[target["building"]]
         wanted = [lv for lv in sorted(levels) if target["level"] < lv <= target["upgradeTo"]]
         summaries.append({
@@ -1317,7 +1333,7 @@ def step_runs(steps):
     return runs
 
 
-def transport_config(session, value, city_id, name):
+async def transport_config(session, value, city_id, name):
     """{"origins": {resource: [city ids]}, "useFreighters", "useRounding"}"""
     if value is None:
         return None
@@ -1336,7 +1352,7 @@ def transport_config(session, value, city_id, name):
             raise ValueError("{}.origins.{} must be a list of your city ids".format(name, text))
         ids = []
         for i, city in enumerate(cities):
-            origin = requireOwnCity(session, city, "{}.origins.{}[{}]".format(name, text, i))
+            origin = await requireOwnCity(session, city, "{}.origins.{}[{}]".format(name, text, i))
             if origin == city_id:
                 raise ValueError("{}.origins.{}: the city cannot send to itself".format(name, text))
             if origin not in ids:
@@ -1374,26 +1390,26 @@ def config_from_saved(buildings, shipments, expand_overall):
     }
 
 
-def _prepare(session, city_id, buildings, transport, expand, order):
+async def _prepare(session, city_id, buildings, transport, expand, order):
     """(config, city, targets) of a constructionList config, checked"""
     if city_id is None:
         raise ValueError("city_id is needed")
-    city_id = requireOwnCity(session, city_id, "city_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
     expand = asBool(expand, "expand")
     order = order_value(order)
-    transport = transport_config(session, transport, city_id, "transport")
-    city = getCityById(session, city_id)
-    targets, done = resolve_targets(session, city, buildings)
+    transport = await transport_config(session, transport, city_id, "transport")
+    city = await getCityById(session, city_id)
+    targets, done = await resolve_targets(session, city, buildings)
     if not targets:
         raise ValueError("nothing to build in {}: {}".format(city["name"], ", ".join(done)))
     checked = []
     for target in targets:
         item = {"position": target["position"], "building": target["building"], "upgradeTo": target["upgradeTo"]}
-        own_transport = transport_config(session, target["transport"], city_id, "buildings[{}].transport".format(target["item"]))
+        own_transport = await transport_config(session, target["transport"], city_id, "buildings[{}].transport".format(target["item"]))
         if own_transport is not None:
             item["transport"] = own_transport
         checked.append(item)
-    plan = plan_steps(session, city, targets, order)
+    plan = await plan_steps(session, city, targets, order)
     for target, summary in zip(targets, plan["targets"]):
         if summary["upgradeTo"] < summary["requested"]:
             raise ValueError("{} can only be expanded up to level {}".format(target["name"], summary["upgradeTo"]))
@@ -1401,9 +1417,9 @@ def _prepare(session, city_id, buildings, transport, expand, order):
     return config, city, targets
 
 
-def prepare_constructionList(session, city_id=None, buildings=None, transport=None, expand=True, order="priority",
-                             city_name=None, shipments=None, expand_overall=None, wait_resources=None,
-                             construction_queue=None, total_time=None):
+async def prepare_constructionList(session, city_id=None, buildings=None, transport=None, expand=True, order="priority",
+                                   city_name=None, shipments=None, expand_overall=None, wait_resources=None,
+                                   construction_queue=None, total_time=None):
     """Checks the config of a constructionList task started from the CLI
     Parameters
     ----------
@@ -1431,13 +1447,13 @@ def prepare_constructionList(session, city_id=None, buildings=None, transport=No
     if shipments is not None or construction_queue is not None or city_name is not None:
         saved = config_from_saved(buildings, shipments, expand_overall)
         buildings, transport, expand = saved["buildings"], saved["transport"], saved["expand"]
-    config, _, _ = _prepare(session, city_id, buildings, transport, expand, order)
+    config, _, _ = await _prepare(session, city_id, buildings, transport, expand, order)
     return config
 
 
 @task("constructionList", prepare=prepare_constructionList)
-def do_it(session, city_id=None, buildings=None, transport=None, expand=True, order="priority", city_name=None,
-          shipments=None, expand_overall=None, wait_resources=None, construction_queue=None, total_time=None):
+async def do_it(session, city_id=None, buildings=None, transport=None, expand=True, order="priority", city_name=None,
+                shipments=None, expand_overall=None, wait_resources=None, construction_queue=None, total_time=None):
     """Sends the resources the upgrades lack, and builds and expands the buildings in the chosen order
     Parameters
     ----------
@@ -1454,20 +1470,20 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, or
     if shipments is not None or construction_queue is not None or city_name is not None:
         saved = config_from_saved(buildings, shipments, expand_overall)
         buildings, transport, expand = saved["buildings"], saved["transport"], saved["expand"]
-    city = getCityById(session, city_id)
+    city = await getCityById(session, city_id)
     try:
-        targets, done = resolve_targets(session, city, buildings)
+        targets, done = await resolve_targets(session, city, buildings)
         order = order_value(order)
     except ValueError as e:
         msg = "{}: nothing was built: {}".format(city["name"], e)
         session.setStatus(msg)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
         return
     if not targets:
         session.setStatus("{}: nothing to build: {}".format(city["name"], ", ".join(done)))
         return
-    chronos_level, time_reduction = getChronosForgeReduction(session, city)
-    plan = plan_steps(session, city, targets, order, time_reduction or 0.0)
+    chronos_level, time_reduction = await getChronosForgeReduction(session, city)
+    plan = await plan_steps(session, city, targets, order, time_reduction or 0.0)
 
     construction_queue = [step["time"] or 0 for step in plan["steps"]]
     total_time = sum(construction_queue) + max(0, int(city.get("endUpgradeTime", 0)) - int(time.time()))
@@ -1482,60 +1498,74 @@ def do_it(session, city_id=None, buildings=None, transport=None, expand=True, or
     setInfoSignal(session, info)
     for target, summary in zip(targets, plan["targets"]):
         if summary["upgradeTo"] < summary["requested"]:
-            sendToBot(session, "{}: {} can only be expanded up to level {}".format(
+            await sendToBot(session, "{}: {} can only be expanded up to level {}".format(
                 city["name"], target["name"], summary["upgradeTo"]))
 
     # the resources each building lacks, from the cities chosen for it
-    threads = []
-    for target, summary in zip(targets, plan["targets"]):
-        shipping = target["transport"] or transport
-        if not shipping or sum(summary["missing"]) == 0:
-            continue
-        origins = {}
-        for i, key in enumerate(RESOURCE_KEYS):
-            if summary["missing"][i] > 0 and shipping["origins"].get(key):
-                origins[i] = [getCityById(session, origin) for origin in shipping["origins"][key]]
-        if not origins:
-            continue
-        t = threading.Thread(
-            target=sendResourcesNeeded,
-            args=(session, str(city_id), origins, summary["missing"], shipping.get("useFreighters", False),
-                  shipping.get("useRounding", True)),
-        )
-        t.start()
-        threads.append(t)
-
+    shipment_tasks = []
     try:
+        for target, summary in zip(targets, plan["targets"]):
+            shipping = target["transport"] or transport
+            if not shipping or sum(summary["missing"]) == 0:
+                continue
+            origins = {}
+            for i, key in enumerate(RESOURCE_KEYS):
+                if summary["missing"][i] > 0 and shipping["origins"].get(key):
+                    origins[i] = [await getCityById(session, origin) for origin in shipping["origins"][key]]
+            if not origins:
+                continue
+            t = asyncio.create_task(
+                sendResourcesNeeded(
+                    session,
+                    str(city_id),
+                    origins,
+                    summary["missing"],
+                    shipping.get("useFreighters", False),
+                    shipping.get("useRounding", True),
+                )
+            )
+            shipment_tasks.append(t)
+
+        if shipment_tasks:
+            await asyncio.sleep(0)
         if expand:
             failed = set()
             for n, run in enumerate(step_runs(plan["steps"])):
                 if run["target"] in failed:
                     continue
                 target = targets[run["target"]]
-                waiting = len(threads) > 0
+                waiting = len(shipment_tasks) > 0
                 delay = n == 0
                 if target["new"] and run["from"] == 1:
-                    if not build_new(session, str(city_id), target, waiting, construction_queue, delay):
+                    if not await build_new(session, str(city_id), target, waiting, construction_queue, delay):
                         failed.add(run["target"])
                         continue
                     delay = False
                     if run["upgradeTo"] == 1:
                         continue
-                current = getCity(session.get(city_url + str(city_id)))
+                current = getCity(await session.get(city_url + str(city_id)))
                 building = dict(current["position"][target["position"]], upgradeTo=run["upgradeTo"])
                 if building["building"] == "empty" or (building["building"] != target["building"] and not building["isBusy"]):
-                    sendToBot(session, "{}: position {:d} holds {} instead of {}".format(
+                    await sendToBot(session, "{}: position {:d} holds {} instead of {}".format(
                         current["name"], target["position"], building["name"], target["name"]))
                     failed.add(run["target"])
                     continue
-                if not expandBuilding(session, str(city_id), building, waiting, construction_queue, delay):
+                if not await expandBuilding(session, str(city_id), building, waiting, construction_queue, delay):
                     failed.add(run["target"])
         else:
-            for t in threads:
-                t.join()
+            if shipment_tasks:
+                await asyncio.gather(*shipment_tasks)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         msg = "Error in:\n{}\nCause:\n{}".format(info, traceback.format_exc())
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
+    finally:
+        for t in shipment_tasks:
+            if not t.done():
+                t.cancel()
+        if shipment_tasks:
+            await asyncio.gather(*shipment_tasks, return_exceptions=True)
 
 
 def _printUpgradeSummary(target, final_level, resourcesNeeded, times):
@@ -1551,9 +1581,9 @@ def _printUpgradeSummary(target, final_level, resourcesNeeded, times):
     print("")
 
 
-def _choose_new_building(session, city, place, chosen):
+async def _choose_new_building(session, city, place, chosen):
     """Asks which building to build in an empty place; None skips it"""
-    options, _ = ground_options(session, city, place["position"])
+    options, _ = await ground_options(session, city, place["position"])
     if not options:
         print("Nothing can be built at position {:d}.".format(place["position"]))
         enter()
@@ -1575,7 +1605,7 @@ def _choose_new_building(session, city, place, chosen):
     return options[selected - 1]
 
 
-def choose_places(session, cityId):
+async def choose_places(session, cityId):
     """Asks which places to build or expand and up to which level
     Parameters
     ----------
@@ -1587,7 +1617,7 @@ def choose_places(session, cityId):
     (city, targets) : tuple
         targets as resolve_targets returns them; None if the user exits
     """
-    html = session.get(city_url + cityId)
+    html = await session.get(city_url + cityId)
     city = getCity(html)
 
     banner()
@@ -1620,7 +1650,7 @@ def choose_places(session, cityId):
             continue
         place = city["position"][position]
         if place["building"] == "empty":
-            option = _choose_new_building(session, city, place, [t["building"] for t in targets if t["new"]])
+            option = await _choose_new_building(session, city, place, [t["building"] for t in targets if t["new"]])
             if option is None:
                 continue
             target = {"position": position, "building": option["building"], "name": option["name"], "new": True,
@@ -1648,7 +1678,7 @@ def choose_places(session, cityId):
 
 
 @configurator
-def constructionList(session, event, stdin_fd, predetermined_input):
+async def constructionList(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -1659,13 +1689,13 @@ def constructionList(session, event, stdin_fd, predetermined_input):
     """
     banner()
     print("In which city do you want to build or expand buildings?")
-    city = chooseCity(session)
+    city = await chooseCity(session)
     cityId = city["id"]
-    city, targets = choose_places(session, cityId)
+    city, targets = await choose_places(session, cityId)
     if not targets:
         return None
 
-    chronos_level, time_reduction = getChronosForgeReduction(session, city)
+    chronos_level, time_reduction = await getChronosForgeReduction(session, city)
     if time_reduction is None:
         print("\nCould not read the Chronoforge (lv {:d}) reduction, construction times are shown without it.".format(chronos_level))
         time_reduction = 0.0
@@ -1676,7 +1706,7 @@ def constructionList(session, event, stdin_fd, predetermined_input):
     cache = {}
     checked = []
     for target in targets:
-        summary = plan_steps(session, city, [target], "priority", time_reduction, cache)["targets"][0]
+        summary = (await plan_steps(session, city, [target], "priority", time_reduction, cache))["targets"][0]
         levels_available = summary["upgradeTo"] - target["level"]
         if levels_available < target["upgradeTo"] - target["level"]:
             print(
@@ -1710,7 +1740,7 @@ def constructionList(session, event, stdin_fd, predetermined_input):
 
     for i, target in enumerate(targets):
         # what this building costs and lacks, as if the ones not asked yet are kept too
-        plan = plan_steps(session, city, confirmed_buildings + targets[i:], order, time_reduction, cache)
+        plan = await plan_steps(session, city, confirmed_buildings + targets[i:], order, time_reduction, cache)
         summary = plan["targets"][len(confirmed_buildings)]
         resourcesNeeded = summary["costs"]
         missing = summary["missing"]
@@ -1752,7 +1782,7 @@ def constructionList(session, event, stdin_fd, predetermined_input):
                 print("(amounts will be rounded up but capped at what each city can provide)")
                 rta_round = read(values=["y", "Y", "n", "N", ""])
                 useRounding = rta_round.lower() != "n"
-                origins, current_expand = sendResourcesMenu(session, cityId, missing)
+                origins, current_expand = await sendResourcesMenu(session, cityId, missing)
 
                 if not current_expand:
                     expand_overall = False
@@ -1782,7 +1812,7 @@ def constructionList(session, event, stdin_fd, predetermined_input):
     if not confirmed_buildings:
         return None
 
-    plan = plan_steps(session, city, confirmed_buildings, order, time_reduction, cache)
+    plan = await plan_steps(session, city, confirmed_buildings, order, time_reduction, cache)
     total_time = sum(step["time"] or 0 for step in plan["steps"])
     active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
     total_time += max(0, active_time)

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import threading
 from decimal import *
 
 from ikabot import config
@@ -14,6 +15,62 @@ from ikabot.helpers.gui import *
 from ikabot.helpers.varios import decodeUnicodeEscape
 
 getcontext().prec = 30
+
+_cache_lock = threading.RLock()
+_ids_cache_by_account = {}
+_cities_cache_by_account = {}
+_menu_cities_by_account = {}
+
+# Module-level compatibility attributes (external code / tests may reset these to None)
+ids_cache = None
+cities_cache = None
+menu_cities = ""
+
+
+def _account_cache_key(session_or_key):
+    """Return canonical account_key tuple (mail_lower, username, mundo, servidor)."""
+    if isinstance(session_or_key, (tuple, list)) and len(session_or_key) == 4:
+        mail, username, mundo, servidor = session_or_key
+    else:
+        mail = getattr(session_or_key, "mail", None)
+        username = getattr(session_or_key, "username", None)
+        mundo = getattr(session_or_key, "mundo", None)
+        servidor = getattr(session_or_key, "servidor", None)
+    return (
+        (mail or "").strip().lower(),
+        str(username or ""),
+        str(mundo if mundo is not None else ""),
+        str(servidor or ""),
+    )
+
+
+def clear_city_cache(account_key=None):
+    """Clear cached city IDs, city dicts, and formatted city menus.
+
+    Parameters
+    ----------
+    account_key : tuple | list | Session | None
+        When given, clears only that account's cache entries. When ``None``,
+        clears all accounts' cached city data.
+    """
+    global ids_cache, cities_cache, menu_cities
+    with _cache_lock:
+        if account_key is None:
+            _ids_cache_by_account.clear()
+            _cities_cache_by_account.clear()
+            _menu_cities_by_account.clear()
+            ids_cache = None
+            cities_cache = None
+            menu_cities = ""
+        else:
+            ak = _account_cache_key(account_key)
+            _ids_cache_by_account.pop(ak, None)
+            _cities_cache_by_account.pop(ak, None)
+            _menu_cities_by_account.pop(ak, None)
+            if not _ids_cache_by_account:
+                ids_cache = None
+                cities_cache = None
+                menu_cities = ""
 
 
 def read(
@@ -98,11 +155,11 @@ def read(
     return read_input
 
 
-def chooseCity(session, foreign=False):
+async def chooseCity(session, foreign=False):
     """Prompts the user to chose a city
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     foreign : bool
         lets the user choose a foreign city
@@ -113,8 +170,13 @@ def chooseCity(session, foreign=False):
         a city object representing the chosen city
     """
     global menu_cities
-    (ids, cities) = getIdsOfCities(session)
-    if menu_cities == "":
+    ak = _account_cache_key(session)
+    (ids, cities) = await getIdsOfCities(session)
+    with _cache_lock:
+        if menu_cities == "":
+            _menu_cities_by_account.pop(ak, None)
+        cached_menu = _menu_cities_by_account.get(ak, "")
+    if not cached_menu:
         longest_city_name_length = 0
         for city_id in ids:
             length = len(cities[city_id]["name"])
@@ -131,40 +193,42 @@ def chooseCity(session, foreign=False):
             "4": "(S)",
         }
 
-        i = 0
-        if foreign:
-            print(" 0: foreign city")
-        else:
-            print("")
-        for city_id in ids:
-            i += 1
+        lines = []
+        for i, city_id in enumerate(ids, start=1):
             resource_index = str(cities[city_id]["tradegood"])
             resource_abb = resources_abbreviations[resource_index]
             city_name = decodeUnicodeEscape(cities[city_id]["name"])
-            menu_cities += "{: >2}: {}{}{}\n".format(
-                i, city_name, pad(city_name), resource_abb
+            lines.append(
+                "{: >2}: {}{}{}".format(
+                    i, city_name, pad(city_name), resource_abb
+                )
             )
-        menu_cities = menu_cities[:-1]
+        cached_menu = "\n".join(lines)
+        with _cache_lock:
+            _menu_cities_by_account[ak] = cached_menu
+            menu_cities = _menu_cities_by_account
     if foreign:
         print(" 0: foreign city")
-    print(menu_cities)
+    else:
+        print("")
+    print(cached_menu)
 
     if foreign:
         selected_city_index = read(min=0, max=len(ids))
     else:
         selected_city_index = read(min=1, max=len(ids))
     if selected_city_index == 0:
-        return chooseForeignCity(session)
+        return await chooseForeignCity(session)
     else:
-        html = session.get(city_url + ids[selected_city_index - 1])
+        html = await session.get(city_url + ids[selected_city_index - 1])
         return getCity(html)
 
 
-def chooseForeignCity(session):
+async def chooseForeignCity(session):
     """Prompts the user to select an island, and a city on that island (is only used in chooseCity)
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -172,14 +236,14 @@ def chooseForeignCity(session):
     city : City
         a city object representing the city the user chose
     """
-    banner()
+    banner(session)
     x = read(msg="coordinate x:", digit=True)
     y = read(msg="coordinate y:", digit=True)
     print("")
     url = "view=worldmap_iso&islandX={}&islandY={}&oldBackgroundView=island&islandWorldviewScale=1".format(
         x, y
     )
-    html = session.get(url)
+    html = await session.get(url)
     try:
         islands_json = re.search(r"jsonData = \'(.*?)\';", html).group(1)
         islands_json = json.loads(islands_json, strict=False)
@@ -187,9 +251,9 @@ def chooseForeignCity(session):
     except Exception:
         print("Incorrect coordinates")
         enter()
-        banner()
-        return chooseCity(session, foreign=True)
-    html = session.get(island_url + island_id)
+        banner(session)
+        return await chooseCity(session, foreign=True)
+    html = await session.get(island_url + island_id)
     island = getIsland(html)
 
     i = 0
@@ -214,7 +278,7 @@ def chooseForeignCity(session):
     if i == 0:
         print("There are no cities where to send resources on this island")
         enter()
-        return chooseCity(session, foreign=True)
+        return await chooseCity(session, foreign=True)
     selected_city_index = read(min=1, max=i)
     city = city_options[selected_city_index - 1]
     city["islandId"] = island["id"]
@@ -249,14 +313,11 @@ def askForValue(text, max_val):
     return var
 
 
-_cities_cache_account = None
-
-
-def getIdsOfCities(session, all=False):
-    """Gets the user's cities
+async def getIdsOfCities(session, all=False):
+    """Gets the user's cities (cached per canonical account_key).
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     all : bool
         boolean indicating whether all cities should be returned, or only those that belong to the current user
@@ -264,67 +325,75 @@ def getIdsOfCities(session, all=False):
     Returns
     -------
     (ids, cities) : tuple
-        a tuple containing the a list of city IDs and a list of city objects
+        a tuple containing a list of city IDs and a dict of city objects
     """
-    global cities_cache
-    global ids_cache
-    global _cities_cache_account
-    account_key = (
-        getattr(session, "mail", None),
-        getattr(session, "username", None),
-        str(getattr(session, "mundo", "")),
-        getattr(session, "servidor", None),
-    )
-    if (
-        ids_cache is None
-        or cities_cache is None
-        or session.padre is False
-        or _cities_cache_account != account_key
-    ):
-        html = session.get()
-        cities_cache = (
+    global cities_cache, ids_cache, menu_cities
+    ak = _account_cache_key(session)
+    force_refresh = getattr(session, "padre", True) is False
+
+    with _cache_lock:
+        # Preserve backwards compatibility with callers that clear pedirInfo.ids_cache = None
+        # or pedirInfo.cities_cache = None to force a fresh fetch.
+        if ids_cache is None or cities_cache is None:
+            _ids_cache_by_account.clear()
+            _cities_cache_by_account.clear()
+            _menu_cities_by_account.clear()
+            menu_cities = ""
+        cached_ids = _ids_cache_by_account.get(ak)
+        cached_cities = _cities_cache_by_account.get(ak)
+
+    if force_refresh or cached_ids is None or cached_cities is None:
+        html = await session.get()
+        raw_cities = (
             re.search(
                 r'relatedCityData:\sJSON\.parse\(\'(.+?),\\"additionalInfo', html
             ).group(1)
             + "}"
         )
-        cities_cache = cities_cache.replace("\\", "")
-        cities_cache = cities_cache.replace("city_", "")
-        cities_cache = json.loads(cities_cache, strict=False)
+        raw_cities = raw_cities.replace("\\", "")
+        raw_cities = raw_cities.replace("city_", "")
+        parsed_cities = json.loads(raw_cities, strict=False)
         # removing the backslashes above leaves "Nu00e9stor" where the game sent "Néstor"
-        for city in cities_cache.values():
+        for city in parsed_cities.values():
             if isinstance(city, dict) and isinstance(city.get("name"), str):
                 city["name"] = decodeUnicodeEscape(city["name"])
 
-        ids_cache = [city_id for city_id in cities_cache]
-        ids_cache = sorted(ids_cache)
-        _cities_cache_account = account_key
+        parsed_ids = sorted(city_id for city_id in parsed_cities)
+
+        with _cache_lock:
+            _cities_cache_by_account[ak] = parsed_cities
+            _ids_cache_by_account[ak] = parsed_ids
+            _menu_cities_by_account.pop(ak, None)
+            ids_cache = _ids_cache_by_account
+            cities_cache = _cities_cache_by_account
+            cached_ids = parsed_ids
+            cached_cities = parsed_cities
 
     # {'coords': '[x:y] ', 'id': idCiudad, 'tradegood': '..', 'name': 'nomberCiudad', 'relationship': 'ownCity'|'occupiedCities'|..}
     if all is False:
         ids_own = [
             city_id
-            for city_id in cities_cache
-            if cities_cache[city_id]["relationship"] == "ownCity"
+            for city_id in cached_cities
+            if cached_cities[city_id]["relationship"] == "ownCity"
         ]
-        ids_other = [
-            city_id
-            for city_id in cities_cache
-            if cities_cache[city_id]["relationship"] != "ownCity"
-        ]
-        own_cities = cities_cache.copy()
-        for id in ids_other:
-            del own_cities[id]
+        own_cities = {
+            city_id: dict(cached_cities[city_id])
+            for city_id in ids_own
+        }
         return ids_own, own_cities
     else:
-        return ids_cache, cities_cache
+        all_cities = {
+            city_id: dict(cached_cities[city_id])
+            for city_id in cached_cities
+        }
+        return list(cached_ids), all_cities
 
 
-def getIslandsIds(session):
+async def getIslandsIds(session):
     """Gets the IDs of islands the user has cities on
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -332,21 +401,21 @@ def getIslandsIds(session):
     islands_ids : list
         a list containing the IDs of the users islands
     """
-    (cities_ids, cities) = getIdsOfCities(session)
+    (cities_ids, cities) = await getIdsOfCities(session)
     islands_ids = set()
     for city_id in cities_ids:
-        html = session.get(city_url + city_id)
+        html = await session.get(city_url + city_id)
         city = getCity(html)
         island_id = city["islandId"]
         islands_ids.add(island_id)
     return list(islands_ids)
 
 
-def getShipCapacity(session):
+async def getShipCapacity(session):
     """Gets the ship capacity
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -354,7 +423,7 @@ def getShipCapacity(session):
     capacity : int
         an integer representing the ship capacity of the user's current city
     """
-    html = session.get('view=merchantNavy')
+    html = await session.get('view=merchantNavy')
     data = re.search(r'ajax.Responder, (\[\[[\S\s]*?\]\])\)\;', html).group(1)
     data = json.loads(data, strict=False)
 
@@ -365,11 +434,11 @@ def getShipCapacity(session):
 
 
 
-def ignoreCities(session, msg=None):
+async def ignoreCities(session, msg=None):
     """Prompts the user to select cities which should be ignored
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -377,11 +446,11 @@ def ignoreCities(session, msg=None):
     (cities_ids) : list
         a list containing IDs of cities that were not ignored
     """
-    (cities_ids, cities) = getIdsOfCities(session)
+    (cities_ids, cities) = await getIdsOfCities(session)
     choice = None
     ignored_cities = []
     while True:
-        banner()
+        banner(session)
         if msg is not None: print(f"{msg}")
         displayed_string = (
             f'(currently ignoring: {", ".join(ignored_cities)})'

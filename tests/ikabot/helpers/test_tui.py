@@ -1,0 +1,959 @@
+#! /usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import asyncio
+import io
+import os
+import subprocess
+import sys
+import threading
+import time
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from ikabot import config
+from ikabot.client import AsyncExecutorClient, AsyncProxySession, SyncProxySession
+from ikabot.executor.protocol import normalize_account_key
+from ikabot.executor.server import ExecutorServer
+from ikabot.helpers import gui, pedirInfo
+from ikabot.helpers.decorators import _TASK_REGISTRY, configurator, task
+from ikabot.helpers.sessionStorage import init_storage
+from ikabot.helpers.tui import enter_async, is_interactive_tty, read_async, run_tui
+from ikabot.helpers.tui.app import IkabotTUI, MENU_CATEGORIES, TUIDashboardState
+from ikabot.helpers.tui.prompts import (
+    prompt_choice_async,
+    prompt_confirm_async,
+    prompt_multi_choice_async,
+)
+from ikabot.helpers.varios import wait
+
+
+def _make_city_html(cities_json_inner):
+    return f"relatedCityData: JSON.parse('{cities_json_inner},\\\"additionalInfo\":{{}}')"
+
+
+def _mock_http_response(body, status_code=200, url="https://s1-en.ikariam.gameforge.com/index.php?"):
+    return httpx.Response(
+        status_code=status_code,
+        content=body.encode("utf-8") if isinstance(body, str) else body,
+        request=httpx.Request("GET", url),
+    )
+
+
+async def _wait_until(predicate, timeout=3.0, interval=0.02):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return bool(predicate())
+
+
+# ---------------------------------------------------------------------------
+# 1. is_interactive_tty() & non-TTY prompts.py fallback
+# ---------------------------------------------------------------------------
+
+class _FakeStream(io.StringIO):
+    def __init__(self, tty: bool):
+        super().__init__()
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+
+def test_is_interactive_tty_checks(monkeypatch):
+    monkeypatch.setattr(config, "has_params", False)
+    monkeypatch.setattr(config, "predetermined_input", [])
+
+    # Both TTY -> True
+    monkeypatch.setattr(sys, "stdin", _FakeStream(True))
+    monkeypatch.setattr(sys, "stdout", _FakeStream(True))
+    assert is_interactive_tty() is True
+
+    # Piped stdin -> False
+    monkeypatch.setattr(sys, "stdin", _FakeStream(False))
+    monkeypatch.setattr(sys, "stdout", _FakeStream(True))
+    assert is_interactive_tty() is False
+
+    # Piped stdout -> False
+    monkeypatch.setattr(sys, "stdin", _FakeStream(True))
+    monkeypatch.setattr(sys, "stdout", _FakeStream(False))
+    assert is_interactive_tty() is False
+
+    # has_params=True -> False even when TTY
+    monkeypatch.setattr(sys, "stdin", _FakeStream(True))
+    monkeypatch.setattr(sys, "stdout", _FakeStream(True))
+    monkeypatch.setattr(config, "has_params", True)
+    assert is_interactive_tty() is False
+
+    # predetermined_input non-empty -> False even when TTY
+    monkeypatch.setattr(config, "has_params", False)
+    monkeypatch.setattr(config, "predetermined_input", ["1"])
+    assert is_interactive_tty() is False
+
+
+def test_non_tty_prompts_fallback_without_prompt_toolkit(monkeypatch):
+    monkeypatch.setattr(config, "has_params", False)
+    monkeypatch.setattr(config, "predetermined_input", [])
+    monkeypatch.setattr(sys, "stdin", _FakeStream(False))
+    monkeypatch.setattr(sys, "stdout", _FakeStream(False))
+
+    answers = iter(["bad", "2", "1,3", "y", ""])
+    monkeypatch.setattr("builtins.input", lambda _msg="": next(answers))
+
+    # Block any accidental prompt_toolkit PromptSession / Application creation
+    with patch("prompt_toolkit.PromptSession", side_effect=AssertionError("Must not init prompt_toolkit on non-TTY")):
+        async def _run():
+            val = await read_async(min=1, max=3, digit=True, msg="pick: ")
+            assert val == 2
+
+            picked = await prompt_multi_choice_async(
+                "Pick worlds",
+                [("w1", "World 1"), ("w2", "World 2"), ("w3", "World 3")],
+            )
+            assert picked == ["w1", "w3"]
+
+            confirmed = await prompt_confirm_async("Continue?", default=False)
+            assert confirmed is True
+
+            await enter_async()
+
+        asyncio.run(_run())
+
+
+def test_read_async_consumes_predetermined_input_and_handles_eof(monkeypatch):
+    monkeypatch.setattr(config, "has_params", False)
+    monkeypatch.setattr(config, "predetermined_input", [7])
+    monkeypatch.setattr(sys, "stdin", _FakeStream(False))
+    monkeypatch.setattr(sys, "stdout", _FakeStream(False))
+
+    async def _run():
+        assert await read_async(min=1, max=10, digit=True) == 7
+        with patch("builtins.input", side_effect=EOFError):
+            assert await read_async(default="fallback") == "fallback"
+            assert await read_async(empty=True) == ""
+            assert await read_async(digit=True) is None
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 2. Multi-account cache isolation in pedirInfo.py
+# ---------------------------------------------------------------------------
+
+def test_pedirinfo_multi_account_city_cache_isolation(capsys):
+    pedirInfo.clear_city_cache()
+
+    async def _run():
+        html_a = _make_city_html(
+            '{\\"city_101\\":{\\"id\\":\\"101\\",\\"name\\":\\"Athens\\",\\"coords\\":\\"[10:10]\\",\\"tradegood\\":\\"1\\",\\"relationship\\":\\"ownCity\\"}'
+        )
+        html_b = _make_city_html(
+            '{\\"city_202\\":{\\"id\\":\\"202\\",\\"name\\":\\"Sparta\\",\\"coords\\":\\"[20:20]\\",\\"tradegood\\":\\"2\\",\\"relationship\\":\\"ownCity\\"},'
+            '\\"city_203\\":{\\"id\\":\\"203\\",\\"name\\":\\"Corinth\\",\\"coords\\":\\"[20:21]\\",\\"tradegood\\":\\"3\\",\\"relationship\\":\\"ownCity\\"}'
+        )
+
+        sess_a = MagicMock(
+            mail="Alice@Example.com",
+            username="Alice",
+            mundo="1",
+            servidor="en",
+            padre=True,
+        )
+        sess_a.get = AsyncMock(return_value=html_a)
+
+        sess_b = MagicMock(
+            mail="bob@example.com",
+            username="Bob",
+            mundo="2",
+            servidor="de",
+            padre=True,
+        )
+        sess_b.get = AsyncMock(return_value=html_b)
+
+        # First fetch for A and B
+        ids_a, cities_a = await pedirInfo.getIdsOfCities(sess_a)
+        ids_b, cities_b = await pedirInfo.getIdsOfCities(sess_b)
+        assert ids_a == ["101"]
+        assert cities_a["101"]["name"] == "Athens"
+        assert ids_b == ["202", "203"]
+        assert cities_b["202"]["name"] == "Sparta"
+        assert sess_a.get.await_count == 1
+        assert sess_b.get.await_count == 1
+
+        # Mutating caller's dict must not corrupt cache
+        del cities_a["101"]
+
+        # Switching back to A (even with lowercase email) hits A's cache without leaking B
+        sess_a_lower = MagicMock(
+            mail="alice@example.com",
+            username="Alice",
+            mundo="1",
+            servidor="en",
+            padre=True,
+        )
+        sess_a_lower.get = AsyncMock(side_effect=AssertionError("Should have hit Account A cache!"))
+        ids_a2, cities_a2 = await pedirInfo.getIdsOfCities(sess_a_lower)
+        assert ids_a2 == ["101"]
+        assert cities_a2["101"]["name"] == "Athens"
+
+        # chooseCity renders separate menus per account (never leaks menu_cities!)
+        with patch.object(pedirInfo, "read", return_value=1), patch.object(
+            pedirInfo, "getCity", side_effect=lambda h: {"html": h}
+        ):
+            await pedirInfo.chooseCity(sess_a)
+            out_a = capsys.readouterr().out
+            assert "Athens" in out_a
+            assert "Sparta" not in out_a
+
+            await pedirInfo.chooseCity(sess_b)
+            out_b = capsys.readouterr().out
+            assert "Sparta" in out_b
+            assert "Corinth" in out_b
+            assert "Athens" not in out_b
+
+            # Switch back to A again
+            await pedirInfo.chooseCity(sess_a)
+            out_a_again = capsys.readouterr().out
+            assert "Athens" in out_a_again
+            assert "Sparta" not in out_a_again
+
+        # Clearing only Account A preserves Account B's cache
+        b_calls_before = sess_b.get.await_count
+        a_calls_before = sess_a.get.await_count
+        pedirInfo.clear_city_cache(sess_a)
+        ids_b2, _ = await pedirInfo.getIdsOfCities(sess_b)
+        assert ids_b2 == ["202", "203"]
+        assert sess_b.get.await_count == b_calls_before  # Still cached for B!
+
+        # Account A re-fetches cleanly
+        await pedirInfo.getIdsOfCities(sess_a)
+        assert sess_a.get.await_count == a_calls_before + 1
+
+        # Legacy external reset: pedirInfo.ids_cache = None forces refresh
+        pedirInfo.ids_cache = None
+        await pedirInfo.getIdsOfCities(sess_b)
+        assert sess_b.get.await_count == b_calls_before + 1
+
+    try:
+        asyncio.run(_run())
+    finally:
+        pedirInfo.clear_city_cache()
+
+
+# ---------------------------------------------------------------------------
+# 3. Per-session banner & proxy derivation in gui.py
+# ---------------------------------------------------------------------------
+
+def test_gui_per_session_banner_and_proxy_isolation(monkeypatch, capsys):
+    monkeypatch.setattr(gui, "clear", lambda: None)
+    monkeypatch.setattr(config, "infoUser", "Server:en, World:Alpha, Player:LegacyAlice")
+    monkeypatch.setattr(
+        config,
+        "update_msg",
+        "[+] ikabot version 9.9.9 is available\nusing proxy: socks5://127.0.0.1:9050\n",
+    )
+    gui.set_active_session(None)
+
+    sess_a = MagicMock(servidor="en", word="Alpha", mundo="1", username="Alice")
+    sess_a._proxy_info = {"set": True, "conf": {"https": "socks5://127.0.0.1:9050"}}
+
+    sess_b = MagicMock(servidor="de", word="Beta", mundo="2", username="Bob")
+    sess_b._proxy_info = {"set": False, "conf": {}}
+
+    try:
+        # Banner for Account A shows A's info & A's proxy
+        gui.banner(sess_a)
+        out_a = capsys.readouterr().out
+        assert "Server:en, World:Alpha, Player:Alice" in out_a
+        assert "using proxy: socks5://127.0.0.1:9050" in out_a
+        assert "[+] ikabot version 9.9.9 is available" in out_a
+
+        # Banner for Account B shows B's info, NO proxy leak from A or config.update_msg
+        gui.banner(sess_b)
+        out_b = capsys.readouterr().out
+        assert "Server:de, World:Beta, Player:Bob" in out_b
+        assert "Alice" not in out_b
+        assert "socks5://127.0.0.1:9050" not in out_b
+        assert "[+] ikabot version 9.9.9 is available" in out_b
+
+        # Active session binding makes zero-arg banner() isolate Account B too
+        gui.set_active_session(sess_b)
+        gui.banner()
+        out_b2 = capsys.readouterr().out
+        assert "Server:de, World:Beta, Player:Bob" in out_b2
+        assert "socks5://127.0.0.1:9050" not in out_b2
+
+        # Clearing active session restores legacy config.infoUser / config.update_msg fallback
+        gui.set_active_session(None)
+        gui.banner()
+        out_legacy = capsys.readouterr().out
+        assert "LegacyAlice" in out_legacy
+        assert "socks5://127.0.0.1:9050" in out_legacy
+    finally:
+        gui.set_active_session(None)
+
+
+# ---------------------------------------------------------------------------
+# 4. Live Multi-Account TUI against real in-process ExecutorServer
+# ---------------------------------------------------------------------------
+
+def test_tui_multi_account_token_saved_switch_detach_and_live_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    started_flag = threading.Event()
+
+    @task("_test_tui_live_worker")
+    async def live_worker(session, tag):
+        session.setStatus(f"working-{tag}")
+        started_flag.set()
+        await wait(60)
+
+    async def _fake_validate_lobby(token, **_kwargs):
+        if token == "tok-multi":
+            me = {"id": 42, "email": "multi@example.com"}
+            accounts = [
+                {
+                    "id": 1001,
+                    "name": "Alice",
+                    "blocked": False,
+                    "accountGroup": "en_1",
+                    "server": {"number": 1, "language": "en"},
+                    "lastLogin": 1700000000,
+                },
+                {
+                    "id": 1002,
+                    "name": "AliceTwo",
+                    "blocked": False,
+                    "accountGroup": "de_2",
+                    "server": {"number": 2, "language": "de"},
+                    "lastLogin": 1700000001,
+                },
+            ]
+            servers = [
+                {"accountGroup": "en_1", "name": "Alpha", "language": "en"},
+                {"accountGroup": "de_2", "name": "Beta", "language": "de"},
+            ]
+            return me, accounts, servers
+        raise ValueError("Invalid token")
+
+    async def _fake_from_saved(cls, mail=None, world=None, server=None, player=None, account_id=None):
+        mundo = "1" if (str(world or "").startswith("s1") or player == "Alice") else "2"
+        srv = server or ("en" if mundo == "1" else "de")
+        word = "Alpha" if mundo == "1" else "Beta"
+        uname = player or ("Alice" if mundo == "1" else "AliceTwo")
+        return await cls.from_cookies(
+            mail=mail or "multi@example.com",
+            username=uname,
+            mundo=mundo,
+            servidor=srv,
+            cookies={"ikariam": f"ck-{mundo}", "PHPSESSID": f"php-{mundo}"},
+            word=word,
+            verify=False,
+        )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+
+        tui1 = IkabotTUI(
+            data_dir=tmp_path,
+            host=server.host,
+            port=server.port,
+            authkey=server.authkey,
+            auto_start=False,
+        )
+        tui2 = IkabotTUI(
+            data_dir=tmp_path,
+            host=server.host,
+            port=server.port,
+            authkey=server.authkey,
+            auto_start=False,
+        )
+        try:
+            await tui1.connect()
+            await tui2.connect()
+            assert tui1.state.executor_pid == os.getpid()
+
+            # Add two worlds from one lobby via gf-token-production
+            with patch("ikabot.executor.sessions.validate_lobby_token", side_effect=_fake_validate_lobby), patch(
+                "ikabot.executor.sessions.Session.from_saved",
+                classmethod(_fake_from_saved),
+            ):
+                attached = await tui1.add_account_with_token(
+                    "gf-token-production=tok-multi",
+                    selected_indices=[0, 1],
+                    allow_cookie_fallback=False,
+                )
+                assert len(attached) == 2
+
+                # Saved accounts flow lists the persisted lobby and re-attaches cleanly
+                saved_attached = await tui2.add_account_from_saved(
+                    email="multi@example.com",
+                    selected_indices=[1],
+                    allow_cookie_fallback=False,
+                )
+                assert len(saved_attached) == 1
+
+            ak_a = normalize_account_key(attached[0]["account_key"])
+            ak_b = normalize_account_key(attached[1]["account_key"])
+
+            # Both TUIs see both attached accounts via live session_attached events
+            assert await _wait_until(lambda: ak_a in tui2.state.sessions and ak_b in tui2.state.sessions)
+            tui1.select_account(ak_a)
+            tui2.select_account(ak_b)
+            assert "Alice @ s1-en (Alpha)" in tui1.state.format_status_bar()
+            assert "AliceTwo @ s2-de (Beta)" in tui2.state.format_status_bar()
+
+            # Start tasks on Account A and Account B
+            r_a = await tui1.client.start_task(
+                task="_test_tui_live_worker", config={"tag": "A"}, account_key=ak_a
+            )
+            r_b = await tui2.client.start_task(
+                task="_test_tui_live_worker", config={"tag": "B"}, account_key=ak_b
+            )
+            tid_a, tid_b = r_a["task_id"], r_b["task_id"]
+
+            # Live push events update both TUIs' task tables automatically
+            assert await _wait_until(
+                lambda: tui1.state.tasks.get(tid_a, {}).get("status") == "working-A"
+                and tui1.state.tasks.get(tid_b, {}).get("status") == "working-B"
+                and tui2.state.tasks.get(tid_a, {}).get("status") == "working-A"
+            )
+
+            # View mode toggle: Current Account vs All Accounts
+            assert tui1.state.view_mode == "current"
+            assert [t["task_id"] for t in tui1.state.visible_tasks()] == [tid_a]
+            table_cur = tui1.state.format_tasks_table()
+            assert "working-A" in table_cur
+            assert "working-B" not in table_cur
+
+            assert tui1.toggle_view_mode() == "all"
+            assert [t["task_id"] for t in tui1.state.visible_tasks()] == [tid_a, tid_b]
+            table_all = tui1.state.format_tasks_table()
+            assert "working-A" in table_all
+            assert "working-B" in table_all
+            assert "Account" in table_all
+
+            # Instant account switch updates status bar with zero re-login
+            assert tui1.select_account(ak_b) is True
+            assert "AliceTwo @ s2-de" in tui1.state.format_status_bar()
+
+            # Detach Account B (stopping its tasks) -> Account A stays alive!
+            det = await tui1.detach_account(ak_b, stop_tasks=True)
+            assert det["detached"] is True
+            assert tid_b in det["stopped_tasks"]
+            assert await _wait_until(lambda: ak_b not in tui2.state.sessions)
+            assert ak_a in tui1.state.sessions
+            assert tui1.state.tasks[tid_a]["state"] == "running"
+
+            # Exiting tui1 NEVER stops the Executor or Account A's running task
+            await tui1.close()
+            ping = await tui2.client.ping()
+            assert ping["task_count"] == 1
+            assert ping["session_count"] == 1
+        finally:
+            await tui1.close()
+            await tui2.close()
+            await server.stop()
+            _TASK_REGISTRY.pop("_test_tui_live_worker", None)
+
+    asyncio.run(_run())
+
+
+def test_tui_session_expired_banner_and_cookie_reauth(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        tui = IkabotTUI(
+            data_dir=tmp_path,
+            host=server.host,
+            port=server.port,
+            authkey=server.authkey,
+            auto_start=False,
+        )
+        try:
+            await tui.connect()
+            s_a = await tui.client.attach_session(
+                email="a@example.com",
+                world="s1-en",
+                player="Alice",
+                word="Alpha",
+                cookies={"ikariam": "old-a", "PHPSESSID": "php-a"},
+            )
+            s_b = await tui.client.attach_session(
+                email="b@example.com",
+                world="s2-de",
+                player="Bob",
+                word="Beta",
+                cookies={"ikariam": "old-b", "PHPSESSID": "php-b"},
+            )
+            ak_a = normalize_account_key(s_a["account_key"])
+            ak_b = normalize_account_key(s_b["account_key"])
+            await tui.refresh()
+            tui.select_account(ak_a)
+            assert tui.state.format_expired_banner() is None
+
+            # Expire Account A only
+            await server.session_manager.handle_session_expired(ak_a, "rotated_by_browser")
+            assert await _wait_until(lambda: tui.state.format_expired_banner() is not None)
+            banner_txt = tui.state.format_expired_banner()
+            assert "SESSION EXPIRED" in banner_txt
+            assert "Alice" in banner_txt
+            assert "rotated_by_browser" in banner_txt
+            # Account B remains completely active
+            assert tui.state.sessions[ak_b]["state"] == "active"
+
+            # Re-authenticate Account A via cookie import RPC
+            ok_html = "<html><body>city view OK</body></html>"
+            with patch.object(
+                httpx.AsyncClient,
+                "get",
+                new_callable=AsyncMock,
+                return_value=_mock_http_response(ok_html),
+            ):
+                reauthed = await tui.reauth_account(ak_a, mode="cookie", cookie="new-valid-cookie")
+            assert reauthed is True
+            assert await _wait_until(lambda: tui.state.format_expired_banner() is None)
+            assert tui.state.sessions[ak_a]["state"] == "active"
+        finally:
+            await tui.close()
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_tui_configurator_host_and_blocking_detach_and_cancel(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    seen_proxy = {}
+    blocking_started = threading.Event()
+
+    @configurator
+    def _test_nonblocking_cfg(session, event, stdin_fd, predetermined_input):
+        seen_proxy["is_sync_proxy"] = isinstance(session, SyncProxySession)
+        seen_proxy["data"] = session.getSessionData()
+        return {"session": session, "label": "from-cfg"}
+
+    @task("_test_nonblocking_cfg")
+    async def _test_nonblocking_task(session, label):
+        session.setStatus(f"nb-{label}")
+        await wait(60)
+
+    @configurator(blocking=True)
+    def _test_blocking_cfg(session, event, stdin_fd, predetermined_input):
+        return {"session": session, "mode": "slow"}
+
+    @task("_test_blocking_cfg")
+    async def _test_blocking_task(session, mode):
+        session.setStatus(f"blocking-{mode}")
+        blocking_started.set()
+        await wait(60)
+
+    @configurator
+    async def _test_async_cfg(session, event, stdin_fd, predetermined_input):
+        seen_proxy["is_async_proxy"] = isinstance(session, AsyncProxySession)
+        seen_proxy["async_data"] = await session.getSessionData()
+        return {"session": session, "label": "from-async-cfg"}
+
+    @task("_test_async_cfg")
+    async def _test_async_cfg_task(session, label):
+        session.setStatus(f"acfg-{label}")
+        await wait(60)
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        tui = IkabotTUI(
+            data_dir=tmp_path,
+            host=server.host,
+            port=server.port,
+            authkey=server.authkey,
+            auto_start=False,
+        )
+        try:
+            await tui.connect()
+            s = await tui.client.attach_session(
+                email="cfg@example.com",
+                world="s1-en",
+                player="ConfiguratorUser",
+                word="Alpha",
+                cookies={"ikariam": "ck-cfg", "PHPSESSID": "php-cfg"},
+            )
+            ak = normalize_account_key(s["account_key"])
+            await tui.refresh()
+            tui.select_account(ak)
+
+            # 1) Non-blocking configurator receives SyncProxySession, strips 'session', submits start_task
+            res = await tui.run_configurator(_test_nonblocking_cfg)
+            assert res is not None
+            assert seen_proxy["is_sync_proxy"] is True
+            assert isinstance(seen_proxy["data"], dict)
+            nb_tid = res["task_id"]
+            assert await _wait_until(
+                lambda: tui.state.tasks.get(nb_tid, {}).get("status") == "nb-from-cfg"
+            )
+
+            # 1b) Async configurator receives AsyncProxySession natively
+            res_acfg = await tui.run_configurator(_test_async_cfg)
+            assert res_acfg is not None
+            assert seen_proxy["is_async_proxy"] is True
+            assert isinstance(seen_proxy["async_data"], dict)
+            acfg_tid = res_acfg["task_id"]
+            assert await _wait_until(
+                lambda: tui.state.tasks.get(acfg_tid, {}).get("status") == "acfg-from-async-cfg"
+            )
+
+            # 2) Blocking configurator + DETACH: leaves task running in Executor!
+            blocking_started.clear()
+            detach_ev = asyncio.Event()
+
+            async def _trigger_detach():
+                await _wait_until(lambda: blocking_started.is_set(), timeout=2.0)
+                detach_ev.set()
+
+            async def _watch_detach(started):
+                trigger = asyncio.create_task(_trigger_detach())
+                try:
+                    outcome = await tui.watch_blocking_task(
+                        started["task_id"], started["task"], detach_event=detach_ev
+                    )
+                    assert outcome == "detached"
+                finally:
+                    await trigger
+
+            res_blk1 = await tui.run_configurator(_test_blocking_cfg, on_blocking=_watch_detach)
+            blk1_tid = res_blk1["task_id"]
+            # Task must STILL be running inside the Executor after detaching!
+            snap1 = (await tui.client.get_task(blk1_tid))["task"]
+            assert snap1["state"] == "running"
+
+            # 3) Blocking configurator + CANCEL: calls stop_task and cancels task in Executor!
+            blocking_started.clear()
+            cancel_ev = asyncio.Event()
+
+            async def _trigger_cancel():
+                await _wait_until(lambda: blocking_started.is_set(), timeout=2.0)
+                cancel_ev.set()
+
+            async def _watch_cancel(started):
+                trigger = asyncio.create_task(_trigger_cancel())
+                try:
+                    outcome = await tui.watch_blocking_task(
+                        started["task_id"], started["task"], cancel_event=cancel_ev
+                    )
+                    assert outcome == "cancelled"
+                finally:
+                    await trigger
+
+            res_blk2 = await tui.run_configurator(_test_blocking_cfg, on_blocking=_watch_cancel)
+            blk2_tid = res_blk2["task_id"]
+            snap2 = (await tui.client.get_task(blk2_tid))["task"]
+            assert snap2["state"] == "cancelled"
+        finally:
+            await tui.close()
+            await server.stop()
+            _TASK_REGISTRY.pop("_test_nonblocking_cfg", None)
+            _TASK_REGISTRY.pop("_test_blocking_cfg", None)
+            _TASK_REGISTRY.pop("_test_async_cfg", None)
+
+    asyncio.run(_run())
+
+
+def test_dashboard_prompt_toolkit_app_keybindings_and_menu_coverage():
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    # Ensure all 24 menu categories are defined
+    assert [c["id"] for c in MENU_CATEGORIES] == list(range(1, 25))
+
+    tui = IkabotTUI(auto_start=False)
+    tui.state.executor_pid = 12345
+    tui.state.apply_sessions(
+        [
+            {
+                "account_key": ["a@example.com", "Alice", "1", "en"],
+                "email": "a@example.com",
+                "username": "Alice",
+                "mundo": "1",
+                "servidor": "en",
+                "word": "Alpha",
+                "host": "s1-en.ikariam.gameforge.com",
+                "state": "active",
+                "proxy": {"set": False, "conf": {}},
+                "task_count": 0,
+            }
+        ]
+    )
+
+    async def _run():
+        with create_pipe_input() as pipe_in:
+            app = tui.build_dashboard_app(input=pipe_in, output=DummyOutput())
+            pipe_in.send_text("vq")
+            result = await app.run_async()
+            assert tui.state.view_mode == "all"
+            assert result == ("quit", None)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 5. command_line.py routing & non-TTY CI smoke test
+# ---------------------------------------------------------------------------
+
+def test_command_line_routes_cli_and_interactive_tty(monkeypatch):
+    from ikabot import command_line
+
+    # CLI routing via frozen ikabot.cli interface
+    mock_cli = MagicMock()
+    mock_cli.is_cli_invocation.return_value = True
+    mock_cli.run_cli.return_value = 0
+    monkeypatch.setitem(sys.modules, "ikabot.cli", mock_cli)
+    monkeypatch.setattr(sys, "argv", ["ikabot", "executor", "status"])
+    with pytest.raises(SystemExit) as exc_info:
+        command_line.main()
+    assert exc_info.value.code == 0
+    mock_cli.is_cli_invocation.assert_called_once_with(["ikabot", "executor", "status"])
+    mock_cli.run_cli.assert_called_once_with(["executor", "status"])
+
+    # Interactive TTY routes to run_tui()
+    called = {}
+    monkeypatch.setattr(sys, "argv", ["ikabot"])
+    monkeypatch.setattr(command_line, "init", lambda: None)
+    monkeypatch.setattr(command_line, "is_interactive_tty", lambda: True)
+    with patch("ikabot.helpers.tui.run_tui", side_effect=lambda: called.setdefault("tui", True)):
+        command_line.start()
+    assert called.get("tui") is True
+
+
+def test_non_tty_ci_smoke_pipe_preserves_blackbox_message_without_prompt_toolkit(tmp_path):
+    """Exact CI pitfall check (.github/workflows/test_and_run.yml:48):
+    piping '\\n\\n\\n' into python -m ikabot must NOT initialize prompt_toolkit
+    and must reach 'Obtaining new blackbox token, please wait...'.
+    """
+    env = os.environ.copy()
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env["IKABOT_EXECUTOR_DIR"] = str(tmp_path)
+
+    script = (
+        "import getpass, runpy, sys, ikabot.web.session as sess_mod\n"
+        "getpass.getpass = lambda prompt='Password: ', stream=None: input(prompt)\n"
+        "sess_mod.getNewBlackBoxToken = lambda _s: (_ for _ in ()).throw(RuntimeError('stop-after-banner'))\n"
+        "sys.argv = ['ikabot']\n"
+        "try:\n"
+        "    runpy.run_module('ikabot', run_name='__main__', alter_sys=True)\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "assert 'prompt_toolkit' not in sys.modules, 'prompt_toolkit MUST NOT load on non-TTY stdin!'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        input="\n\n\n\n\n",
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=20,
+    )
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    assert "Obtaining new blackbox token, please wait..." in combined, combined
+    assert "prompt_toolkit MUST NOT load" not in combined, combined
+    assert proc.returncode == 0, combined
+
+
+def test_tui_email_password_2fa_flow_and_attach(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    mauth_calls = []
+
+    async def _fake_get(self, url, **_kwargs):
+        if "configuration.js" in str(url):
+            return _mock_http_response('"gameEnvironmentId":"env1","platformGameId":"pg1"', 200, str(url))
+        return _mock_http_response("ok", 200, str(url))
+
+    async def _fake_post(self, url, json=None, **_kwargs):
+        if "mauth/sessions" in str(url):
+            mauth_calls.append(dict(json or {}))
+            if "otpCode" not in (json or {}):
+                return _mock_http_response('{"error":"OTP_REQUIRED"}', 409, str(url))
+            return _mock_http_response('{"token":"gf-tok-from-2fa"}', 200, str(url))
+        return _mock_http_response("ok", 200, str(url))
+
+    async def _fake_validate_lobby(token, **_kwargs):
+        assert token == "gf-tok-from-2fa"
+        return (
+            {"id": 99, "email": "otpuser@example.com"},
+            [
+                {
+                    "id": 500,
+                    "name": "OtpHero",
+                    "blocked": False,
+                    "accountGroup": "en_5",
+                    "server": {"number": 5, "language": "en"},
+                    "lastLogin": 1700000000,
+                }
+            ],
+            [{"accountGroup": "en_5", "name": "Epsilon", "language": "en"}],
+        )
+
+    async def _fake_from_saved(cls, mail=None, world=None, server=None, player=None, account_id=None):
+        return await cls.from_cookies(
+            mail=mail or "otpuser@example.com",
+            username=player or "OtpHero",
+            mundo="5",
+            servidor=server or "en",
+            cookies={"ikariam": "ck-otp", "PHPSESSID": "php-otp"},
+            word="Epsilon",
+            verify=False,
+        )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        tui = IkabotTUI(
+            data_dir=tmp_path,
+            host=server.host,
+            port=server.port,
+            authkey=server.authkey,
+            auto_start=False,
+        )
+        try:
+            await tui.connect()
+            with patch(
+                "ikabot.web.session.getNewBlackBoxToken",
+                new_callable=AsyncMock,
+                return_value="tra:AbC12345",
+            ), patch.object(httpx.AsyncClient, "get", _fake_get), patch.object(
+                httpx.AsyncClient, "post", _fake_post
+            ), patch(
+                "ikabot.helpers.tui.app.prompt_text_async",
+                new_callable=AsyncMock,
+                return_value="123456",
+            ), patch(
+                "ikabot.executor.sessions.validate_lobby_token", side_effect=_fake_validate_lobby
+            ), patch(
+                "ikabot.executor.sessions.Session.from_saved", classmethod(_fake_from_saved)
+            ):
+                attached = await tui.add_account_with_credentials(
+                    email="otpuser@example.com",
+                    password="secret-password",
+                    selected_indices=[0],
+                    allow_cookie_fallback=False,
+                )
+            assert len(mauth_calls) == 2
+            assert mauth_calls[1]["otpCode"] == "123456"
+            assert len(attached) == 1
+            assert attached[0]["username"] == "OtpHero"
+            assert tui.state.active_account_key == ("otpuser@example.com", "OtpHero", "5", "en")
+        finally:
+            await tui.close()
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_watch_blocking_task_auto_closes_when_finished_during_app_startup():
+    """Regression #18: if a blocking task finishes between the initial get_task
+    snapshot and prompt_toolkit Application entering running state, the monitor
+    must NOT die on 'Application is not running' and must auto-close cleanly.
+    """
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    tui = IkabotTUI(auto_start=False)
+    fake_client = MagicMock()
+    tid = 77
+
+    async def _fake_get_task(task_id):
+        # Immediately after initial snapshot returns "running", mutate state to "finished"
+        # BEFORE progress_app.run_async() enters running state!
+        def _mark_done_early():
+            tui.state.tasks[tid] = {
+                "task_id": tid,
+                "action": "fast_blocking",
+                "state": "finished",
+                "status": "done",
+            }
+            for w in list(tui._task_waiters.get(tid, [])):
+                w.set()
+
+        asyncio.get_running_loop().call_soon(_mark_done_early)
+        return {
+            "task": {
+                "task_id": tid,
+                "action": "fast_blocking",
+                "state": "running",
+                "status": "almost done",
+            }
+        }
+
+    fake_client.get_task = _fake_get_task
+    fake_client.stop_task = AsyncMock(return_value={"stopped": [tid]})
+    tui.client = fake_client
+
+    async def _run():
+        with create_pipe_input() as pipe_in:
+            outcome = await asyncio.wait_for(
+                tui.watch_blocking_task(
+                    tid,
+                    "fast_blocking",
+                    input=pipe_in,
+                    output=DummyOutput(),
+                ),
+                timeout=3.0,
+            )
+            assert outcome == "finished"
+
+    asyncio.run(_run())
+
+
+def test_dashboard_state_all_push_events():
+    st = TUIDashboardState()
+    ak = ["u@example.com", "Hero", "1", "en"]
+    st.apply_event(
+        {
+            "event": "session_attached",
+            "data": {
+                "account_key": ak,
+                "email": "u@example.com",
+                "username": "Hero",
+                "mundo": "1",
+                "servidor": "en",
+                "word": "Alpha",
+                "host": "s1-en.ikariam.gameforge.com",
+                "state": "active",
+                "proxy": {"set": True, "conf": {"https": "http://127.0.0.1:8080"}},
+                "task_count": 0,
+            },
+        }
+    )
+    assert "http://127.0.0.1:8080" in st.format_status_bar()
+    st.apply_event(
+        {
+            "event": "task_started",
+            "data": {"task_id": 7, "pid": 7, "action": "alertAttacks", "account_key": ak, "status": "started", "date": time.time()},
+        }
+    )
+    assert st.running_task_count() == 1
+    st.apply_event({"event": "task_status_changed", "data": {"task_id": 7, "status": "watching"}})
+    assert st.tasks[7]["status"] == "watching"
+    st.apply_event({"event": "task_info_changed", "data": {"task_id": 7, "info": "details"}})
+    assert st.tasks[7]["info"] == "details"
+    st.apply_event({"event": "task_failed", "data": {"task_id": 7, "error": "boom", "status": "failed: boom"}})
+    assert st.tasks[7]["state"] == "failed"
+    assert st.running_task_count() == 0
+    st.apply_event({"event": "executor_stopping", "data": {"executor_pid": 99}})
+    assert st.executor_stopping is True

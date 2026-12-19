@@ -44,15 +44,34 @@ Usage
         ...
 """
 
+import asyncio
 import functools
+import inspect
 import json
 import os
 import sys
 import traceback
 
 import ikabot.config as config
+from ikabot.executor.context import TaskCancelled, is_cancelled
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
+
+
+class _NullEvent:
+    """No-op Event stand-in passed to @configurator functions during direct TUI invocation."""
+
+    def set(self):
+        pass
+
+    def clear(self):
+        pass
+
+    def is_set(self):
+        return False
+
+    def wait(self, timeout=None):
+        return True
 
 # ---------------------------------------------------------------------------
 # Task registry
@@ -73,12 +92,38 @@ def _save_task_config(session, result):
         pass
 
 
-def _send_error(session, info, exc_text):
-    """Best-effort error notification via Telegram/Discord bot."""
+async def _send_error_coro(session, info, exc_text):
     try:
         from ikabot.helpers.botComm import sendToBot
+
         msg = "Error in:\n{}\nCause:\n{}".format(info, exc_text)
-        sendToBot(session, msg)
+        res = sendToBot(session, msg)
+        if inspect.isawaitable(res):
+            await res
+    except Exception:
+        pass
+
+
+def _send_error(session, info, exc_text):
+    """Best-effort error notification via Telegram/Discord bot (works from both
+    async coroutines and sync worker threads).
+    """
+    try:
+        asyncio.get_running_loop()
+        return _send_error_coro(session, info, exc_text)
+    except RuntimeError:
+        pass
+
+    try:
+        target_session = getattr(session, "_async_session", session)
+        loop = getattr(session, "_loop", None)
+        if loop is not None and not loop.is_closed():
+            fut = asyncio.run_coroutine_threadsafe(
+                _send_error_coro(target_session, info, exc_text), loop
+            )
+            fut.result(timeout=15.0)
+        else:
+            asyncio.run(_send_error_coro(target_session, info, exc_text))
     except Exception:
         pass
 
@@ -114,21 +159,47 @@ def task(configurator_name, prepare=None):
     """
 
     def decorator(func):
-        @functools.wraps(func)
-        def wrapper(*args, **kwargs):
-            # Determine session: first positional arg, or keyword 'session'
-            session = kwargs.get("session") or (args[0] if args else None)
-            try:
-                return func(*args, **kwargs)
-            except Exception:
-                _send_error(session, func.__name__, traceback.format_exc())
-                raise
-            finally:
-                if session is not None and hasattr(session, "logout"):
-                    try:
-                        session.logout()
-                    except Exception:
-                        pass
+        if inspect.iscoroutinefunction(func):
+            @functools.wraps(func)
+            async def wrapper(*args, **kwargs):
+                session = kwargs.get("session") or (args[0] if args else None)
+                try:
+                    return await func(*args, **kwargs)
+                except (asyncio.CancelledError, TaskCancelled):
+                    raise
+                except Exception as exc:
+                    if not is_cancelled() and type(exc).__name__ != "SessionExpiredError":
+                        res = _send_error(session, func.__name__, traceback.format_exc())
+                        if inspect.isawaitable(res):
+                            await res
+                    raise
+                finally:
+                    if session is not None and hasattr(session, "logout"):
+                        try:
+                            res = session.logout()
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception:
+                            pass
+        else:
+            @functools.wraps(func)
+            def wrapper(*args, **kwargs):
+                # Determine session: first positional arg, or keyword 'session'
+                session = kwargs.get("session") or (args[0] if args else None)
+                try:
+                    return func(*args, **kwargs)
+                except (asyncio.CancelledError, TaskCancelled):
+                    raise
+                except Exception as exc:
+                    if not is_cancelled() and type(exc).__name__ != "SessionExpiredError":
+                        _send_error(session, func.__name__, traceback.format_exc())
+                    raise
+                finally:
+                    if session is not None and hasattr(session, "logout"):
+                        try:
+                            session.logout()
+                        except Exception:
+                            pass
 
         # Register in the global task registry
         _TASK_REGISTRY[configurator_name] = wrapper
@@ -167,69 +238,130 @@ def configurator(_func=None, *, blocking=False):
       names exactly.  The dict **must** include ``"session"`` so the task
       has access to the game session.
 
-    The decorator handles:
-    * ``sys.stdin = os.fdopen(stdin_fd)``
-    * ``config.predetermined_input = predetermined_input``
-    * ``set_child_mode(session)`` + ``event.set()`` handoff (unless blocking)
-    * ``event.set()`` for config-only modules
-    * ``KeyboardInterrupt`` handling
+    When invoked directly with ``event=None`` (e.g. from the TUI configurator
+    host), the decorator runs ``func`` and returns the resulting config dict
+    (or ``None``) directly without launching the ``@task`` locally.
     """
 
     def decorator(func):
-        @functools.wraps(func)
-        def wrapper(session, event, stdin_fd, predetermined_input):
-            # Set up stdin and predetermined input for the child process
-            try:
-                if stdin_fd is not None:
-                    # closefd=False: a nested @configurator call (e.g. a custom
-                    # module loaded via loadCustomModule) reuses this same
-                    # stdin_fd and reopens it too. Closing the fd when this
-                    # wrapper's stdin object is replaced/garbage-collected
-                    # would break the outer process's terminal input.
-                    sys.stdin = os.fdopen(stdin_fd, closefd=False)
-            except Exception:
-                pass
-            config.predetermined_input = predetermined_input
+        if inspect.iscoroutinefunction(func):
+            @functools.wraps(func)
+            async def wrapper(session, event=None, stdin_fd=None, predetermined_input=None):
+                if predetermined_input is None:
+                    predetermined_input = []
+                if event is None:
+                    config.predetermined_input = predetermined_input
+                    try:
+                        return await func(session, _NullEvent(), stdin_fd, predetermined_input)
+                    except KeyboardInterrupt:
+                        return None
 
-            try:
-                result = func(session, event, stdin_fd, predetermined_input)
-            except KeyboardInterrupt:
-                event.set()
-                return
-            except Exception:
-                event.set()
-                raise
-
-            if result is None:
-                # Config-only module — signal completion and exit
-                event.set()
-                return
-
-            # Config + task module — look up the registered task
-            task_func = _TASK_REGISTRY.get(func.__name__)
-            if task_func is None:
-                # No @task registered for this configurator — treat as
-                # config-only (this is a programming error, but fail safe)
-                event.set()
-                return
-
-            _save_task_config(session, result)
-
-            if blocking:
-                # Blocking mode: run the task, THEN release the CLI
                 try:
-                    task_func(**result)
-                finally:
+                    if stdin_fd is not None:
+                        sys.stdin = os.fdopen(stdin_fd, closefd=False)
+                except Exception:
+                    pass
+                config.predetermined_input = predetermined_input
+
+                try:
+                    result = await func(session, event, stdin_fd, predetermined_input)
+                except KeyboardInterrupt:
                     event.set()
-            else:
-                # Normal mode: release the CLI, then run the task in background
-                set_child_mode(session)
-                event.set()
-                task_func(**result)
+                    return
+                except Exception:
+                    event.set()
+                    raise
+
+                if result is None:
+                    event.set()
+                    return
+
+                task_func = _TASK_REGISTRY.get(func.__name__)
+                if task_func is None:
+                    event.set()
+                    return
+
+                _save_task_config(session, result)
+
+                if blocking:
+                    try:
+                        res = task_func(**result)
+                        if inspect.isawaitable(res):
+                            await res
+                    finally:
+                        event.set()
+                else:
+                    set_child_mode(session)
+                    event.set()
+                    res = task_func(**result)
+                    if inspect.isawaitable(res):
+                        await res
+        else:
+            @functools.wraps(func)
+            def wrapper(session, event=None, stdin_fd=None, predetermined_input=None):
+                if predetermined_input is None:
+                    predetermined_input = []
+                if event is None:
+                    # Direct TUI / Executor invocation: return config dict (or None) directly.
+                    config.predetermined_input = predetermined_input
+                    try:
+                        return func(session, _NullEvent(), stdin_fd, predetermined_input)
+                    except KeyboardInterrupt:
+                        return None
+
+                # Set up stdin and predetermined input for the child process
+                try:
+                    if stdin_fd is not None:
+                        # closefd=False: a nested @configurator call (e.g. a custom
+                        # module loaded via loadCustomModule) reuses this same
+                        # stdin_fd and reopens it too. Closing the fd when this
+                        # wrapper's stdin object is replaced/garbage-collected
+                        # would break the outer process's terminal input.
+                        sys.stdin = os.fdopen(stdin_fd, closefd=False)
+                except Exception:
+                    pass
+                config.predetermined_input = predetermined_input
+
+                try:
+                    result = func(session, event, stdin_fd, predetermined_input)
+                except KeyboardInterrupt:
+                    event.set()
+                    return
+                except Exception:
+                    event.set()
+                    raise
+
+                if result is None:
+                    # Config-only module — signal completion and exit
+                    event.set()
+                    return
+
+                # Config + task module — look up the registered task
+                task_func = _TASK_REGISTRY.get(func.__name__)
+                if task_func is None:
+                    # No @task registered for this configurator — treat as
+                    # config-only (this is a programming error, but fail safe)
+                    event.set()
+                    return
+
+                _save_task_config(session, result)
+
+                if blocking:
+                    # Blocking mode: run the task, THEN release the CLI
+                    try:
+                        task_func(**result)
+                    finally:
+                        event.set()
+                else:
+                    # Normal mode: release the CLI, then run the task in background
+                    set_child_mode(session)
+                    event.set()
+                    task_func(**result)
 
         # Preserve metadata for introspection
         wrapper._is_configurator = True
         wrapper._blocking = blocking
+        wrapper._task_name = func.__name__
         return wrapper
 
     # Support both @configurator and @configurator(blocking=True) syntax

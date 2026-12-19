@@ -3,6 +3,7 @@
 
 import json
 import re
+import time
 import traceback
 import unicodedata
 
@@ -103,7 +104,7 @@ def find_temple_position(city):
     return None
 
 
-def get_temple_info(session, city):
+async def get_temple_info(session, city):
     """
     Parameters
     ----------
@@ -124,7 +125,7 @@ def get_temple_info(session, city):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    data = session.post(params=params)
+    data = await session.post(params=params)
     data = json.loads(data, strict=False)
     html = data[1][1][1]
     match = re.search(r'<div id="wonderLevelDisplay"[^>]*>\s*(\d+)\s*</div>', html)
@@ -155,7 +156,7 @@ _CITY_TEMPLE_CACHE = {}
 _ISLAND_CACHE = {}
 
 
-def obtainMiraclesAvailable(session):
+async def obtainMiraclesAvailable(session):
     """
     Parameters
     ----------
@@ -165,9 +166,10 @@ def obtainMiraclesAvailable(session):
     -------
     islands: list[dict]
     """
-    ids, cities = getIdsOfCities(session)
+    ids, cities = await getIdsOfCities(session)
     islands = {}
     world_key = (
+        getattr(session, "mail", None),
         getattr(session, "mundo", None),
         getattr(session, "servidor", None),
         getattr(session, "username", None),
@@ -179,7 +181,7 @@ def obtainMiraclesAvailable(session):
         temple_city = _CITY_TEMPLE_CACHE.get(city_cache_key)
 
         if temple_city is None:
-            html = session.get(city_url + str(city_info["id"]))
+            html = await session.get(city_url + str(city_info["id"]))
             city = getCity(html)
             pos = find_temple_position(city)
             if pos is None:
@@ -191,7 +193,7 @@ def obtainMiraclesAvailable(session):
         island_cache_key = (world_key, island_id)
         cached_island = _ISLAND_CACHE.get(island_cache_key)
         if cached_island is None:
-            html = session.get(island_url + island_id)
+            html = await session.get(island_url + island_id)
             cached_island = getIsland(html)
             _ISLAND_CACHE[island_cache_key] = cached_island
 
@@ -201,7 +203,7 @@ def obtainMiraclesAvailable(session):
             target_island["activable"] = False
             islands[island_id] = target_island
 
-        temple_info = get_temple_info(session, temple_city)
+        temple_info = await get_temple_info(session, temple_city)
 
         # wonder level belongs to the island, not the temple; keep the highest
         # instance of this wonder type across all islands (preferring a ready one on ties)
@@ -240,7 +242,7 @@ def obtainMiraclesAvailable(session):
     return [island for island in islands.values() if island["activable"]]
 
 
-def activateMiracleHttpCall(session, island):
+async def activateMiracleHttpCall(session, island):
     """
     Parameters
     ----------
@@ -262,7 +264,7 @@ def activateMiracleHttpCall(session, island):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    response = session.post(params=params)
+    response = await session.post(params=params)
     return json.loads(response, strict=False)
 
 
@@ -306,7 +308,7 @@ def chooseIsland(islands):
     return sorted_islands[index - 1]
 
 
-def wait_for_miracle(session, island):
+async def wait_for_miracle(session, island):
     """
     Parameters
     ----------
@@ -323,7 +325,7 @@ def wait_for_miracle(session, island):
             "actionRequest": actionRequest,
             "ajax": "1",
         }
-        temple_response = session.post(params=params)
+        temple_response = await session.post(params=params)
         temple_response = json.loads(temple_response, strict=False)
         temple_response = temple_response[2][1]
 
@@ -349,11 +351,11 @@ def wait_for_miracle(session, island):
         msg = "I wait {:d} seconds to activate the miracle {}".format(
             wait_time, island["wonderName"]
         )
-        sendToBotDebug(session, msg, debugON_activateMiracle)
-        wait(wait_time + 5)
+        await sendToBotDebug(session, msg, debugON_activateMiracle)
+        await wait(wait_time + 5)
 
 
-def refresh_best_city(session, island):
+async def refresh_best_city(session, island):
     """
     Re-reads the live level of the selected wonder (it can drop after the
     task started) and switches `island` to the highest-level instance of its
@@ -364,12 +366,12 @@ def refresh_best_city(session, island):
     session : ikabot.web.session.Session
     island : dict
     """
-    current = get_temple_info(session, island["ciudad"])
+    current = await get_temple_info(session, island["ciudad"])
     island["wonderActivationLevel"] = current["level"]
     if current["level"] >= MAX_WONDER_ACTIVATION_LEVEL:
         return
 
-    candidates = obtainMiraclesAvailable(session)
+    candidates = await obtainMiraclesAvailable(session)
     best = next((isl for isl in candidates if isl["wonder"] == island["wonder"]), None)
 
     if best is None or best["ciudad"]["id"] == island["ciudad"]["id"]:
@@ -382,7 +384,7 @@ def refresh_best_city(session, island):
         best["ciudad"]["name"],
         best["wonderActivationLevel"],
     )
-    sendToBotDebug(session, msg, debugON_activateMiracle)
+    await sendToBotDebug(session, msg, debugON_activateMiracle)
 
     island["ciudad"] = best["ciudad"]
     island["wonderActivationLevel"] = best["wonderActivationLevel"]
@@ -414,7 +416,7 @@ def wonder_type(value):
     )
 
 
-def find_wonder(session, wonder):
+async def find_wonder(session, wonder):
     """The best island (highest wonder level) of this wonder type among the islands
     where the user has a temple, as returned by obtainMiraclesAvailable
     Parameters
@@ -427,7 +429,7 @@ def find_wonder(session, wonder):
     -------
     island : dict
     """
-    islands = obtainMiraclesAvailable(session)
+    islands = await obtainMiraclesAvailable(session)
     island = next((isl for isl in islands if str(isl["wonder"]) == wonder), None)
     if island is None:
         yours = ", ".join(
@@ -444,7 +446,7 @@ def find_wonder(session, wonder):
     return island
 
 
-def prepare_activateMiracle(session, wonder=None, iterations=1, island=None):
+async def prepare_activateMiracle(session, wonder=None, iterations=1, island=None):
     """Checks the config of an activateMiracle task started from the CLI
     Parameters
     ----------
@@ -468,12 +470,12 @@ def prepare_activateMiracle(session, wonder=None, iterations=1, island=None):
         )
     wonder = wonder_type(wonder)
     iterations = asInt(iterations, "iterations", minimum=1)
-    find_wonder(session, wonder)
+    await find_wonder(session, wonder)
     return {"wonder": wonder, "iterations": iterations}
 
 
 @task("activateMiracle", prepare=prepare_activateMiracle)
-def do_it(session, wonder=None, iterations=1, island=None):
+async def do_it(session, wonder=None, iterations=1, island=None):
     """
     Parameters
     ----------
@@ -487,11 +489,11 @@ def do_it(session, wonder=None, iterations=1, island=None):
     if wonder is None:
         wonder = island["wonder"]
     try:
-        island = find_wonder(session, wonder_type(wonder))
+        island = await find_wonder(session, wonder_type(wonder))
     except ValueError as e:
         msg = "The miracle was not activated: {}".format(e)
         session.setStatus(msg)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
         return
 
     info ="\nI activate the miracle {} {:d} times\n".format(
@@ -502,17 +504,17 @@ def do_it(session, wonder=None, iterations=1, island=None):
     session.setStatus(f"Waiting to activate {island['wonderName']}...")
     for i in range(iterations):
 
-        wait_for_miracle(session, island)
-        refresh_best_city(session, island)
-        wait_for_miracle(session, island)
+        await wait_for_miracle(session, island)
+        await refresh_best_city(session, island)
+        await wait_for_miracle(session, island)
 
-        response = activateMiracleHttpCall(session, island)
+        response = await activateMiracleHttpCall(session, island)
 
         if response[1][1][0] == "error":
             msg = "The miracle {} could not be activated.".format(
                 island["wonderName"]
             )
-            sendToBot(session, msg)
+            await sendToBot(session, msg)
             return
         iterations_left -= 1
         session.setStatus(
@@ -521,11 +523,11 @@ def do_it(session, wonder=None, iterations=1, island=None):
         msg = "Miracle {} (level {}, {}) successfully activated".format(
             island["wonderName"], island["wonderActivationLevel"], island["ciudad"]["name"]
         )
-        sendToBotDebug(session, msg, debugON_activateMiracle)
+        await sendToBotDebug(session, msg, debugON_activateMiracle)
 
 
 @configurator
-def activateMiracle(session, event, stdin_fd, predetermined_input):
+async def activateMiracle(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -536,7 +538,7 @@ def activateMiracle(session, event, stdin_fd, predetermined_input):
     """
     banner()
 
-    islands = obtainMiraclesAvailable(session)
+    islands = await obtainMiraclesAvailable(session)
     if islands == []:
         print("There are no miracles available.")
         enter()
@@ -553,7 +555,7 @@ def activateMiracle(session, event, stdin_fd, predetermined_input):
         if activate_miracle_input.lower() == "n":
             return None
 
-        miracle_activation_result = activateMiracleHttpCall(session, island)
+        miracle_activation_result = await activateMiracleHttpCall(session, island)
 
         if miracle_activation_result[1][1][0] == "error":
             print(

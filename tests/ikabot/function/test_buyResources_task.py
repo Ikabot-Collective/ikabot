@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.buyResources import buy, do_it, next_purchase, prepare_buyResources, price_cap
 
@@ -47,18 +47,18 @@ class TestNextPurchase(unittest.TestCase):
         self.assertEqual(price_cap(offers, 6000), 30)
 
 
-@patch("ikabot.function.buyResources.getGold", return_value=(1000000, 0))
-@patch("ikabot.function.buyResources.live_offers", return_value=[offer(20, 400), offer(25, 5000), offer(40, 9000)])
-@patch("ikabot.function.buyResources.market_city", return_value=dict(MARKET))
-@patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
-class TestPrepareBuyResources(unittest.TestCase):
-    def test_valid_config(self, *_):
-        config = prepare_buyResources(MagicMock(), city_id=111, resource="Marble", amount="3000", max_price=25)
+@patch("ikabot.function.buyResources.getGold", new_callable=AsyncMock, return_value=(1000000, 0))
+@patch("ikabot.function.buyResources.live_offers", new_callable=AsyncMock, return_value=[offer(20, 400), offer(25, 5000), offer(40, 9000)])
+@patch("ikabot.function.buyResources.market_city", new_callable=AsyncMock, return_value=dict(MARKET))
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestPrepareBuyResources(unittest.IsolatedAsyncioTestCase):
+    async def test_valid_config(self, *_):
+        config = await prepare_buyResources(MagicMock(), city_id=111, resource="Marble", amount="3000", max_price=25)
         self.assertEqual(config, {"city_id": "111", "resource": "marble", "amount": 3000, "max_price": 25,
                                   "seller_player": None, "seller_city": None})
-        self.assertEqual(prepare_buyResources(MagicMock(), city_id=111, resource=2, amount=100)["resource"], "marble")
+        self.assertEqual((await prepare_buyResources(MagicMock(), city_id=111, resource=2, amount=100))["resource"], "marble")
 
-    def test_rejects_what_cannot_be_bought(self, *_):
+    async def test_rejects_what_cannot_be_bought(self, *_):
         bad = [
             (dict(resource="gold"), "resource must be wood, wine, marble, crystal, sulfur"),
             (dict(city_id=999), "city_id 999 is not one of your cities"),
@@ -73,68 +73,68 @@ class TestPrepareBuyResources(unittest.TestCase):
             config = dict(dict(city_id=111, resource="marble", amount=3000), **change)
             with self.subTest(error):
                 with self.assertRaisesRegex(ValueError, error):
-                    prepare_buyResources(MagicMock(), **config)
+                    await prepare_buyResources(MagicMock(), **config)
 
-    def test_rejects_a_purchase_the_gold_does_not_pay(self, _ids, _market, _offers, mock_gold):
+    async def test_rejects_a_purchase_the_gold_does_not_pay(self, _ids, _market, _offers, mock_gold):
         mock_gold.return_value = (8000 + 2600 * 25 - 1, 0)
         with self.assertRaisesRegex(ValueError, "buying 3.000 marble costs 73.000 gold and you have 72.999"):
-            prepare_buyResources(MagicMock(), city_id=111, resource="marble", amount=3000)
+            await prepare_buyResources(MagicMock(), city_id=111, resource="marble", amount=3000)
 
-    def test_a_config_saved_by_an_older_menu_keeps_the_prices_it_showed(self, *_):
+    async def test_a_config_saved_by_an_older_menu_keeps_the_prices_it_showed(self, *_):
         saved = {"city": {"id": "111", "name": "Alpha", "position": []}, "offers": [offer(20, 400), offer(25, 5000)], "amount_to_buy": 1000}
-        config = prepare_buyResources(MagicMock(), **json.loads(json.dumps(saved)))
+        config = await prepare_buyResources(MagicMock(), **json.loads(json.dumps(saved)))
         self.assertEqual((config["resource"], config["amount"], config["max_price"]), ("marble", 1000, 25))
 
 
-class TestBuy(unittest.TestCase):
-    def test_nothing_is_bought_when_the_seller_raised_the_price(self):
+class TestBuy(unittest.IsolatedAsyncioTestCase):
+    async def test_nothing_is_bought_when_the_seller_raised_the_price(self):
         session = MagicMock()
-        session.post.return_value = json.dumps([[], [None, [None, '"tradegood2Price" value="31"']]])
-        price, problem = buy(session, MARKET, offer(25, 1000), 500, 10, 500, max_price=30)
+        session.post = AsyncMock(return_value=json.dumps([[], [None, [None, '"tradegood2Price" value="31"']]]))
+        price, problem = await buy(session, MARKET, offer(25, 1000), 500, 10, 500, max_price=30)
         self.assertIsNone(price)
         self.assertIn("now costs 31 gold, above max_price 30", problem)
         # only the offer's page was read: the purchase was not sent
         self.assertEqual(session.post.call_count, 1)
 
-    def test_the_game_rejecting_the_purchase_is_reported(self):
+    async def test_the_game_rejecting_the_purchase_is_reported(self):
         session = MagicMock()
-        session.post.side_effect = [
+        session.post = AsyncMock(side_effect=[
             json.dumps([[], [None, [None, '"tradegood2Price" value="25"']]]),
             json.dumps([["provideFeedback", [{"location": 1, "type": 11, "text": "Not enough gold"}]]]),
-        ]
-        self.assertEqual(buy(session, MARKET, offer(25, 1000), 500, 10, 500, max_price=30),
+        ])
+        self.assertEqual(await buy(session, MARKET, offer(25, 1000), 500, 10, 500, max_price=30),
                          (None, "the game did not take the purchase: Not enough gold"))
 
 
-@patch("ikabot.function.buyResources.sendToBot")
+@patch("ikabot.function.buyResources.sendToBot", new_callable=AsyncMock)
 @patch("ikabot.function.buyResources.setInfoSignal")
-@patch("ikabot.function.buyResources.getShipCapacity", return_value=(500, 1000))
-@patch("ikabot.function.buyResources.waitForArrival", return_value=20)
-@patch("ikabot.function.buyResources.getGold", return_value=(1000000, 0))
-@patch("ikabot.function.buyResources.market_city", side_effect=lambda session, city_id: dict(MARKET))
-class TestBuyTask(unittest.TestCase):
-    def test_ends_when_the_offers_run_out(self, *_):
+@patch("ikabot.function.buyResources.getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000))
+@patch("ikabot.function.buyResources.waitForArrival", new_callable=AsyncMock, return_value=20)
+@patch("ikabot.function.buyResources.getGold", new_callable=AsyncMock, return_value=(1000000, 0))
+@patch("ikabot.function.buyResources.market_city", new_callable=AsyncMock, side_effect=lambda session, city_id: dict(MARKET))
+class TestBuyTask(unittest.IsolatedAsyncioTestCase):
+    async def test_ends_when_the_offers_run_out(self, *_):
         # it used to go round the sold-out offers forever
         bought = []
 
-        def buy_offer(session, market, chosen, amount, *args):
+        async def buy_offer(session, market, chosen, amount, *args):
             bought.append(amount)
             return chosen["precio"], None
 
         session = MagicMock()
         offers = [[offer(20, 400)], []]
-        with patch("ikabot.function.buyResources.live_offers", side_effect=lambda *a: offers.pop(0)), \
+        with patch("ikabot.function.buyResources.live_offers", new_callable=AsyncMock, side_effect=lambda *a: offers.pop(0)), \
                 patch("ikabot.function.buyResources.buy", side_effect=buy_offer):
-            do_it.__wrapped__(session, city_id="111", resource="marble", amount=3000, max_price=25)
+            await do_it.__wrapped__(session, city_id="111", resource="marble", amount=3000, max_price=25)
         self.assertEqual(bought, [400])
 
-    def test_buys_only_what_fits_in_the_warehouse(self, _market, _gold, _wait, _cap, _info, mock_bot):
+    async def test_buys_only_what_fits_in_the_warehouse(self, _market, _gold, _wait, _cap, _info, mock_bot):
         tight_market = dict(MARKET, freeSpaceForResources=[500] * 5)
         session = MagicMock()
-        with patch("ikabot.function.buyResources.market_city", return_value=tight_market), \
-                patch("ikabot.function.buyResources.live_offers", return_value=[offer(20, 5000)]), \
-                patch("ikabot.function.buyResources.buy", return_value=(20, None)) as mock_buy:
-            do_it.__wrapped__(session, city_id="111", resource="marble", amount=3000, max_price=25)
+        with patch("ikabot.function.buyResources.market_city", new_callable=AsyncMock, return_value=tight_market), \
+                patch("ikabot.function.buyResources.live_offers", new_callable=AsyncMock, return_value=[offer(20, 5000)]), \
+                patch("ikabot.function.buyResources.buy", new_callable=AsyncMock, return_value=(20, None)) as mock_buy:
+            await do_it.__wrapped__(session, city_id="111", resource="marble", amount=3000, max_price=25)
         # 3,000 asked, the warehouse has room for 500: one purchase of 500, and the user is told
         self.assertEqual([c.args[3] for c in mock_buy.call_args_list], [500])
         mock_bot.assert_called_once()

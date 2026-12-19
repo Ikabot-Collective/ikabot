@@ -1,11 +1,12 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.helpers.taskConfig import (
     asBool,
     asId,
     asInt,
     findBuildingPosition,
+    getCityById,
     requireNotifications,
     requireOwnCity,
 )
@@ -17,7 +18,7 @@ OWN_CITIES = (
 )
 
 
-class TestCityHelpers(unittest.TestCase):
+class TestCityHelpers(unittest.IsolatedAsyncioTestCase):
     def test_find_building_position(self):
         city = {"position": [
             {"position": 0, "building": "townHall"},
@@ -27,6 +28,15 @@ class TestCityHelpers(unittest.TestCase):
         ]}
         self.assertEqual(findBuildingPosition(city, "academy"), 4)
         self.assertIsNone(findBuildingPosition(city, "barracks"))
+
+    @patch("ikabot.helpers.taskConfig.getCity", return_value={"id": "111", "name": "Alpha"})
+    async def test_get_city_by_id_is_async(self, mock_get_city):
+        session = MagicMock()
+        session.get = AsyncMock(return_value="<html>city</html>")
+        city = await getCityById(session, 111)
+        self.assertEqual(city, {"id": "111", "name": "Alpha"})
+        session.get.assert_awaited_once()
+        mock_get_city.assert_called_once_with("<html>city</html>")
 
 
 class TestValueChecks(unittest.TestCase):
@@ -63,14 +73,17 @@ class TestValueChecks(unittest.TestCase):
                 asBool(bad, "fights")
 
 
-@patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN_CITIES)
-class TestRequireOwnCity(unittest.TestCase):
-    def test_an_own_city_is_returned_as_text(self, _mock_ids):
-        self.assertEqual(requireOwnCity(MagicMock(), 222, "wineCityId"), "222")
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
+class TestRequireOwnCity(unittest.IsolatedAsyncioTestCase):
+    async def test_an_own_city_is_returned_as_text(self, _mock_ids):
+        self.assertEqual(await requireOwnCity(MagicMock(), 222, "wineCityId"), "222")
 
-    def test_another_city_lists_the_own_ones(self, _mock_ids):
-        with self.assertRaisesRegex(ValueError, r"wineCityId 999 is not one of your cities\. Your cities: 111 \(Alpha\)"):
-            requireOwnCity(MagicMock(), "999", "wineCityId")
+    async def test_another_city_lists_the_own_ones(self, _mock_ids):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"wineCityId 999 is not one of your cities\. Your cities: 111 \(Alpha\)",
+        ):
+            await requireOwnCity(MagicMock(), "999", "wineCityId")
 
 
 class TestRequireNotifications(unittest.TestCase):

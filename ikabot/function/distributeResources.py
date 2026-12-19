@@ -21,7 +21,7 @@ from ikabot.function.sendResources import RESOURCE_KEYS
 MODES = ("even", "producers")
 
 
-def plan_routes(session, resource_type, mode, cities_ids):
+async def plan_routes(session, resource_type, mode, cities_ids):
     """The shipments that distribute a resource among some of the user's cities
     Parameters
     ----------
@@ -38,18 +38,18 @@ def plan_routes(session, resource_type, mode, cities_ids):
     routes : list
         as executeRoutes takes them; ValueError when there is nothing to send
     """
-    _, cities = getIdsOfCities(session)
+    _, cities = await getIdsOfCities(session)
     if mode == "even":
-        routes = distribute_evenly(session, resource_type, cities_ids, cities)
+        routes = await distribute_evenly(session, resource_type, cities_ids, cities)
     else:
-        routes = distribute_unevenly(session, resource_type, cities_ids, cities)
+        routes = await distribute_unevenly(session, resource_type, cities_ids, cities)
     if not routes:
         raise ValueError("there is nothing to distribute: the cities already have about the same {}, or their ports are blockaded".format(
             RESOURCE_KEYS[resource_type]))
     return routes
 
 
-def prepare_distributeResources(session, resource, mode="even", cities_ids=None, useFreighters=False, routes=None):
+async def prepare_distributeResources(session, resource, mode="even", cities_ids=None, useFreighters=False, routes=None):
     """Checks the config of a distributeResources task started from the CLI
     Parameters
     ----------
@@ -84,7 +84,7 @@ def prepare_distributeResources(session, resource, mode="even", cities_ids=None,
     if mode == "producers" and resource_type == 0:
         raise ValueError('every city produces wood: use mode "even"')
 
-    own_ids, cities = getIdsOfCities(session)
+    own_ids, cities = await getIdsOfCities(session)
     if cities_ids is None:
         ids = list(own_ids)
     else:
@@ -92,7 +92,7 @@ def prepare_distributeResources(session, resource, mode="even", cities_ids=None,
             raise ValueError("cities_ids must be a list of city ids, got {!r}".format(cities_ids))
         ids = []
         for i, city_id in enumerate(cities_ids):
-            city_id = requireOwnCity(session, city_id, "cities_ids[{}]".format(i))
+            city_id = await requireOwnCity(session, city_id, "cities_ids[{}]".format(i))
             if city_id not in ids:
                 ids.append(city_id)
     if len(ids) < 2:
@@ -104,7 +104,7 @@ def prepare_distributeResources(session, resource, mode="even", cities_ids=None,
         if len(producers) == len(ids):
             raise ValueError("every city produces {}: there is nowhere to send it".format(name))
 
-    plan_routes(session, resource_type, mode, ids)
+    await plan_routes(session, resource_type, mode, ids)
     return {
         "resource": name,
         "mode": mode,
@@ -114,7 +114,7 @@ def prepare_distributeResources(session, resource, mode="even", cities_ids=None,
 
 
 @task("distributeResources", prepare=prepare_distributeResources)
-def do_it(session, resource, mode="even", cities_ids=None, useFreighters=False, routes=None):
+async def do_it(session, resource, mode="even", cities_ids=None, useFreighters=False, routes=None):
     """
     Parameters
     ----------
@@ -132,26 +132,26 @@ def do_it(session, resource, mode="even", cities_ids=None, useFreighters=False, 
     if routes is not None:
         # started by an older menu: resource is 0 to 4 and the shipments are ready
         setInfoSignal(session, "\nDistribute {}\n".format(materials_names[resource]))
-        executeRoutes(session, routes, useFreighters)
+        await executeRoutes(session, routes, useFreighters)
         return
 
     resource_type = RESOURCE_KEYS.index(resource)
     setInfoSignal(session, "\nDistribute {}\n".format(materials_names[resource_type]))
-    ids = cities_ids if cities_ids is not None else getIdsOfCities(session)[0]
+    ids = cities_ids if cities_ids is not None else (await getIdsOfCities(session))[0]
     # the amounts are those of now, not those of when the task was saved
     try:
-        routes = plan_routes(session, resource_type, mode, [str(i) for i in ids])
+        routes = await plan_routes(session, resource_type, mode, [str(i) for i in ids])
     except ValueError as e:
         msg = "Distribute {}: {}".format(resource, e)
         session.setStatus(msg)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
         return
-    executeRoutes(session, routes, useFreighters)
+    await executeRoutes(session, routes, useFreighters)
     session.setStatus("Distributed {} in {} shipments @{}".format(resource, len(routes), getDateTime()))
 
 
 @configurator
-def distributeResources(session, event, stdin_fd, predetermined_input):
+async def distributeResources(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -191,11 +191,11 @@ def distributeResources(session, event, stdin_fd, predetermined_input):
             type_distribution = read(min=1, max=2)
             evenly = type_distribution == 2
         distribution_msg = 'Select the cities to participate in the distribution:'
-        cities_ids, cities = ignoreCities(session, msg=distribution_msg)
+        cities_ids, cities = await ignoreCities(session, msg=distribution_msg)
 
         mode = "even" if evenly else "producers"
         try:
-            routes = plan_routes(session, resource, mode, cities_ids)
+            routes = await plan_routes(session, resource, mode, cities_ids)
         except ValueError as e:
             print("\n{}.".format(str(e).capitalize()))
             enter()
@@ -231,7 +231,7 @@ def distributeResources(session, event, stdin_fd, predetermined_input):
     }
 
 
-def distribute_evenly(session, resource_type, cities_ids, cities):
+async def distribute_evenly(session, resource_type, cities_ids, cities):
     """
     Parameters
     ----------
@@ -245,7 +245,7 @@ def distribute_evenly(session, resource_type, cities_ids, cities):
     allCities = {}
     for cityID in cities_ids:
 
-        html = session.get(
+        html = await session.get(
             city_url + cityID
         )  # load html from the get request for that particular city
         city = getCity(html)  # convert the html to a city object
@@ -361,7 +361,7 @@ def distribute_evenly(session, resource_type, cities_ids, cities):
     return routes
 
 
-def distribute_unevenly(session, resource_type, cities_ids, cities):
+async def distribute_unevenly(session, resource_type, cities_ids, cities):
     """
     Parameters
     ----------
@@ -376,7 +376,7 @@ def distribute_unevenly(session, resource_type, cities_ids, cities):
             int(cities[destination_city_id]["tradegood"]) == resource_type
         )
         if is_city_mining_this_resource:
-            html = session.get(city_url + destination_city_id)
+            html = await session.get(city_url + destination_city_id)
             city = getCity(html)
             if resource_type == 1:  # wine
                 city["available_amount_of_resource"] = (
@@ -395,7 +395,7 @@ def distribute_unevenly(session, resource_type, cities_ids, cities):
             ]
             origin_cities[destination_city_id] = city
         else:
-            html = session.get(city_url + destination_city_id)
+            html = await session.get(city_url + destination_city_id)
             city = getCity(html)
             city["free_storage_for_resource"] = city["freeSpaceForResources"][
                 resource_type

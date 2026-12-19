@@ -11,14 +11,14 @@ from ikabot.helpers.decorators import configurator
 
 
 @configurator
-def update(session, event, stdin_fd, predetermined_input):
+async def update(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
+    session : ikabot.web.session.AsyncSession
+    event : Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
     print("To update ikabot run:")
     print("python3 -m pip install --user --upgrade ikabot")

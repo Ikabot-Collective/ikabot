@@ -15,7 +15,7 @@ from ikabot.helpers.varios import addThousandSeparator
 from ikabot.helpers.taskConfig import asInt, getCityById, findBuildingPosition, requireOwnCity
 
 
-def getBuildingInfo(session, city, trainTroops):
+async def getBuildingInfo(session, city, trainTroops):
     """
     Parameters
     ----------
@@ -37,11 +37,11 @@ def getBuildingInfo(session, city, trainTroops):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    data = session.post(params=params)
+    data = await session.post(params=params)
     return json.loads(data, strict=False)
 
 
-def train(session, city, trainings, trainTroops):
+async def train(session, city, trainings, trainTroops):
     """
     Parameters
     ----------
@@ -65,10 +65,10 @@ def train(session, city, trainings, trainTroops):
     }
     for training in trainings:
         payload[training["unit_type_id"]] = training["train"]
-    session.post(params=payload)
+    await session.post(params=payload)
 
 
-def waitForTraining(session, city, trainTroops):
+async def waitForTraining(session, city, trainTroops):
     """
     Parameters
     ----------
@@ -76,16 +76,16 @@ def waitForTraining(session, city, trainTroops):
     city : dict
     trainTroops : bool
     """
-    data = getBuildingInfo(session, city, trainTroops)
+    data = await getBuildingInfo(session, city, trainTroops)
     html = data[1][1][1]
     seconds = re.search(r"\'buildProgress\', (\d+),", html)
     if seconds:
         seconds = seconds.group(1)
         seconds = int(seconds) - data[0][1]["time"]
-        wait(seconds + 5)
+        await wait(seconds + 5)
 
 
-def planTrainings(session, city, trainings, trainTroops):
+async def planTrainings(session, city, trainings, trainTroops):
     """
     Parameters
     ----------
@@ -113,8 +113,8 @@ def planTrainings(session, city, trainings, trainTroops):
             # skip rounds that are already finished (pass 2+) or empty (units unavailable in a replicated city)
             if sum(unit["cantidad"] for unit in training) == 0:
                 continue
-            waitForTraining(session, city, trainTroops)
-            html = session.get(city_url + city["id"])
+            await waitForTraining(session, city, trainTroops)
+            html = await session.get(city_url + city["id"])
             city = getCity(html)
             city["pos"] = buildingPos
 
@@ -159,10 +159,10 @@ def planTrainings(session, city, trainings, trainTroops):
             total = sum([unit["train"] for unit in training])
             if total == 0:
                 msg = "It was not possible to finish the training in {} due to lack of resources.".format(city["name"])
-                sendToBot(session, msg)
+                await sendToBot(session, msg)
                 return False
 
-            train(session, city, training, trainTroops)
+            await train(session, city, training, trainTroops)
 
 
 def generateArmyData(units_info):
@@ -190,7 +190,7 @@ from ikabot.helpers.decorators import configurator, task
 TYPES = {"troops": "barracks", "ships": "shipyard"}
 
 
-def building_units(session, city, troops):
+async def building_units(session, city, troops):
     """The units the barracks (or shipyard) of ``city`` trains, with their costs
     Parameters
     ----------
@@ -203,13 +203,13 @@ def building_units(session, city, troops):
     -------
     units : list[dict]
     """
-    return generateArmyData(getBuildingInfo(session, city, troops)[2][1])
+    return generateArmyData((await getBuildingInfo(session, city, troops))[2][1])
 
 
-def city_with_building(session, city_id, troops):
+async def city_with_building(session, city_id, troops):
     """The city, with its barracks' (or shipyard's) position in ``pos``
     Raises ValueError when it does not have one"""
-    city = getCityById(session, city_id)
+    city = await getCityById(session, city_id)
     pos = findBuildingPosition(city, TYPES["troops" if troops else "ships"])
     if pos is None:
         raise ValueError("{} has no {}".format(city["name"], TYPES["troops" if troops else "ships"]))
@@ -254,7 +254,7 @@ def trainings_for(units, rounds):
     ]
 
 
-def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
+async def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
                       trainTroops=None, replicate=None, countRepeat=None, cityTrainings=None, units=None):
     """Checks the config of a trainArmy task started from the CLI
     Parameters
@@ -292,10 +292,10 @@ def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, r
     troops = type == "troops"
     if city_id is None:
         raise ValueError("city_id is needed: one of your cities with {}".format(TYPES[type]))
-    city_id = requireOwnCity(session, city_id, "city_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
     repeat = asInt(repeat if repeat is not None else 0, "repeat", minimum=0)
-    main = city_with_building(session, city_id, troops)
-    known = building_units(session, main, troops)
+    main = await city_with_building(session, city_id, troops)
+    known = await building_units(session, main, troops)
     if not isinstance(rounds, (list, tuple)) or not rounds:
         raise ValueError('rounds must be a list like [{{"{}": 10}}], got {!r}'.format(known[0]["identifier"] if known else "phalanx", rounds))
     checked = []
@@ -315,16 +315,16 @@ def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, r
         if not isinstance(replicate_to, (list, tuple)):
             raise ValueError("replicate_to must be a list of your city ids or null, got {!r}".format(replicate_to))
         for i, other in enumerate(replicate_to):
-            other = requireOwnCity(session, other, "replicate_to[{}]".format(i))
+            other = await requireOwnCity(session, other, "replicate_to[{}]".format(i))
             # the menu's "all cities" also lists the city itself
             if other != city_id and other not in others:
-                city_with_building(session, other, troops)
+                await city_with_building(session, other, troops)
                 others.append(other)
     return {"city_id": city_id, "type": type, "rounds": checked, "repeat": repeat, "replicate_to": others or None}
 
 
 @task("trainArmy", prepare=prepare_trainArmy)
-def do_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
+async def do_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
                  trainTroops=None, replicate=None, countRepeat=None, cityTrainings=None, units=None):
     """Trains the rounds one after another in city_id and in each city of replicate_to, and
     all of it ``repeat`` more times. Costs and units are read from the building each time
@@ -357,23 +357,23 @@ def do_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replic
     for done in range(passes):
         for cid in cities:
             try:
-                city_now = city_with_building(session, cid, troops)
+                city_now = await city_with_building(session, cid, troops)
             except ValueError as e:
                 problems.append(str(e))
                 continue
             session.setStatus("Training {} in {} ({}/{})".format(type, city_now["name"], done + 1, passes))
-            trainings = trainings_for(building_units(session, city_now, troops), rounds)
-            if not planTrainings(session, city_now, trainings, troops):
+            trainings = trainings_for(await building_units(session, city_now, troops), rounds)
+            if not await planTrainings(session, city_now, trainings, troops):
                 problems.append("{}: not enough resources".format(city_now["name"]))
     msg = "Trained {} in {} @{}".format(type, ", ".join(cities), getDateTime())
     if problems:
         msg = "Trained {} @{}, with problems: {}".format(type, getDateTime(), "; ".join(dict.fromkeys(problems)))
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
     session.setStatus(msg)
 
 
 @configurator
-def trainArmy(session, event, stdin_fd, predetermined_input):
+async def trainArmy(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -393,7 +393,7 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
         print("In what city do you want to train the troops?")
     else:
         print("In what city do you want to train the fleet?")
-    city = chooseCity(session)
+    city = await chooseCity(session)
     banner()
 
     lookfor = "barracks" if trainTroops else "shipyard"
@@ -409,7 +409,7 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
         enter()
         return None
 
-    data = getBuildingInfo(session, city, trainTroops)
+    data = await getBuildingInfo(session, city, trainTroops)
 
     units_info = data[2][1]
     units = generateArmyData(units_info)
@@ -514,7 +514,7 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
     replicate = read(values=["y", "Y", "n", "N", ""])
     cityTrainings = []
     if replicate.lower() == "y":
-        ids, cities = getIdsOfCities(session)
+        ids, cities = await getIdsOfCities(session)
 
         print("(0) Back")
         print("(1) All the wine cities")
@@ -534,7 +534,7 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
         elif selected == 5:
             loop_city = []
             while True:
-                loop_city = chooseCity(session)
+                loop_city = await chooseCity(session)
                 if loop_city["id"] in cityTrainings:
                     print("\nYou have already selected this city!")
                     continue
@@ -546,7 +546,7 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
                 else:
                     break
         elif selected == 6:
-            ids, cities = getIdsOfCities(session)
+            ids, cities = await getIdsOfCities(session)
             for cityId in ids:
                 cityTrainings.append(cityId)
 

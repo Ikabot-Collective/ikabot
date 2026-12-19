@@ -1,14 +1,16 @@
-from ikabot.helpers.decorators import configurator
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
+import asyncio
 import base64
+import inspect
 import sys
 import time
 
-import requests
+import httpx
 
 from ikabot.config import *
 from ikabot.helpers.botComm import *
+from ikabot.helpers.decorators import configurator
 from ikabot.helpers.gui import *
 from ikabot.helpers.pedirInfo import enter, read
 from ikabot.helpers.process import run, updateProcessList
@@ -33,19 +35,30 @@ decaptcha_test_pictures = [
 ]
 
 
+async def _get_session_data_async(session):
+    res = session.getSessionData()
+    return await res if inspect.isawaitable(res) else res
+
+
+async def _set_session_data_async(session, data):
+    res = session.setSessionData(data)
+    if inspect.isawaitable(res):
+        await res
+
+
 @configurator
-def decaptchaConf(session, event, stdin_fd, predetermined_input):
+async def decaptchaConf(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
+    session : ikabot.web.session.AsyncSession
+    event : Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
     banner()
     try:
-        session_data = session.getSessionData()
+        session_data = await _get_session_data_async(session)
 
         if "decaptcha" not in session_data:
             session_data["decaptcha"] = {
@@ -53,7 +66,7 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
                 "endpoint": "default",
                 "relevant_data": {},
             }
-            session.setSessionData(session_data)
+            await _set_session_data_async(session, session_data)
 
         if session_data["decaptcha"]["name"] == "default":
             print("You are currently using the default decaptcha service")
@@ -92,7 +105,7 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
                 "endpoint": "default",
                 "relevant_data": {},
             }
-            session.setSessionData(session_data)
+            await _set_session_data_async(session, session_data)
             print("Default decaptcha service set as decaptcha service!")
             enter()
             event.set()
@@ -117,16 +130,16 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
                 print("Do you want to test this newly-set custom endpoint?(y|n)")
                 test_bool = read(values=["y", "Y", "n", "N"])
                 if test_bool.lower() == "n":
-                    session.setSessionData(session_data)
+                    await _set_session_data_async(session, session_data)
                     event.set()
                     return
                 for test in decaptcha_test_pictures:
-                    if testCustomDecaptcha(
+                    if await testCustomDecaptcha(
                         test["ground_truth"],
                         base64.b64decode(test["picture"]),
                         endpoint,
                     ):
-                        session.setSessionData(session_data)
+                        await _set_session_data_async(session, session_data)
                         print("Custom decaptcha passed at least one test, good enough!")
                         enter()
                         event.set()
@@ -142,11 +155,14 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
         elif action == 3:
             banner()
             apiKey_9kw = read(msg="Enter your 9kw.eu API key : ")
-            response = requests.get(
-                "https://www.9kw.eu/index.cgi?action=usercaptchaguthaben&apikey={}".format(
-                    apiKey_9kw
-                )
-            ).text
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                response = (
+                    await client.get(
+                        "https://www.9kw.eu/index.cgi?action=usercaptchaguthaben&apikey={}".format(
+                            apiKey_9kw
+                        )
+                    )
+                ).text
             if "API key not found" in response:
                 print("{}Failure!{} Wrong API key!".format(bcolors.RED, bcolors.ENDC))
                 enter()
@@ -162,13 +178,13 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
                     )
                 )
                 enter()
-                session.setSessionData(session_data)
+                await _set_session_data_async(session, session_data)
                 event.set()
                 return
 
         elif action == 4:
             banner()
-            if checkTelegramData(session) is False:
+            if await checkTelegramData(session) is False:
                 print("Please first set the Telegram data")
                 enter()
                 event.set()
@@ -180,25 +196,24 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
                 print(
                     "A captcha has been sent to you over Telegram. Please open the picture fully and respond on Telegram"
                 )
-                sendToBot(
+                await sendToBot(
                     session,
                     "Please resolve the captcha",
                     Photo=base64.b64decode(decaptcha_test_pictures[0]["picture"]),
                 )
                 captcha_time = time.time()
                 while True:
-                    response = getUserResponse(session, fullResponse=True)
+                    response = await getUserResponse(session, fullResponse=True)
                     if response == []:
-                        time.sleep(5)
+                        await asyncio.sleep(5)
                         continue
                     response = response[-1]
                     if response["date"] < captcha_time:
-                        time.sleep(5)
+                        await asyncio.sleep(5)
                         continue
                     else:
                         captcha = response["text"]
                         break
-                    time.sleep(5)
                 if (
                     captcha.lower()
                     == decaptcha_test_pictures[0]["ground_truth"].lower()
@@ -209,7 +224,7 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
                         )
                     )
                     enter()
-                    session.setSessionData(session_data)
+                    await _set_session_data_async(session, session_data)
                     event.set()
                     return
                 else:
@@ -223,7 +238,7 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
                     return
             else:
                 print("You will now recieve the piracy captcha over Telegram!")
-                session.setSessionData(session_data)
+                await _set_session_data_async(session, session_data)
                 enter()
                 event.set()
                 return
@@ -232,11 +247,12 @@ def decaptchaConf(session, event, stdin_fd, predetermined_input):
         return
 
 
-def testCustomDecaptcha(ground_truth, picture, address):
+async def testCustomDecaptcha(ground_truth, picture, address):
 
     try:
         files = {"upload_file": picture}
-        captcha = requests.post("{0}".format(address), files=files).text
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            captcha = (await client.post("{0}".format(address), files=files)).text
         if (
             captcha.lower() != ground_truth.lower()
         ):  # Ikariam's captcha is not case-sensitive
