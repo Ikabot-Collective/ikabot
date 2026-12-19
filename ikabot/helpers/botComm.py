@@ -10,6 +10,7 @@ import re
 import sys
 import time
 from requests import get, post as requests_post
+from requests.exceptions import RequestException
 import ikabot.config as config
 from ikabot.config import *
 from ikabot.helpers.gui import *
@@ -195,7 +196,8 @@ def getUserResponse(session, fullResponse=False):
         updates = get(
             "https://api.telegram.org/bot{}/getUpdates".format(
                 telegram_data["botToken"]
-            )
+            ),
+            timeout=30,
         ).text
         updates = json.loads(updates, strict=False)
         if updates["ok"] is False:
@@ -217,6 +219,13 @@ def getUserResponse(session, fullResponse=False):
                 and update["message"]["chat"]["id"] == int(telegram_data["chatId"])
             ]
     except KeyError:
+        return []
+    except RequestException as e:
+        error = str(e).replace(telegram_data["botToken"], "<botToken>")
+        logger.warning(
+            "Could not reach api.telegram.org to read Telegram replies "
+            "(network issue, firewall/antivirus or Telegram blocked?): {}".format(error)
+        )
         return []
 
 
