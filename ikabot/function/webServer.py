@@ -236,6 +236,8 @@ def do_webServer(session, port=None, local_network_ip=None):
         if os.path.isfile(web_cache_file):
             with open(web_cache_file, "rb") as f:
                 web_cache = pickle.load(f)
+            # error pages that older versions stored as images
+            web_cache = {key: data for key, data in web_cache.items() if not data.startswith(b"<")}
         else:
             with open(web_cache_file, "wb") as f:
                 pickle.dump(web_cache, f)
@@ -287,6 +289,10 @@ def do_webServer(session, port=None, local_network_ip=None):
                 headers["Cache-Control"] = "public, max-age=86400"
                 response = Response(image_io, 200, headers)
                 return response
+
+            # an ajax answer shown as a page makes the browser ask for its escaped image addresses, like "\/\/gf3...
+            if path.startswith('"'):
+                return Response(status=404)
 
             is_image = (
                 ".png" in request.url
@@ -347,20 +353,19 @@ def do_webServer(session, port=None, local_network_ip=None):
                 )
 
             if is_image:
-                # cache was missed, add to cache and send response
-                expires = datetime.utcnow() + timedelta(days=1)
-                headers = dict()
-                headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
-                headers["Cache-Control"] = "public, max-age=86400"
-                
+                # cache was missed, send the response and add it to the cache
                 # Get Content-Type from the original server
                 original_content_type = resp.headers.get("Content-Type", 'image/png')
                 
-                response = Response(resp.content, 200, headers)
+                response = Response(resp.content, resp.status_code)
                 response.headers['Content-Type'] = original_content_type
                 
-                # Cached (using unique key)
-                web_cache[cache_key] = resp.content
+                # only images: an error page would be served from the cache as the image from then on
+                if resp.status_code == 200 and not original_content_type.startswith("text/"):
+                    expires = datetime.utcnow() + timedelta(days=1)
+                    response.headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
+                    response.headers["Cache-Control"] = "public, max-age=86400"
+                    web_cache[cache_key] = resp.content
                 return response
 
             modified_content = resp.text
