@@ -661,11 +661,17 @@ def convertCapturePoints(session, piracyCities, convertPerMission):
     piracyCities: a list containing all cities which have a pirate fortress
     """
     html = getPirateFortressHtml(session, piracyCities[0]["id"])
+    if "conversionProgressBar" in html:  # if a conversion is still in progress
+        return
     rta = re.search(r'\\"capturePoints\\":\\"(\d+)\\"', html)
+    if rta is None:
+        return
     capturePoints = int(rta.group(1))
     if convertPerMission == "all":
         convertPerMission = capturePoints
-    if "conversionProgressBar" in html:  # if a conversion is still in progress
+    convertPerMission = int(convertPerMission)
+    # the server denies the conversion when there are fewer points than requested
+    if convertPerMission < 10 or capturePoints < convertPerMission:
         return
     data = {
         "action": "PiracyScreen",
