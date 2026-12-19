@@ -1,7 +1,7 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from ikabot.helpers.logging import getLogger, setLoggedInPlayer
+from ikabot.helpers.logging import PLAYER_ENV_VAR, getLogger, setLoggedInPlayer
 import base64
 import datetime
 import getpass
@@ -2040,6 +2040,9 @@ class Session:
             acc, num, slang, login_lang, wname = matches[0]
             self.account = acc
             self.username = acc["name"]
+            # a menu serving another account keeps its own name; tasks set theirs when they start
+            if not os.environ.get(PLAYER_ENV_VAR):
+                setLoggedInPlayer(self.username)
             self.login_servidor = login_lang
             self.account_group = acc["accountGroup"]
             self.mundo = num
