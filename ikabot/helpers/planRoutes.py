@@ -111,7 +111,11 @@ def executeRoutes(session, routes, useFreighters=False):
         a list of tuples, each of which represent a route. A route is defined like so : (originCity,destinationCity,islandId,wood,wine,marble,crystal,sulfur). originCity and destintionCity should be passed as City objects
     """
     ship_capacity, freighter_capacity = getShipCapacity(session)
-    pending = deque((origin, destination, island, list(toSend)) for (origin, destination, island, *toSend) in routes)
+    pending = deque()
+    for (origin, destination, island, *toSend) in routes:
+        clamped = [max(0, amount) for amount in toSend]
+        if sum(clamped) > 0:
+            pending.append((origin, destination, island, clamped))
     # how many routes in a row could not send anything
     blocked = 0
     while pending:
@@ -130,6 +134,8 @@ def executeRoutes(session, routes, useFreighters=False):
         else:
             storageCapacityInShips = ships_available * freighter_capacity
 
+        html = session.get(city_url + str(origin_city["id"]))
+        origin_city = getCity(html)
         html = session.get(city_url + str(destination_city_id))
         fetched_destination = getCity(html)
         foreign = str(fetched_destination["id"]) != str(destination_city_id)

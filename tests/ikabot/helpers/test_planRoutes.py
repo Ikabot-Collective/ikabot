@@ -96,35 +96,62 @@ class TestSplitCargoBetweenFleets(unittest.TestCase):
 
 
 class TestExecuteRoutes(unittest.TestCase):
-    """A route which can't send anything must not hold back the others"""
+    """Test route execution, rotation on blocked routes, foreign cities, and clamping"""
 
-    def run_routes(self, stock, routes, restock=None):
+    def run_routes(self, stock, routes, free_space=None, foreign=(), ships=100, restock=None, minimal_cities=False):
+        free_space = free_space or {}
+        foreign = set(foreign)
+        own_fallback = next(cid for cid in stock if cid not in foreign)
         cities = {
-            city_id: {"id": city_id, "name": city_id, "availableResources": list(resources),
-                      "freeSpaceForResources": [10**6] * 5}
+            city_id: {
+                "id": city_id,
+                "name": city_id,
+                "availableResources": list(resources),
+                "freeSpaceForResources": list(free_space.get(city_id, [10**6] * 5)),
+            }
             for city_id, resources in stock.items()
+            if city_id not in foreign
         }
         sent, waits = [], []
 
-        def send(session, origin, destination, island, ships, cargo, freighters):
-            sent.append((origin, list(cargo)))
+        def snapshot(city_id):
+            city = cities[own_fallback if city_id in foreign else city_id]
+            return {
+                "id": city["id"],
+                "name": city["name"],
+                "availableResources": list(city["availableResources"]),
+                "freeSpaceForResources": list(city["freeSpaceForResources"]),
+            }
+
+        def route_city(city_id):
+            if minimal_cities or city_id in foreign:
+                return {"id": city_id, "name": city_id}
+            return snapshot(city_id)
+
+        def send(session, origin, destination, island, ship_count, cargo, freighters):
+            sent.append((origin, destination, ship_count, list(cargo)))
             for i, amount in enumerate(cargo):
                 cities[origin]["availableResources"][i] -= amount
+                cities[origin]["freeSpaceForResources"][i] += amount
+                if destination in cities:
+                    cities[destination]["freeSpaceForResources"][i] -= amount
 
         def wait(seconds):
             waits.append(seconds)
+            if len(waits) > 10:
+                raise AssertionError("executeRoutes waited too many times")
             restock(cities)
 
         with patch("ikabot.helpers.planRoutes.getShipCapacity", return_value=(500, 5000)), \
-                patch("ikabot.helpers.planRoutes.waitForArrival", return_value=100), \
-                patch("ikabot.helpers.planRoutes.getCity", side_effect=lambda html: dict(cities[html])), \
+                patch("ikabot.helpers.planRoutes.waitForArrival", return_value=ships), \
+                patch("ikabot.helpers.planRoutes.getCity", side_effect=snapshot), \
                 patch("ikabot.helpers.planRoutes.city_url", ""), \
                 patch("ikabot.helpers.planRoutes.sendGoods", side_effect=send), \
                 patch("ikabot.helpers.planRoutes.wait", side_effect=wait), \
                 patch("ikabot.helpers.planRoutes.time.sleep"):
             session = Mock()
             session.get.side_effect = lambda url: url
-            executeRoutes(session, [(cities[o], cities[d], "1", *cargo) for o, d, cargo in routes])
+            executeRoutes(session, [(route_city(o), route_city(d), "1", *cargo) for o, d, cargo in routes])
         return sent, waits
 
     def test_the_other_routes_go_while_one_has_nothing_to_send(self):
@@ -134,9 +161,12 @@ class TestExecuteRoutes(unittest.TestCase):
         sent, waits = self.run_routes(
             {"empty": [0] * 5, "full": [0, 0, 200, 0, 0], "dest": [0] * 5},
             [("empty", "dest", [100, 0, 0, 0, 0]), ("full", "dest", [0, 0, 200, 0, 0])],
-            restock,
+            restock=restock,
         )
-        self.assertEqual(sent, [("full", [0, 0, 200, 0, 0]), ("empty", [100, 0, 0, 0, 0])])
+        self.assertEqual(
+            sent,
+            [("full", "dest", 1, [0, 0, 200, 0, 0]), ("empty", "dest", 1, [100, 0, 0, 0, 0])],
+        )
         # it only waits when no route can send anything
         self.assertEqual(waits, [3600])
 
@@ -144,7 +174,83 @@ class TestExecuteRoutes(unittest.TestCase):
         sent, waits = self.run_routes(
             {"full": [900, 0, 0, 0, 0], "dest": [0] * 5}, [("full", "dest", [900, 0, 0, 0, 0])]
         )
-        self.assertEqual(sent, [("full", [900, 0, 0, 0, 0])])
+        self.assertEqual(sent, [("full", "dest", 2, [900, 0, 0, 0, 0])])
+        self.assertEqual(waits, [])
+
+    def test_minimal_city_dicts_and_partial_shipment_rotation(self):
+        def restock(cities):
+            cities["a"]["availableResources"][4] = 200
+
+        sent, waits = self.run_routes(
+            {"a": [0, 0, 0, 0, 108], "b": [500, 0, 0, 0, 0], "dest": [0] * 5},
+            [("a", "dest", [0, 0, 0, 0, 300]), ("b", "dest", [500, 0, 0, 0, 0])],
+            restock=restock,
+            minimal_cities=True,
+        )
+        self.assertEqual(
+            sent,
+            [
+                ("a", "dest", 1, [0, 0, 0, 0, 108]),
+                ("b", "dest", 1, [500, 0, 0, 0, 0]),
+                ("a", "dest", 1, [0, 0, 0, 0, 192]),
+            ],
+        )
+        self.assertEqual(waits, [3600])
+
+    def test_foreign_destination_stays_intact_across_trips(self):
+        sent, waits = self.run_routes(
+            {"origin": [900, 0, 0, 0, 0]},
+            [("origin", "alien", [900, 0, 0, 0, 0])],
+            foreign=("alien",),
+            ships=1,
+        )
+        self.assertEqual(
+            sent,
+            [
+                ("origin", "alien", 1, [500, 0, 0, 0, 0]),
+                ("origin", "alien", 1, [400, 0, 0, 0, 0]),
+            ],
+        )
+        self.assertEqual(waits, [])
+
+    def test_negative_free_space_and_multiple_blocked_routes_wait_once_per_round(self):
+        def restock(cities):
+            cities["dest"]["freeSpaceForResources"][0] = 500
+            cities["dest"]["freeSpaceForResources"][1] = 500
+
+        sent, waits = self.run_routes(
+            {"a": [100, 0, 0, 0, 0], "b": [0, 100, 0, 0, 0], "c": [0, 0, 200, 0, 0], "dest": [0] * 5},
+            [
+                ("a", "dest", [100, 0, 0, 0, 0]),
+                ("b", "dest", [0, 100, 0, 0, 0]),
+                ("c", "dest", [0, 0, 200, 0, 0]),
+            ],
+            free_space={"dest": [-500, 0, 1000, 1000, 1000]},
+            restock=restock,
+        )
+        self.assertEqual(
+            sent,
+            [
+                ("c", "dest", 1, [0, 0, 200, 0, 0]),
+                ("a", "dest", 1, [100, 0, 0, 0, 0]),
+                ("b", "dest", 1, [0, 100, 0, 0, 0]),
+            ],
+        )
+        self.assertEqual(waits, [3600])
+
+    def test_negative_and_zero_amounts_in_toSend(self):
+        sent, waits = self.run_routes(
+            {"a": [5000, 5000, 0, 0, 0], "dest": [0] * 5},
+            [("a", "dest", [0, 0, 0, 0, 0]), ("a", "dest", [-1000, 900, 0, 0, 0])],
+            ships=1,
+        )
+        self.assertEqual(
+            sent,
+            [
+                ("a", "dest", 1, [0, 500, 0, 0, 0]),
+                ("a", "dest", 1, [0, 400, 0, 0, 0]),
+            ],
+        )
         self.assertEqual(waits, [])
 
 
