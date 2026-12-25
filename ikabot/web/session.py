@@ -1,131 +1,541 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from ikabot.helpers.logging import PLAYER_ENV_VAR, getLogger, setLoggedInPlayer
-import base64
-import datetime
+import asyncio
+from collections import deque
+import concurrent.futures
 import getpass
+import inspect
 import json
 import os
 import random
 import re
+import ssl
 import sys
-import threading
 import time
-import traceback
 import urllib.parse
-from collections import deque
 
-import requests
-from urllib3.exceptions import InsecureRequestWarning
+import httpx
 
 from ikabot import config
 from ikabot.config import *
-from ikabot.helpers.aesCipher import *
+from ikabot.executor.context import (
+    TaskCancelled,
+    current_cancel_event,
+    current_task_id,
+    current_task_manager,
+    in_executor,
+)
+from ikabot.helpers.aesCipher import AESCipher
+from ikabot.helpers.apiComm import getNewBlackBoxToken
+from ikabot.helpers.botComm import (
+    getUserResponse,
+    sendToBot,
+    telegramDataIsValid,
+)
+from ikabot.helpers.getJson import getCity
+from ikabot.helpers.gui import banner, bcolors, enter
+from ikabot.helpers.lobbyDecaptcha import break_interactive_captcha
+from ikabot.helpers.logging import PLAYER_ENV_VAR, getLogger, setLoggedInPlayer
+from ikabot.helpers.pedirInfo import read
 from ikabot.helpers.sessionStorage import (
-    get_ikabot_dir,
-    get_session_data,
-    set_session_data,
     delete_session_data,
-    migrate_legacy_account,
+    find_user_file_for_email,
+    get_ikabot_dir,
     get_saved_users,
+    get_session_data,
+    get_task_pids_by_account,
     get_user_file_path,
     get_users_dir,
-    find_user_file_for_email,
-    session_data_lock,
+    migrate_legacy_account,
     read_json_file,
-    get_task_pids_by_account,
+    session_data_lock,
+    set_session_data,
 )
-from ikabot.helpers.botComm import *
-from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import banner, enter
-from ikabot.helpers.pedirInfo import read
-from ikabot.helpers.varios import getDateTime, lastloginTimetoString
-from ikabot.web.warmPool import ConnectionWarmer, WarmAdapter
-from ikabot.helpers.apiComm import getNewBlackBoxToken
-from ikabot.helpers.lobbyDecaptcha import break_interactive_captcha
+from ikabot.helpers.varios import lastloginTimetoString
 
-# cookies of the lobby login, which sets gf-token-production on .gameforge.com itself
+# ponytail: warmPool retired in favor of httpx.AsyncClient(limits=...)
+
+# Cookies of the lobby login, which sets gf-token-production on .gameforge.com itself
 GAMEFORGE_COOKIES = ("gf-token-production", "gf_pz_token")
+
+DEFAULT_HTTPX_LIMITS = httpx.Limits(
+    max_connections=20,
+    max_keepalive_connections=10,
+    keepalive_expiry=12.0,
+)
+DEFAULT_HTTPX_TIMEOUT = httpx.Timeout(300.0, connect=30.0)
+MAX_WRONG_REQUEST_ID_RETRIES = 5
+CAPTCHA_TELEGRAM_TIMEOUT = 180.0
 
 
 class IkariamErrorPage(Exception):
-    """Ikariam returned an error page, but the session is not known to be expired"""
+    """Ikariam returned an error page, but the session is not known to be expired."""
 
 
-class Session:
-    def __init__(self):
+class SessionExpiredError(Exception):
+    """Raised inside the Executor when an account's session expires, rotates,
+    or enters vacation mode (instead of terminating the process).
+    """
+
+
+def _default_accept_encoding():
+    """Advertise ``br`` only when httpx actually has a Brotli decoder installed."""
+    try:
+        supported = getattr(getattr(httpx, "_decoders", None), "SUPPORTED_DECODERS", {})
+        if "br" in supported:
+            return "gzip, deflate, br"
+    except Exception:
+        pass
+    return "gzip, deflate"
+
+
+def _merge_url_params(url, params):
+    """Merge ``params`` onto ``url`` without wiping existing query parameters.
+
+    ``httpx`` executes ``URL.copy_with(params=params)`` whenever ``params`` is
+    not ``None`` (even ``params={}``), stripping any query string already in
+    ``url``. This helper matches ``requests`` semantics by leaving ``url``
+    untouched when ``params`` is empty/``None`` and merging non-``None`` values
+    via ``httpx.URL.copy_merge_params``.
+    """
+    if not params:
+        return url
+    if isinstance(params, dict):
+        filtered = {}
+        for k, v in params.items():
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple)):
+                kept = [item for item in v if item is not None]
+                if kept:
+                    filtered[k] = kept
+            else:
+                filtered[k] = v
+        if not filtered:
+            return url
+        return str(httpx.URL(url).copy_merge_params(filtered))
+    if isinstance(params, (list, tuple)):
+        filtered_list = [
+            (k, v)
+            for item in params
+            if isinstance(item, (list, tuple)) and len(item) == 2
+            for k, v in (item,)
+            if v is not None
+        ]
+        if not filtered_list:
+            return url
+        return str(httpx.URL(url).copy_merge_params(filtered_list))
+    return str(httpx.URL(url).copy_merge_params(params))
+
+
+def _prepare_post_body_kwargs(payload):
+    """Convert a requests-style POST payload into httpx ``data`` or ``content`` kwargs."""
+    if payload is None:
+        return {"data": {}}
+    if isinstance(payload, (str, bytes, bytearray)):
+        return {"content": payload}
+    if isinstance(payload, dict):
+        return {"data": payload}
+    if isinstance(payload, (list, tuple)):
+        grouped = {}
+        for item in payload:
+            if not (isinstance(item, (list, tuple)) and len(item) == 2):
+                return {"content": payload}
+            k, v = item
+            if k in grouped:
+                if isinstance(grouped[k], list):
+                    grouped[k].append(v)
+                else:
+                    grouped[k] = [grouped[k], v]
+            else:
+                grouped[k] = v
+        return {"data": grouped}
+    return {"data": payload}
+
+
+def _has_action_field(obj):
+    """Return True if ``obj`` (dict, tuple list, str, or bytes) specifies an ``action`` parameter."""
+    if not obj:
+        return False
+    if isinstance(obj, dict):
+        return "action" in obj
+    if isinstance(obj, (list, tuple)):
+        return any(
+            isinstance(item, (list, tuple)) and len(item) >= 1 and item[0] == "action"
+            for item in obj
+        )
+    if isinstance(obj, str):
+        return "action" in urllib.parse.parse_qs(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        try:
+            return "action" in urllib.parse.parse_qs(
+                bytes(obj).decode("utf-8", errors="ignore")
+            )
+        except Exception:
+            return False
+    return False
+
+
+def _normalize_proxy_url(url):
+    """Normalize a legacy requests-style proxy URL for httpx."""
+    if not url:
+        return None
+    raw = str(url).strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if lower.startswith(("socks4://", "socks4a://")):
+        raise ValueError(
+            f"Unsupported proxy scheme in '{raw}': httpx only supports "
+            "http://, https://, socks5://, and socks5h:// proxies (not socks4://)."
+        )
+    if "://" not in raw:
+        raw = "http://" + raw
+    return raw
+
+
+def _make_httpx_proxy(url, verify):
+    """Construct an ``httpx.Proxy`` propagating ``verify=False`` to HTTPS proxies."""
+    normalized = _normalize_proxy_url(url)
+    if not normalized:
+        return None
+    if verify is False and normalized.lower().startswith("https://"):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return httpx.Proxy(normalized, ssl_context=ctx)
+    return httpx.Proxy(normalized)
+
+
+def _extract_proxy_conf(sessionData):
+    """Extract normalized ``(http_proxy, https_proxy)`` tuple or ``None``."""
+    if not isinstance(sessionData, dict):
+        return None
+    proxy_data = sessionData.get("proxy")
+    if (
+        isinstance(proxy_data, dict)
+        and proxy_data.get("set") is True
+        and isinstance(proxy_data.get("conf"), dict)
+    ):
+        conf = proxy_data["conf"]
+        http_p = (conf.get("http") or "").strip() or None
+        https_p = (conf.get("https") or "").strip() or None
+        if http_p or https_p:
+            return (http_p, https_p)
+    return None
+
+
+def _build_async_client(
+    *,
+    proxy_conf=None,
+    headers=None,
+    cookies=None,
+    verify=None,
+    timeout=DEFAULT_HTTPX_TIMEOUT,
+    limits=DEFAULT_HTTPX_LIMITS,
+    follow_redirects=True,
+    transport=None,
+):
+    """Construct a configured ``httpx.AsyncClient`` with optional HTTP/SOCKS proxy."""
+    if verify is None:
+        verify = config.do_ssl_verify
+
+    kwargs = {
+        "headers": headers,
+        "cookies": cookies,
+        "verify": verify,
+        "timeout": timeout,
+        "follow_redirects": follow_redirects,
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+    else:
+        kwargs["limits"] = limits
+        if proxy_conf is not None:
+            http_p, https_p = proxy_conf
+            http_p = _normalize_proxy_url(http_p)
+            https_p = _normalize_proxy_url(https_p)
+            try:
+                if http_p and https_p:
+                    if http_p == https_p:
+                        kwargs["proxy"] = _make_httpx_proxy(https_p, verify)
+                    else:
+                        kwargs["mounts"] = {
+                            "http://": httpx.AsyncHTTPTransport(
+                                proxy=_make_httpx_proxy(http_p, verify),
+                                verify=verify,
+                                limits=limits,
+                            ),
+                            "https://": httpx.AsyncHTTPTransport(
+                                proxy=_make_httpx_proxy(https_p, verify),
+                                verify=verify,
+                                limits=limits,
+                            ),
+                        }
+                elif http_p:
+                    kwargs["mounts"] = {
+                        "http://": httpx.AsyncHTTPTransport(
+                            proxy=_make_httpx_proxy(http_p, verify),
+                            verify=verify,
+                            limits=limits,
+                        ),
+                    }
+                elif https_p:
+                    kwargs["mounts"] = {
+                        "https://": httpx.AsyncHTTPTransport(
+                            proxy=_make_httpx_proxy(https_p, verify),
+                            verify=verify,
+                            limits=limits,
+                        ),
+                    }
+            except ImportError as exc:
+                raise ImportError(
+                    "SOCKS proxy requested, but the 'socksio' package is not installed. "
+                    "Install it with: pip install \"httpx[socks]\""
+                ) from exc
+
+    try:
+        return httpx.AsyncClient(**kwargs)
+    except ImportError as exc:
+        raise ImportError(
+            "SOCKS proxy requested, but the 'socksio' package is not installed. "
+            "Install it with: pip install \"httpx[socks]\""
+        ) from exc
+
+
+def _cookie_sort_key(cookie, preferred_domain=None):
+    domain = getattr(cookie, "domain", "") or ""
+    path = getattr(cookie, "path", "") or ""
+    return (
+        1 if (preferred_domain and domain == preferred_domain) else 0,
+        len(domain.lstrip(".")),
+        0 if domain.startswith(".") else 1,
+        len(path),
+    )
+
+
+def _cookie_dict(cookies, preferred_domain=None):
+    if cookies is None:
+        return {}
+    jar = getattr(cookies, "jar", None)
+    if jar is not None:
+        ordered = sorted(
+            list(jar), key=lambda c: _cookie_sort_key(c, preferred_domain)
+        )
+        return {c.name: c.value for c in ordered}
+    return dict(cookies.items())
+
+
+def _get_cookie_value(cookies, name, preferred_domain=None):
+    if cookies is None:
+        return None
+    return _cookie_dict(cookies, preferred_domain=preferred_domain).get(name)
+
+
+def _response_elapsed(response):
+    try:
+        return response.elapsed.total_seconds()
+    except Exception:
+        return 0.0
+
+
+def _world_headers_for(host, user_agent, accept_language):
+    return {
+        "Host": host,
+        "User-Agent": user_agent,
+        "Accept": "*/*",
+        "Accept-Language": accept_language,
+        "Accept-Encoding": _default_accept_encoding(),
+        "Referer": f"https://{host}",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": f"https://{host}",
+        "DNT": "1",
+        "Connection": "keep-alive",
+        "Pragma": "no-cache",
+        "Cache-Control": "no-cache",
+    }
+
+
+def _gen_rand():
+    return hex(random.randint(0, 65535))[2:]
+
+
+def _fp_eval_id():
+    return (
+        _gen_rand()
+        + _gen_rand()
+        + "-"
+        + _gen_rand()
+        + "-"
+        + _gen_rand()
+        + "-"
+        + _gen_rand()
+        + "-"
+        + _gen_rand()
+        + _gen_rand()
+        + _gen_rand()
+    )
+
+
+class AsyncSession:
+    """Native asyncio Ikariam session backed by a per-account ``httpx.AsyncClient``."""
+
+    on_expired = None
+    _in_executor = False
+    _task_manager = None
+    _proxy_signature = None
+    _custom_transport = None
+
+    def __init__(self, *, transport=None):
         self.padre = True
         self.logged = False
+        self.on_expired = None
+        self._in_executor = False
+        self._task_manager = None
+        self._auth_lock = asyncio.Lock()
+        self._token_lock = asyncio.Lock()
+        self._proxy_signature = None
+        self._custom_transport = transport
         self.blackbox = None
         self.api_user_agent = None
-        self.mail = None
-        self.password = None
+        self.user_agent = user_agents[0]
+        self.mail = ""
+        self.password = ""
+        self.username = None
+        self.mundo = ""
+        self.servidor = None
+        self.login_servidor = None
+        self.account_group = None
+        self.word = ""
+        self.account = None
+        self.host = ""
+        self.urlBase = ""
+        self.headers = {}
         self.locale = config.IKABOT_LOCALE
         self.gf_lang = config.IKABOT_GF_LANG
         self.accept_language = config.build_accept_language(self.locale, self.gf_lang)
         self.timezone_id = config.IKABOT_TIMEZONE_ID
         self.logger = getLogger(__name__)
-        self.requestHistory = deque(maxlen=5)  # keep last 5 requests in history
-        # disable ssl verification warning
-        requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
-        self.__login()
+        self.requestHistory = deque(maxlen=5)
+        self.s = None
+        self.cipher = None
+        self._stored_ikariam = None
+        self._stored_php = None
+        self._inflight = {}
+        self._retired_clients = set()
 
-    _warmer = None
-    _warm_mount_lock = threading.Lock()
+    def _get_auth_lock(self):
+        lock = getattr(self, "_auth_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._auth_lock = lock
+        return lock
+
+    def _get_token_lock(self):
+        lock = getattr(self, "_token_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._token_lock = lock
+        return lock
+
+    def _get_inflight(self):
+        inflight = getattr(self, "_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._inflight = inflight
+        return inflight
+
+    def _get_retired_clients(self):
+        retired = getattr(self, "_retired_clients", None)
+        if retired is None:
+            retired = set()
+            self._retired_clients = retired
+        return retired
+
+    def _mark_inflight(self, client):
+        if client is None:
+            return
+        inflight = self._get_inflight()
+        inflight[client] = inflight.get(client, 0) + 1
+
+    async def _release_client(self, client):
+        if client is None:
+            return
+        inflight = self._get_inflight()
+        remaining = inflight.get(client, 1) - 1
+        if remaining <= 0:
+            inflight.pop(client, None)
+            retired = self._get_retired_clients()
+            if client in retired:
+                retired.discard(client)
+                if hasattr(client, "aclose"):
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        pass
+        else:
+            inflight[client] = remaining
+
+    def _retire_client(self, old_client):
+        """Return ``old_client`` if safe to close now, else defer until in-flight requests finish."""
+        if old_client is None or not hasattr(old_client, "aclose"):
+            return None
+        if self._get_inflight().get(old_client, 0) > 0:
+            self._get_retired_clients().add(old_client)
+            return None
+        return old_client
+
+    def _is_executor_managed(self):
+        return bool(self._in_executor or self.on_expired is not None or in_executor())
+
+    def _notify_expired(self, reason):
+        cb = self.on_expired
+        if cb is not None:
+            try:
+                cb(self, reason)
+            except Exception:
+                self.logger.error("Error in session on_expired callback", exc_info=True)
 
     def warmConnections(self, count=6):
-        """Keeps `count` connections to Ikariam open while requests are being sent. Ikariam closes the
-        connection after every answer, so a request which finds one ready saves around 100 ms.
-        Meant for the web server, which waits for the answer of every request. A browser sends up to
-        6 requests at the same time to one host, hence the default
-        """
-        if self._warmer is not None or count <= 0:
-            return
-        self._warmer = ConnectionWarmer(
-            lambda: self.s,
-            lambda: self.urlBase,
-            lambda: config.do_ssl_verify,
-            target=count,
-        )
-        self._warmer.start()
+        """No-op retained for compatibility; httpx.AsyncClient manages connection pooling."""
+        return None
 
-    def __useWarmConnections(self, url="", *params):
-        if self._warmer is None:
-            return
-        # While a tab of the game is open, it asks for updateGlobalData once a minute. That alone
-        # is not someone browsing, so it does not keep connections ready (it still uses one if any)
-        poll = "view=updateGlobalData" in url or any(
-            isinstance(p, dict) and p.get("view") == "updateGlobalData" for p in params
-        )
-        if not poll:
-            self._warmer.touch()
-        # self.s is replaced when the cookies change. Two requests can get here at the same time,
-        # and the second adapter would replace the first one and its connections
-        s = self.s
-        if not getattr(s, "_ikabot_warm", False):
-            with self._warm_mount_lock:
-                if not getattr(s, "_ikabot_warm", False):
-                    s.mount("https://", WarmAdapter())
-                    s._ikabot_warm = True
+    async def aclose(self):
+        """Close the underlying httpx.AsyncClient and release pooled connections."""
+        client = getattr(self, "s", None)
+        self.s = None
+        to_close = []
+        if client is not None and hasattr(client, "aclose"):
+            to_close.append(client)
+        retired = self._get_retired_clients()
+        if retired:
+            to_close.extend(list(retired))
+            retired.clear()
+        for c in to_close:
+            try:
+                await c.aclose()
+            except Exception:
+                pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.aclose()
 
     def setStatus(self, message):
-        """This function will modify the current tasks status message that appears in the table on the main menu
-        Parameters
-        ----------
-        message : Message to be displayed in the table in main menu
-        """
+        """Modify the current task's status message."""
         self.logger.info(f"Changing status to {message}")
-
+        tm = current_task_manager.get()
+        tid = current_task_id.get()
+        if tm is not None and tid is not None:
+            tm.update_status(tid, message)
+            return
         self.updateProcessEntry(os.getpid(), status=message)
 
     def updateProcessEntry(self, pid, **fields):
-        """Updates fields (status, action, ...) of one row of the main menu process list
-        Parameters
-        ----------
-        pid : int
-            pid of the process whose row is modified
-        """
+        """Updates fields (status, action, ...) of one row of the legacy process list."""
         with session_data_lock():
             sessionData = self.getSessionData()
             fileList = sessionData.get("processList", [])
@@ -133,53 +543,17 @@ class Session:
             sessionData["processList"] = fileList
             self.setSessionData(sessionData, keep_process_list=False)
 
-    def __genRand(self):
-        return hex(random.randint(0, 65535))[2:]
+    def _is_in_vacation(self, html):
+        return isinstance(html, str) and "nologin_umod" in html
 
-    def __genCookie(self):
-        return (
-            self.__genRand()
-            + self.__genRand()
-            + hex(int(round(time.time() * 1000)))[2:]
-            + self.__genRand()
-            + self.__genRand()
-        )
+    def _is_expired(self, html):
+        return isinstance(html, str) and ("index.php?logout" in html or '<a class="logout"' in html)
 
-    def __fp_eval_id(self):
-        return (
-            self.__genRand()
-            + self.__genRand()
-            + "-"
-            + self.__genRand()
-            + "-"
-            + self.__genRand()
-            + "-"
-            + self.__genRand()
-            + "-"
-            + self.__genRand()
-            + self.__genRand()
-            + self.__genRand()
-        )
+    def isExpired(self, html):
+        return self._is_expired(html)
 
-    def __logout(self, html):
-        if html is not None:
-            idCiudad = getCity(html)["id"]
-            token = re.search(r'actionRequest"?:\s*"(.*?)"', html).group(1)
-            urlLogout = "action=logoutAvatar&function=logout&sideBarExt=undefined&startPageShown=1&detectedDevice=1&cityId={0}&backgroundView=city&currentCityId={0}&actionRequest={1}".format(
-                idCiudad, token
-            )
-            self.s.get(self.urlBase + urlLogout, verify=config.do_ssl_verify)
-
-    def __isInVacation(self, html):
-        return "nologin_umod" in html
-
-    def __isExpired(self, html):
-        return "index.php?logout" in html or '<a class="logout"' in html
-
-    def __isSessionRotated(self, html, response=None):
-        """Detects a session takeover by another device/browser via the actual
-        redirect/host, not by scanning page content (which false-positived on
-        ordinary pages containing normal marketing/cookie-banner strings)."""
+    def _is_session_rotated(self, html, response=None):
+        """Detects a session takeover by another device/browser via redirect/host."""
         if not isinstance(html, str):
             return False
         if re.search(
@@ -189,17 +563,24 @@ class Session:
             return True
         if response is not None:
             try:
-                candidate_urls = [response.url] + [
-                    h.headers.get("Location", "") for h in response.history
+                candidate_urls = [str(getattr(response, "url", "") or "")] + [
+                    h.headers.get("Location", "")
+                    for h in (getattr(response, "history", None) or [])
                 ]
                 for candidate in candidate_urls:
-                    if (urllib.parse.urlsplit(candidate).hostname or "") == "lobby.ikariam.gameforge.com":
+                    if (
+                        urllib.parse.urlsplit(str(candidate)).hostname or ""
+                    ) == "lobby.ikariam.gameforge.com":
                         return True
             except Exception:
                 pass
         return False
 
-    def __printSessionRotated(self):
+    def _print_session_rotated(self, reason="Session expired or rotated"):
+        if self._is_executor_managed():
+            self.logger.error(f"Session expired inside executor ({reason})")
+            self._notify_expired(reason)
+            raise SessionExpiredError(reason)
         if getattr(self, "_session_rotated_printed", False):
             return
         self._session_rotated_printed = True
@@ -226,19 +607,16 @@ class Session:
             enter()
         except Exception:
             pass
-        self.__closeIkabot()
+        self._close_ikabot()
 
-    def __closeIkabot(self):
-        """Terminates the whole ikabot application. Child processes cannot simply
-        call os._exit(1): the main menu process is blocked on event.wait() waiting
-        for the event that a killed child never fires, so it would hang forever.
-        If the parent process is another ikabot process (menu / webServer launcher),
-        terminate it as well. If we are the top-level menu process, the parent is
-        just the terminal/shell and is left alone.
-        A parent that also runs tasks of other accounts (tasks started through the
-        CLI / IPC) is left alone too, and only this account's tasks are terminated."""
+    def _close_ikabot(self):
+        """Legacy standalone shutdown path (never called inside Executor)."""
+        if self._is_executor_managed():
+            self._notify_expired("session_closed")
+            raise SessionExpiredError("Session closed inside executor")
         try:
             import psutil
+
             parent = psutil.Process(os.getppid())
             parent_name = parent.name().lower()
             is_python_like = parent_name.startswith("python") or "ikabot" in parent_name
@@ -247,13 +625,14 @@ class Session:
                 if "command_line" in parent_cmd or "ikabot" in parent_cmd:
                     my_pid = os.getpid()
                     siblings = [
-                        proc for proc in parent.children(recursive=True) if proc.pid != my_pid
+                        proc
+                        for proc in parent.children(recursive=True)
+                        if proc.pid != my_pid
                     ]
-                    own_pids, other_pids = self.__accountTaskPids()
-                    # padre is still True while the menu waits for this task's configurator
+                    own_pids, other_pids = self._account_task_pids()
                     shared_parent = not self.padre and (
                         any(proc.pid in other_pids for proc in siblings)
-                        or self.__parentOwnedByOtherAccount(parent.pid)
+                        or self._parent_owned_by_other_account(parent.pid)
                     )
                     for proc in siblings:
                         if shared_parent and proc.pid not in own_pids:
@@ -269,7 +648,7 @@ class Session:
             pass
         os._exit(1)
 
-    def __accountKey(self):
+    def _account_key(self):
         return (
             (getattr(self, "mail", None) or "").lower(),
             getattr(self, "username", None),
@@ -277,21 +656,19 @@ class Session:
             getattr(self, "servidor", None),
         )
 
-    def __parentOwnedByOtherAccount(self, parent_pid):
-        """True when the parent menu owns ipc.json for a different account (even with 0 own tasks)."""
+    def _parent_owned_by_other_account(self, parent_pid):
         try:
             ipc_path = os.path.join(get_ikabot_dir(), "ipc.json")
             info = read_json_file(ipc_path, {})
             owner = info.get("owner")
             if info.get("pid") == parent_pid and isinstance(owner, list) and len(owner) == 4:
-                return tuple(owner) != self.__accountKey()
+                return tuple(owner) != self._account_key()
         except Exception:
             pass
         return False
 
-    def __accountTaskPids(self):
-        """Returns (pids of this account's tasks, pids of every other account's tasks)"""
-        own_key = self.__accountKey()
+    def _account_task_pids(self):
+        own_key = self._account_key()
         own_pids, other_pids = set(), set()
         for key, pids in get_task_pids_by_account().items():
             if key == own_key:
@@ -300,69 +677,137 @@ class Session:
                 other_pids |= pids
         return own_pids, other_pids
 
-    def isExpired(self, html):
-        return self.__isExpired(html)
+    def _save_new_cookies(self):
+        with session_data_lock():
+            sessionData = self.getSessionData()
+            sessionData.pop("shared", None)
+            cookies = _cookie_dict(self.s.cookies)
+            sessionData["cookies"] = cookies
+            self.setSessionData(sessionData)
+        self._stored_ikariam = cookies.get("ikariam")
+        self._stored_php = cookies.get("PHPSESSID")
 
-    def __saveNewCookies(self):
-        sessionData = self.getSessionData()
+    def _restore_cookies(self, cookies_obj, cookie_dict):
+        """Puts stored cookies into ``cookies_obj``, each bound to the host that set it.
 
-        cookie_dict = dict(self.s.cookies.items())
-        sessionData["cookies"] = cookie_dict
-
-        self.setSessionData(sessionData)
-
-    def __restore_cookies(self, jar, cookie_dict):
-        """Puts the stored cookies into jar, each one bound to the host that set it.
-
-        A cookie without a domain is sent to every host, the lobby included, and a
-        Set-Cookie of the game server then adds a second copy of the same name: the
-        game server gets the name twice and jar["PHPSESSID"] raises CookieConflictError.
+        Prevents duplicate cookie conflicts between ``.gameforge.com`` and the world host.
         """
         for name, value in cookie_dict.items():
-            for cookie in [c for c in jar if c.name == name]:
-                jar.clear(cookie.domain, cookie.path, cookie.name)
-            domain = ".gameforge.com" if name in GAMEFORGE_COOKIES else self.host
-            jar.set(name, value, domain=domain, path="/")
+            if isinstance(cookies_obj, httpx.Cookies):
+                cookies_obj.delete(name)
+                domain = ".gameforge.com" if name in GAMEFORGE_COOKIES else self.host
+                cookies_obj.set(name, value, domain=domain, path="/")
+            else:
+                for cookie in [c for c in cookies_obj if c.name == name]:
+                    cookies_obj.clear(cookie.domain, cookie.path, cookie.name)
+                domain = ".gameforge.com" if name in GAMEFORGE_COOKIES else self.host
+                cookies_obj.set(name, value, domain=domain, path="/")
 
-    def __getCookie(self, sessionData=None):
+    async def _ensure_client_locked(self, sessionData=None):
+        """Ensure ``self.s`` exists and matches proxy config (caller must hold ``_auth_lock``)."""
         if sessionData is None:
             sessionData = self.getSessionData()
-        try:
-            cookie_dict = sessionData["cookies"]
-            self.s = requests.Session()
-            self.__update_proxy(sessionData=sessionData)
-            self.s.headers.clear()
-            self.s.headers.update(self.headers)
-            self.__restore_cookies(self.s.cookies, cookie_dict)
-        except KeyError:
-            self.__login(3)
+        proxy_conf = _extract_proxy_conf(sessionData)
+        if self.s is None:
+            self.s = _build_async_client(
+                proxy_conf=proxy_conf,
+                headers=self.headers or None,
+                transport=self._custom_transport,
+            )
+            self._proxy_signature = proxy_conf
+            return self.s
 
-    def __test_lobby_cookie(self):
-        if "gf-token-production" in self.s.cookies:
-            self.headers = {
-                "Host": "lobby.ikariam.gameforge.com",
-                "User-Agent": self.user_agent,
-                "Accept": "*/*",
-                "Accept-Language": self.accept_language,
-                "Accept-Encoding": "gzip, deflate",
-                "DNT": "1",
-                "Connection": "close",
-                "Referer": "https://lobby.ikariam.gameforge.com/",
-                "Authorization": "Bearer " + self.s.cookies["gf-token-production"],
-            }
-            self.s.headers.clear()
-            self.s.headers.update(self.headers)
-            if (
-                self.s.get(
-                    "https://lobby.ikariam.gameforge.com/api/users/me"
-                ).status_code
-                == 200
-            ):
-                return True
-            self.s.cookies.clear()
-        return False
+        if proxy_conf != self._proxy_signature and self._custom_transport is None:
+            # Proxy setting changed on disk: rebuild client cleanly while preserving cookies/headers,
+            # deferring old_client.aclose() if any concurrent requests are still awaiting it.
+            old_client = self.s
+            preserved_cookies = _cookie_dict(old_client.cookies)
+            preserved_headers = dict(old_client.headers)
+            new_client = _build_async_client(
+                proxy_conf=proxy_conf,
+                headers=preserved_headers or self.headers or None,
+            )
+            if preserved_cookies:
+                self._restore_cookies(new_client.cookies, preserved_cookies)
+            self.s = new_client
+            self._proxy_signature = proxy_conf
+            closable = self._retire_client(old_client)
+            if closable is not None:
+                try:
+                    await closable.aclose()
+                except Exception:
+                    pass
+        return self.s
 
-    def __test_server_maintenace(self, html):
+    async def _ensure_client(self, sessionData=None):
+        """Ensure ``self.s`` exists and matches the current account proxy config."""
+        async with self._get_auth_lock():
+            return await self._ensure_client_locked(sessionData=sessionData)
+
+    async def _get_cookie(self, sessionData=None):
+        if sessionData is None:
+            sessionData = self.getSessionData()
+        if not isinstance(sessionData, dict) or "cookies" not in sessionData:
+            if self._is_executor_managed():
+                self._notify_expired("cookies_missing")
+                raise SessionExpiredError("No stored cookies available for session.")
+            raise SessionExpiredError("No stored cookies available for session.")
+
+        cookie_dict = sessionData["cookies"]
+        proxy_conf = _extract_proxy_conf(sessionData)
+        old_client = self.s
+        proxy_changed = (
+            self._custom_transport is None
+            and isinstance(old_client, httpx.AsyncClient)
+            and proxy_conf != self._proxy_signature
+        )
+        if proxy_changed:
+            new_client = _build_async_client(
+                proxy_conf=proxy_conf,
+                headers=self.headers or None,
+            )
+            self._restore_cookies(new_client.cookies, cookie_dict)
+            self.s = new_client
+            self._proxy_signature = proxy_conf
+            closable = self._retire_client(old_client)
+            if closable is not None:
+                try:
+                    await closable.aclose()
+                except Exception:
+                    pass
+        else:
+            if self.s is None:
+                await self._ensure_client_locked(sessionData=sessionData)
+            elif hasattr(self.s, "headers") and self.headers:
+                self.s.headers.clear()
+                self.s.headers.update(self.headers)
+            self._restore_cookies(self.s.cookies, cookie_dict)
+        if isinstance(cookie_dict, dict):
+            if "ikariam" in cookie_dict:
+                self._stored_ikariam = cookie_dict.get("ikariam")
+            if "PHPSESSID" in cookie_dict:
+                self._stored_php = cookie_dict.get("PHPSESSID")
+
+    async def _persist_rotated_cookies(self, client, new_php=None, new_ikariam=None):
+        """Persist server-rotated PHPSESSID/ikariam cookies so _check_cookie never reverts them."""
+        async with self._get_auth_lock():
+            if self.s is not client:
+                return
+            with session_data_lock():
+                sessionData = self.getSessionData()
+                sessionData.pop("shared", None)
+                disk_cookies = dict(sessionData.get("cookies") or {})
+                disk_cookies.update(_cookie_dict(client.cookies))
+                sessionData["cookies"] = disk_cookies
+                self.setSessionData(sessionData)
+            if new_php:
+                self._stored_php = new_php
+            if new_ikariam:
+                self._stored_ikariam = new_ikariam
+
+    def _test_server_maintenance(self, html):
+        if not isinstance(html, str):
+            return False
         match = re.search(
             r'\[\["provideFeedback",\[{"location":1,"type":11,"text":([\S\s]*)}\]\]\]',
             html,
@@ -379,10 +824,9 @@ class Session:
             return True
         return False
 
-    def __set_manual_blackbox_token(self, manual_value):
+    def _set_manual_blackbox_token(self, manual_value):
         manual_value = manual_value.strip()
         token = manual_value
-
         try:
             payload = json.loads(manual_value)
             if not isinstance(payload, dict):
@@ -406,1409 +850,847 @@ class Session:
                 )
 
             timezone_id = payload.get("timezone_id") or payload.get("timezoneId")
-            if not os.environ.get("IKABOT_TIMEZONE_ID") and isinstance(timezone_id, str) and timezone_id.strip():
+            if (
+                not os.environ.get("IKABOT_TIMEZONE_ID")
+                and isinstance(timezone_id, str)
+                and timezone_id.strip()
+            ):
                 self.timezone_id = timezone_id.strip()
-
         except json.JSONDecodeError:
             pass
 
         token = token.strip()
         self.blackbox = token if token.startswith("tra:") else "tra:" + token
 
-    def __ask_manual_blackbox_payload(self, allow_skip=False):
-        print("You can obtain a manual blackbox payload here:")
-        print("https://ikabot-collective.github.io/IkabotAPI/")
-        print("Paste the full JSON payload so Ikabot can reuse the same browser context.")
-        print("Raw blackbox tokens are still accepted for compatibility.")
-        if allow_skip:
-            print("Press Enter to skip this step and use gf-token-production instead.")
-        msg = "Paste the manual blackbox payload or raw blackbox token (e.g. JVq...):"
-        if allow_skip:
-            msg = "Paste the manual blackbox payload or raw blackbox token, or press Enter to skip:"
-        manual_value = read(
-            msg=msg
-        )
-        if not manual_value or not manual_value.strip():
+    async def _test_lobby_cookie(self, client=None):
+        c = client or self.s
+        gf_token = _get_cookie_value(c.cookies, "gf-token-production")
+        if not gf_token:
             return False
-        self.__set_manual_blackbox_token(manual_value)
-        return True
-
-    def __ask_lobby_cookie(self):
-        print(
-            "Falling back to gf-token-production. This is the most reliable login fallback."
-        )
-        print(
-            "Log into the lobby via browser and then press CTRL + SHIFT + J to open up the javascript console"
-        )
-        print(
-            "If you can not open the console using CTRL + SHIFT + J then press F12 to open Dev Tools"
-        )
-        print(
-            'In the dev tools there should be a tab called "Console". Press this tab.'
-        )
-        print("Paste in the script below and press enter")
-        print(
-            "document.cookie.split(';').forEach(x => {if (x.includes('production')) console.log(x)})"
-        )
-
-        auth_token = read(msg="\nEnter gf-token-production manually:").split(
-            "="
-        )[-1]
-        cookie_obj = requests.cookies.create_cookie(
-            domain=".gameforge.com",
-            name="gf-token-production",
-            value=auth_token,
-        )
-        self.s.cookies.set_cookie(cookie_obj)
-        if not self.__test_lobby_cookie():
-            sys.exit("The provided gf-token-production cookie is invalid or expired\n")
-        return auth_token
-
-    def __ask_password_if_needed(self):
-        """
-        If the user resumed a saved session without a password (empty mail /
-        saved account selection), asking it on the first prompt would defeat
-        the cookie-based login. But if the lobby cookie has expired we now do
-        need the real credentials to re-authenticate via mauth. Ask for them
-        only in that moment, and only in the parent process.
-        """
-        if not self.password and self.padre:
-            if not self.mail:
-                print("\nThe stored session has expired and no account mail was provided.")
-                self.mail = read(msg="Mail: ")
-            print("\nThe stored session has expired. Enter the password for '{}':".format(self.mail))
-            self.password = getpass.getpass("Password: ")
-
-    def __load_new_blackbox_token(self, allow_lobby_cookie_fallback=False):
-        try:
-            if self.padre:
-                print("Obtaining new blackbox token, please wait...")
-            blackbox_token = getNewBlackBoxToken(self)
-            if self.api_user_agent:
-                self.user_agent = self.api_user_agent
-            assert any(
-                c.isupper() for c in blackbox_token
-            ), "The token must contain uppercase letters."
-            assert any(
-                c.islower() for c in blackbox_token
-            ), "The token must contain lowercase letters."
-            assert any(
-                c.isdigit() for c in blackbox_token
-            ), "The token must contain digits."
-            self.blackbox = blackbox_token
-            return True
-        except Exception as e:
-            self.logger.error("Failed to obtain new blackbox token from API: ", exc_info=True)
-            if not self.padre: # only exit if running in a child process because user won't be looking at the console to provide the cookies
-                sys.exit('Failed to regenerate blackbox token')
-            print(f'{bcolors.RED}[ERROR]{bcolors.ENDC} Failed to obtain new blackbox token from API: ' + str(e)) # using expired fallback token here so that user can insert cookie manually since blackbox generation failed at this point
-            print('Please report this issue to developers on github or the discord server!!')
-            print('')
-            if allow_lobby_cookie_fallback:
-                print('You can provide a manual blackbox payload or skip to gf-token-production:')
-            else:
-                print('You will need to obtain the manual blackbox payload:')
-            if self.__ask_manual_blackbox_payload(allow_skip=allow_lobby_cookie_fallback):
-                enter()
-                return True
-            if allow_lobby_cookie_fallback:
-                self.__ask_lobby_cookie()
-                self.blackbox = None
-                return False
-            sys.exit('Manual blackbox payload was empty')
-
-    def __login(self, retries=0):
-        if not self.logged:
-            banner()
-
-            self.mail = read(msg="Mail:")
-            entered_mail = self.mail
-
-            if not entered_mail:
-                # No mail provided (Enter/Enter). Never ask for a password:
-                # use the stored cookies from default_user.json, or if that
-                # does not exist but other accounts are saved, let the user
-                # pick one so its cookies are reused.
-                default_user_file = get_user_file_path("")
-                saved_users = get_saved_users()
-                if saved_users and not os.path.exists(default_user_file):
-                    if len(saved_users) == 1:
-                        selected = saved_users[0]
-                        print("\nNo default account found, using saved account: {}".format(selected))
-                    else:
-                        print("\nNo default account found. Select a saved account:")
-                        for i, user in enumerate(saved_users, start=1):
-                            print("  {}. {}".format(i, user))
-                        selected = saved_users[read(min=1, max=len(saved_users), digit=True) - 1]
-                    self.mail = selected
-                # Cookies are already stored, skip password prompt (unless we
-                # already learned the password during a previous retry)
-                if not self.password:
-                    self.password = ""
-            else:
-                # Mail was typed. If it matches a saved account, reuse its cookies
-                # instead of asking for a password.
-                matching_path, has_duplicates = find_user_file_for_email(entered_mail)
-                if matching_path:
-                    if has_duplicates:
-                        print("\n[Warning] '{}' is present in multiple session files. Using the most recently modified one.".format(entered_mail))
-                    self.password = ""
-                else:
-                    # No saved session for this mail
-                    print("\nNo saved session found for '{}'.".format(entered_mail))
-                    print("Check the files in: {}".format(get_users_dir()))
-                    print("If they are outdated or corrupted, delete them and log in manually.")
-                    if len(config.predetermined_input) != 0:
-                        self.password = config.predetermined_input.pop(0)
-                    else:
-                        self.password = getpass.getpass("Password:")
-
-            banner()
-
-        #choose one user agent from user_agents list based on provided mail
-        selected_user_agent = user_agents[sum(ord(c) for c in self.mail) % len(user_agents)]
-        self.api_user_agent = selected_user_agent
-        self.user_agent = selected_user_agent
-
-        self.s = requests.Session()
-        self.cipher = AESCipher(self.mail, self.password)
-        migrate_legacy_account(self.mail, self.password, self.logger)
-        self.logger.info("__login()")
-
-        # test to see if the lobby cookie in the session file is valid, this will save time on login and will reduce use of blackbox token
-        sessionData = self.getSessionData()
-        if "shared" in sessionData and "lobby" in sessionData["shared"]:
-            cookie_obj = requests.cookies.create_cookie(
-                domain=".gameforge.com",
-                name="gf-token-production",
-                value=sessionData["shared"]["lobby"]["gf-token-production"],
-            )
-            self.s.cookies.set_cookie(cookie_obj)
-
-        if not self.__test_lobby_cookie():
-
-            self.logger.warning("Getting new lobby cookie")
-            self.__ask_password_if_needed()
-            blackbox_loaded = self.__load_new_blackbox_token(allow_lobby_cookie_fallback=True)
-            if not blackbox_loaded:
-                auth_token = self.s.cookies["gf-token-production"]
-            else:
-
-                # get gameEnvironmentId and platformGameId
-                self.headers = {
-                    "Host": "lobby.ikariam.gameforge.com",
-                    "User-Agent": self.user_agent,
-                    "Accept": "*/*",
-                    "Accept-Language": self.accept_language,
-                    "Accept-Encoding": "gzip, deflate",
-                    "DNT": "1",
-                    "Connection": "close",
-                    "Referer": "https://lobby.ikariam.gameforge.com/",
-                }
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-                r = self.s.get(
-                    "https://lobby.ikariam.gameforge.com/config/configuration.js"
-                )
-
-                js = r.text
-                gameEnvironmentId = re.search(r'"gameEnvironmentId":"(.*?)"', js)
-                if gameEnvironmentId is None:
-                    sys.exit("gameEnvironmentId not found")
-                gameEnvironmentId = gameEnvironmentId.group(1)
-                platformGameId = re.search(r'"platformGameId":"(.*?)"', js)
-                if platformGameId is None:
-                    sys.exit("platformGameId not found")
-                platformGameId = platformGameId.group(1)
-
-                # get __cfduid cookie
-                self.headers = {
-                    "User-Agent": self.user_agent,
-                    "Accept": "*/*",
-                    "Accept-Language": self.accept_language,
-                    "Accept-Encoding": "gzip, deflate",
-                    "DNT": "1",
-                    "Connection": "close",
-                    "Referer": "https://lobby.ikariam.gameforge.com/",
-                }
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-                r = self.s.get("https://gameforge.com/js/connect.js")
-                html = r.text
-                captcha = re.search(r"Attention Required", html)
-                if captcha is not None:
-                    sys.exit("Captcha error!")
-
-                # update __cfduid cookie
-                self.headers = {
-                    "User-Agent": self.user_agent,
-                    "Accept": "*/*",
-                    "Accept-Language": self.accept_language,
-                    "Accept-Encoding": "gzip, deflate",
-                    "Referer": "https://lobby.ikariam.gameforge.com/",
-                    "Origin": "https://lobby.ikariam.gameforge.com",
-                    "DNT": "1",
-                    "Connection": "close",
-                }
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-                r = self.s.get("https://gameforge.com/config")
-
-                __fp_eval_id_1 = self.__fp_eval_id()
-                __fp_eval_id_2 = self.__fp_eval_id()
-                try:
-                    # get pc_idt cookie
-                    self.headers = {
-                        "Host": "pixelzirkus.gameforge.com",
-                        "User-Agent": self.user_agent,
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                        "Accept-Language": self.accept_language,
-                        "Accept-Encoding": "gzip, deflate",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Origin": "https://lobby.ikariam.gameforge.com",
-                        "DNT": "1",
-                        "Connection": "close",
-                        "Referer": "https://lobby.ikariam.gameforge.com/",
-                        "Upgrade-Insecure-Requests": "1",
-                    }
-                    self.s.headers.clear()
-                    self.s.headers.update(self.headers)
-                    data = {
-                        "product": "ikariam",
-                        "server_id": "1",
-                        "language": self.gf_lang,
-                        "location": "VISIT",
-                        "replacement_kid": "",
-                        "fp_eval_id": __fp_eval_id_1,
-                        "page": "https%3A%2F%2Flobby.ikariam.gameforge.com%2F",
-                        "referrer": "",
-                        "fingerprint": "2175408712",
-                        "fp_exec_time": "1.00",
-                    }
-                    r = self.s.post(
-                        "https://pixelzirkus.gameforge.com/do/simple", data=data
-                    )
-
-                    # update pc_idt cookie
-                    self.headers = {
-                        "Host": "pixelzirkus.gameforge.com",
-                        "User-Agent": self.user_agent,
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                        "Accept-Language": self.accept_language,
-                        "Accept-Encoding": "gzip, deflate",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Origin": "https://lobby.ikariam.gameforge.com",
-                        "DNT": "1",
-                        "Connection": "close",
-                        "Referer": "https://lobby.ikariam.gameforge.com/",
-                        "Upgrade-Insecure-Requests": "1",
-                    }
-                    self.s.headers.clear()
-                    self.s.headers.update(self.headers)
-                    data = {
-                        "product": "ikariam",
-                        "server_id": "1",
-                        "language": self.gf_lang,
-                        "location": "fp_eval",
-                        "fp_eval_id": __fp_eval_id_2,
-                        "fingerprint": "2175408712",
-                        "fp2_config_id": "1",
-                        "page": "https%3A%2F%2Flobby.ikariam.gameforge.com%2F",
-                        "referrer": "",
-                        "fp2_value": "921af958be7cf2f76db1e448c8a5d89d",
-                        "fp2_exec_time": "96.00",
-                    }
-                    r = self.s.post(
-                        "https://pixelzirkus.gameforge.com/do/simple", data=data
-                    )
-                except Exception:
-                    pass  # These cookies are not required and sometimes cause issues for people logging in
-
-                # options req (not really needed)
-                self.headers = {
-                    "Accept": "*/*",
-                    "Accept-Language": self.accept_language,
-                    "Accept-Encoding": "gzip, deflate, br",
-                    "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                    "Access-Control-Request-Method": "POST",
-                    "Origin": "https://lobby.ikariam.gameforge.com",
-                    "Referer": "https://lobby.ikariam.gameforge.com/",
-                    "Sec-Fetch-Dest": "empty",
-                    "Sec-Fetch-Mode": "no-cors",
-                    "Sec-Fetch-Site": "same-site",
-                    "TE": "trailers",
-                    "User-Agent": self.user_agent,
-                }
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-                r = self.s.options("https://gameforge.com/api/v1/auth/thin/sessions")
-
-                # send creds
-                self.headers = {
-                    "Accept": "*/*",
-                    "Accept-Language": self.accept_language,
-                    "Accept-Encoding": "gzip, deflate, br",
-                    "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                    "Access-Control-Request-Method": "POST",
-                    "Origin": "https://lobby.ikariam.gameforge.com",
-                    "Referer": "https://lobby.ikariam.gameforge.com/",
-                    "Sec-Fetch-Dest": "empty",
-                    "Sec-Fetch-Mode": "no-cors",
-                    "Sec-Fetch-Site": "same-site",
-                    "TE": "trailers",
-                    "TNT-Installation-Id": "",
-                    "User-Agent": self.user_agent,
-                }
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-                data = {
-                    "identity": self.mail,
-                    "password": self.password,
-                    "locale": self.locale,
-                    "gfLang": self.gf_lang,
-                    "gameId": platformGameId,
-                    "gameEnvironmentId": gameEnvironmentId,
-                    "blackbox": self.blackbox,
-                }
-                r = self.s.post(
-                    "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                )
-
-                # MFA / 2FA Check. If the server responds with 409, it means 2FA is required.
-                if r.status_code == 409 and 'OTP_REQUIRED' in r.text:
-                    if self.padre:
-                        print("Two-factor authentication (2FA) is required.")
-                        mfa_code = read(msg="Enter your 2FA code: ")
-                    else:
-                        self.logger.error("2FA is required, but it cannot be requested in a child process.")
-                        sys.exit("Login failure: 2FA is required in a non-interactive process.")
-
-                    # Add the OTP code to the original data and send the request again
-                    # to the same endpoint.
-                    data['otpCode'] = mfa_code
-
-                    r = self.s.post(
-                        "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                    )
-
-                if "gf-challenge-id" in r.headers and 'token' not in r.text:
-                    while True:
-                        self.headers = {
-                            "Accept": "*/*",
-                            "Accept-Language": self.accept_language,
-                            "Accept-Encoding": "gzip, deflate, br",
-                            "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                            "Access-Control-Request-Method": "POST",
-                            "Origin": "https://lobby.ikariam.gameforge.com",
-                            "Referer": "https://lobby.ikariam.gameforge.com/",
-                            "Sec-Fetch-Dest": "empty",
-                            "Sec-Fetch-Mode": "no-cors",
-                            "Sec-Fetch-Site": "same-site",
-                            "TE": "trailers",
-                            "TNT-Installation-Id": "",
-                            "User-Agent": self.user_agent,
-                        }
-                        self.s.headers.clear()
-                        self.s.headers.update(self.headers)
-                        data = {
-                                "identity": self.mail,
-                                "password": self.password,
-                                "locale": self.locale,
-                                "gfLang": self.gf_lang,
-                                "gameId": platformGameId,
-                                "gameEnvironmentId": gameEnvironmentId,
-                                "blackbox": self.blackbox,
-                            }
-                        r = self.s.post(
-                            "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                        )
-
-                        challenge_id = r.headers["gf-challenge-id"].split(";")[0]
-                        self.headers = {
-                            "accept": "*/*",
-                            "accept-encoding": "gzip, deflate, br",
-                            "accept-language": self.accept_language,
-                            "dnt": "1",
-                            "origin": "https://lobby.ikariam.gameforge.com",
-                            "referer": "https://lobby.ikariam.gameforge.com/",
-                            "sec-fetch-dest": "empty",
-                            "sec-fetch-mode": "cors",
-                            "sec-fetch-site": "same-site",
-                            "user-agent": self.user_agent,
-                        }
-                        self.s.headers.clear()
-                        self.s.headers.update(self.headers)
-                        request1 = self.s.get(
-                            "https://challenge.gameforge.com/challenge/{}".format(
-                                challenge_id
-                            )
-                        )
-                        request2 = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/index.js"
-                        )
-                        try:
-                            request3 = self.s.post(
-                                "https://pixelzirkus.gameforge.com/do2/simple"
-                            )
-                        except Exception as e:
-                            pass
-
-                        captcha_time = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB".format(
-                                challenge_id
-                            )
-                        ).json()["lastUpdated"]
-                        text_image = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/text?{}".format(
-                                challenge_id, captcha_time
-                            )
-                        ).content
-                        drag_icons = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/drag-icons?{}".format(
-                                challenge_id, captcha_time
-                            )
-                        ).content
-                        drop_target = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/drop-target?{}".format(
-                                challenge_id, captcha_time
-                            )
-                        ).content
-                        data = {}
-                        try:
-                            captcha = break_interactive_captcha(text_image, drag_icons)
-                            data = {"answer": captcha}
-                        except Exception as e:
-                            print(
-                                "The interactive captcha has been presented. Automatic captcha resolution failed because: {}".format(
-                                    str(e)
-                                )
-                            )
-                            print("Do you want to solve it via Telegram? (Y/n)")
-                            config.predetermined_input[:] = (
-                                []
-                            )  # Unholy way to clear a ListProxy object
-                            answer = read(values=["y", "Y", "n", "N"], default="y")
-                            if answer.lower() == "n":
-                                sys.exit("Captcha error! (Interactive)")
-
-                            sendToBot(self, "", Photo=text_image)
-                            sendToBot(
-                                self,
-                                "Please send the number of the correct image (1, 2, 3 or 4)",
-                                Photo=drag_icons,
-                            )
-                            print("Check your Telegram and do it fast. The captcha expires quickly")
-                            captcha_time = time.time()
-                            while True:
-                                response = getUserResponse(self, fullResponse=True)
-                                if response == []:
-                                    time.sleep(5)
-                                    continue
-                                response = response[-1]
-                                if response["date"] < captcha_time:
-                                    time.sleep(5)
-                                    continue
-                                else:
-                                    captcha = response["text"]
-                                    try:
-                                        captcha = int(captcha) - 1
-                                        data = {"answer": captcha}
-                                        break
-                                    except ValueError:
-                                        print("You sent {}. Please send only a number (1, 2, 3 or 4)".format(captcha))
-                                        time.sleep(5)
-                                        continue
-                                time.sleep(5)
-                        captcha_sent = self.s.post(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB".format(
-                                challenge_id
-                            ),
-                            json=data,
-                        ).json()
-                        if captcha_sent["status"] == "solved":
-                            self.headers = {
-                                "Accept": "*/*",
-                                "Accept-Language": self.accept_language,
-                                "Accept-Encoding": "gzip, deflate, br",
-                                "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                                "Access-Control-Request-Method": "POST",
-                                "Origin": "https://lobby.ikariam.gameforge.com",
-                                "Referer": "https://lobby.ikariam.gameforge.com/",
-                                "Sec-Fetch-Dest": "empty",
-                                "Sec-Fetch-Mode": "no-cors",
-                                "Sec-Fetch-Site": "same-site",
-                                "TE": "trailers",
-                                "TNT-Installation-Id": "",
-                                "Gf-Challenge-Id": challenge_id,
-                                "User-Agent": self.user_agent,
-                            }
-                            self.s.headers.clear()
-                            self.s.headers.update(self.headers)
-                            data = {
-                                "identity": self.mail,
-                                "password": self.password,
-                                "locale": self.locale,
-                                "gfLang": self.gf_lang,
-                                "gameId": platformGameId,
-                                "gameEnvironmentId": gameEnvironmentId,
-                                "blackbox": self.blackbox,
-                            }
-                            r = self.s.post(
-                                "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                            )
-                            if "gf-challenge-id" in r.headers:
-                                self.logger.error("Failed to solve interactive captcha!")
-                                print("Failed to solve interactive captcha, trying again!")
-                                continue
-                            else:
-                                break
-
-                if 'token' not in r.text:
-                    print("Failed to log in...")
-                    print(f"Expected to get token in response to login request but instead got code {r.status_code} and body {r.text}")
-                    print(
-                        "Login failed. This may be caused by invalid credentials, a rejected manual blackbox payload/token, or a Gameforge challenge."
-                    )
-                    if self.padre:
-                        print(
-                            "Before using the cookie fallback, you can try a browser-generated manual blackbox payload."
-                        )
-                        if self.__ask_manual_blackbox_payload(allow_skip=True):
-                            print("Retrying lobby login with the manual blackbox payload...")
-                            self.headers = {
-                                "Accept": "*/*",
-                                "Accept-Language": self.accept_language,
-                                "Accept-Encoding": "gzip, deflate, br",
-                                "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                                "Access-Control-Request-Method": "POST",
-                                "Origin": "https://lobby.ikariam.gameforge.com",
-                                "Referer": "https://lobby.ikariam.gameforge.com/",
-                                "Sec-Fetch-Dest": "empty",
-                                "Sec-Fetch-Mode": "no-cors",
-                                "Sec-Fetch-Site": "same-site",
-                                "TE": "trailers",
-                                "TNT-Installation-Id": "",
-                                "User-Agent": self.user_agent,
-                            }
-                            self.s.headers.clear()
-                            self.s.headers.update(self.headers)
-                            data["locale"] = self.locale
-                            data["gfLang"] = self.gf_lang
-                            data["blackbox"] = self.blackbox
-                            r = self.s.post(
-                                "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                            )
-                            if 'token' not in r.text:
-                                print("Manual blackbox payload login failed.")
-                                print(f"Expected to get token in response to login request but instead got code {r.status_code} and body {r.text}")
-
-                if 'token' not in r.text:
-                    auth_token = self.__ask_lobby_cookie()
-                else:
-                    # get the authentication token and set the cookie
-                    ses_json = json.loads(r.text, strict=False)
-                    auth_token = ses_json["token"]
-                    cookie_obj = requests.cookies.create_cookie(
-                        domain=".gameforge.com",
-                        name="gf-token-production",
-                        value=auth_token,
-                    )
-                    self.s.cookies.set_cookie(cookie_obj)
-
-            # set the lobby cookie in shared for all world server accounts
-
-            lobby_data = dict()
-            lobby_data["lobby"] = dict()
-            lobby_data["lobby"]["gf-token-production"] = auth_token
-            self.setSessionData(lobby_data, shared=True)
-        else:
-            self.logger.info("Using old lobby cookie")
-
-        # get accounts
-        self.headers = {
+        headers = {
             "Host": "lobby.ikariam.gameforge.com",
-            "User-Agent": self.user_agent,
-            "Accept": "application/json",
-            "Accept-Language": self.accept_language,
-            "Accept-Encoding": "gzip, deflate",
-            "Referer": "https://lobby.ikariam.gameforge.com/{}/hub".format(self.locale.replace('-', '_')),
-            "Authorization": "Bearer {}".format(self.s.cookies["gf-token-production"]),
-            "DNT": "1",
-            "Connection": "close",
-        }
-        self.s.headers.clear()
-        self.s.headers.update(self.headers)
-        r = self.s.get("https://lobby.ikariam.gameforge.com/api/users/me/accounts")
-        accounts = json.loads(r.text, strict=False)
-
-        # get servers
-        self.headers = {
-            "Host": "lobby.ikariam.gameforge.com",
-            "User-Agent": self.user_agent,
-            "Accept": "application/json",
-            "Accept-Language": self.accept_language,
-            "Accept-Encoding": "gzip, deflate",
-            "Referer": "https://lobby.ikariam.gameforge.com/{}/hub".format(self.locale.replace('-', '_')),
-            "Authorization": "Bearer {}".format(self.s.cookies["gf-token-production"]),
-            "DNT": "1",
-            "Connection": "close",
-        }
-        self.s.headers.clear()
-        self.s.headers.update(self.headers)
-        r = self.s.get("https://lobby.ikariam.gameforge.com/api/servers")
-        servers = json.loads(r.text, strict=False)
-
-        if not self.logged:
-
-            if (
-                len([account for account in accounts if account["blocked"] is False])
-                == 1
-            ):
-                self.account = [
-                    account for account in accounts if account["blocked"] is False
-                ][0]
-            else:
-                print("With which account do you want to log in?\n")
-
-                max_name = max(
-                    [
-                        len(account["name"])
-                        for account in accounts
-                        if account["blocked"] is False
-                    ]
-                )
-                i = 0
-                for account in [
-                    account for account in accounts if account["blocked"] is False
-                ]:
-                    server = account["server"]["language"]
-                    mundo = account["server"]["number"]
-                    account_group = account["accountGroup"]
-                    server_lang = None
-                    world, server_lang = [
-                        (srv["name"], srv["language"])
-                        for srv in servers
-                        if srv["accountGroup"] == account_group
-                    ][0]
-                    try: lastlogin =  lastloginTimetoString(account["lastLogin"])
-                    except: lastlogin = 'Unknown'
-
-                    i += 1
-                    pad = " " * (max_name - len(account["name"]))
-                    print(
-                        "({:d}) {}{} [{} - {} - {}]".format(
-                            i, account["name"], pad, lastlogin, server_lang, world
-                        )
-                    )
-                num = read(min=1, max=i)
-                self.account = [
-                    account for account in accounts if account["blocked"] is False
-                ][num - 1]
-            self.username = self.account["name"]
-            self.login_servidor = self.account["server"]["language"]
-            self.account_group = self.account["accountGroup"]
-            self.mundo = str(self.account["server"]["number"])
-
-            self.word, self.servidor = [
-                (srv["name"], srv["language"])
-                for srv in servers
-                if srv["accountGroup"] == self.account_group
-            ][0]
-
-            config.infoUser = "Server:{}".format(self.servidor)
-            config.infoUser += ", World:{}".format(self.word)
-            config.infoUser += ", Player:{}".format(self.username)
-            setLoggedInPlayer(self.username)
-            banner()
-
-        self.host = "s{}-{}.ikariam.gameforge.com".format(self.mundo, self.servidor)
-        self.urlBase = "https://{}/index.php?".format(self.host)
-
-        self.headers = {
-            "Host": self.host,
             "User-Agent": self.user_agent,
             "Accept": "*/*",
             "Accept-Language": self.accept_language,
-            "Accept-Encoding": "gzip, deflate, br",
-            "Referer": "https://{}".format(self.host),
-            "X-Requested-With": "XMLHttpRequest",
-            "Origin": "https://{}".format(self.host),
+            "Accept-Encoding": "gzip, deflate",
             "DNT": "1",
-            "Connection": "keep-alive",
-            "Pragma": "no-cache",
-            "Cache-Control": "no-cache",
+            "Connection": "close",
+            "Referer": "https://lobby.ikariam.gameforge.com/",
+            "Authorization": "Bearer " + gf_token,
         }
+        c.headers.clear()
+        c.headers.update(headers)
+        resp = await c.get("https://lobby.ikariam.gameforge.com/api/users/me")
+        if resp.status_code == 200:
+            return True
+        c.cookies.clear()
+        return False
 
-        sessionData = self.getSessionData()
-
-        used_old_cookies = False
-        # if there are cookies stored, try to use them
-        if "cookies" in sessionData and self.logged is False:
-            # create a new temporary session object
-            old_s = requests.Session()
-            # set the headers
-            old_s.headers.clear()
-            old_s.headers.update(self.headers)
-            # set the cookies to test
-            cookie_dict = sessionData["cookies"]
-            self.__restore_cookies(old_s.cookies, cookie_dict)
-            self.__update_proxy(obj=old_s, sessionData=sessionData)
-            try:
-                # make a request to check the connection
-                old_resp = old_s.get(self.urlBase, verify=config.do_ssl_verify)
-                html = old_resp.text
-            except Exception:
-                self.__proxy_error()
-
-            cookies_are_valid = self.__isExpired(html) is False
-            # A valid-looking response that is actually the session-rotation
-            # payload (or a 404) means the stored cookies belong to a session
-            # that another login (browser/device) already took over. In that
-            # case the bot should not reuse them: a fresh login will win the
-            # session back from the other device.
-            if cookies_are_valid and self.__isSessionRotated(html, response=old_resp):
-                self.logger.warning("Stored cookies were invalidated by another active session; performing a fresh login")
-                cookies_are_valid = False
-            if cookies_are_valid and old_resp.status_code == 404:
-                self.logger.warning("Stored cookies returned 404; performing a fresh login")
-                cookies_are_valid = False
-            if cookies_are_valid:
-                self.logger.info("using old cookies")
-                used_old_cookies = True
-                # assign the old cookies to the session object
-                self.__restore_cookies(self.s.cookies, cookie_dict)
-                # set the proxy
-                self.__update_proxy(sessionData=sessionData)
-                # set the headers
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-
-        # login as normal and get new cookies
-        if used_old_cookies is False:
-            self.__load_new_blackbox_token()
-            self.logger.warning("using new cookies")
-            self.headers = {
-                "authority": "lobby.ikariam.gameforge.com",
-                "method": "POST",
-                "path": "/api/users/me/loginLink",
-                "scheme": "https",
-                "accept": "application/json",
-                "accept-encoding": "gzip, deflate, br",
-                "accept-language": self.accept_language,
-                "authorization": "Bearer " + self.s.cookies["gf-token-production"],
-                "content-type": "application/json",
-                "origin": "https://lobby.ikariam.gameforge.com",
-                "referer": "https://lobby.ikariam.gameforge.com/{}/accounts".format(self.locale.replace('-', '_')),
-                "user-agent": self.user_agent,
-            }
-            self.s.headers.clear()
-            self.s.headers.update(self.headers)
-            data = {
-                "server": {"language": self.login_servidor, "number": self.mundo},
-                "clickedButton": "account_list",
-                "id": self.account["id"],
-                "blackbox": self.blackbox,
-            }
-            resp = self.s.post(
-                "https://lobby.ikariam.gameforge.com/api/users/me/loginLink", json=data
-            )
-            respJson = json.loads(resp.text)
-            skipGetCookie = False
-            if "url" not in respJson:
-                if retries > 0:
-                    return self.__login(retries - 1)
-                else:  # 403 is for bad user/pass and 400 is bad blackbox token?
-                    msg = (
-                        "Login Error: "
-                        + str(resp.status_code)
-                        + " "
-                        + str(resp.reason)
-                        + " "
-                        + str(resp.text)
-                    )
-                    if resp.status_code in [400, 403, 409]:
-                        msg += (
-                            "\nGameforge may have rejected the blackbox payload/token or the current lobby session. "
-                            "Manual browser cookie login is the recommended fallback."
-                        )
-                    self.logger.error(msg)
-                    if self.padre:
-                        print(msg)
-                        print(
-                            "Failed to log in... Do you want to provide the cookie manually? (Y|N): "
-                        )
-                        choice = read(values=["y", "Y", "n", "N"], empty=False)
-                        if choice in ["n", "N"]:
-                            sys.exit(msg)
-                        while True:
-                            print("• Log into the account via browser")
-                            print("• Load your city view")
-                            print("• Press F12 to open up the dev tools")
-                            print(
-                                '• In the dev tools click the tab "Application" if on Chrome or "Storage" if on Firefox'
-                            )
-                            print(
-                                '• Within this window, there should be a dropdown menu called "Cookies" on the far left'
-                            )
-                            print(
-                                '• Select the row "https://s[nubmer]-[region].ikariam.gameforge.com"'
-                            )
-                            print(
-                                '• Look in the table on the right for the entry named "ikariam"'
-                            )
-                            print("• Copy its value and paste it just below")
-
-                            ikariam_cookie = read(
-                                msg="\nEnter ikariam cookie manually: "
-                            ).split("=")[-1]
-                            cookie_obj = requests.cookies.create_cookie(
-                                domain=self.host, name="ikariam", value=ikariam_cookie
-                            )
-                            self.s.cookies.set_cookie(cookie_obj)
-                            try:
-                                # make a request to check the connection
-                                html = self.s.get(
-                                    self.urlBase, verify=config.do_ssl_verify
-                                ).text
-                            except Exception:
-                                self.__proxy_error()
-                            skipGetCookie = cookies_are_valid = (
-                                self.__isExpired(html) is False
-                            )
-                            if not cookies_are_valid:
-                                print(
-                                    "This cookie is expired. Do you want to try again? (Y|N): "
-                                )
-                                choice = read(values=["y", "Y", "n", "N"], empty=False)
-                                if choice in ["n", "N"]:
-                                    sys.exit(msg)
-                                continue
-                            # TODO check if account is actually the one associated with this email / pass
-                            break
-                    else:
-                        self.logger.error("I wanted to ask user for ikariam cookie, but he wasn't looking")
-                        sys.exit(msg)
-
-            if not skipGetCookie:
-                url = respJson["url"]
-                match = re.search(
-                    r"https://s\d+-\w{2}\.ikariam\.gameforge\.com/index\.php\?", url
-                )
-                if match is None:
-                    sys.exit("Error")
-
-                # set the headers
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-
-                # set the proxy
-                self.__update_proxy(sessionData=sessionData)
-
-                # use the new cookies instead, invalidate the old ones
-                try:
-                    html = self.s.get(url, verify=config.do_ssl_verify).text
-                except Exception:
-                    self.__proxy_error()
-
-        if self.__isInVacation(html):
-            msg = "The account went into vacation mode"
-            if self.padre:
-                print(msg)
-            else:
-                sendToBot(self, msg)
-            os._exit(0)
-        if self.__isExpired(html):
-            if retries > 0:
-                return self.__login(retries - 1)
-            if self.padre:
-                msg = "Login error."
-                print(msg)
-                os._exit(0)
-            raise Exception("Couldn't log in")
-
-        if not used_old_cookies:
-            self.__saveNewCookies()
-
-        self.logged = True
-
-        # --- Developer runtime info ---
-        self.dev_api_host = self.host
-        self.dev_url_base = self.urlBase
-
-        cookies = self.s.cookies.get_dict()
-        self.dev_ikariam_cookie = cookies.get("ikariam")
-        self.dev_gf_token = cookies.get("gf-token-production")
-
-    def __backoff(self):
-        self.logger.info("__backoff()")
-        if self.padre is False:
-            time.sleep(5 * random.randint(0, 10))
-
-    def __isSessionAlive(self):
-        """Checks with a light request whether the session is still valid. Some error
-        pages look like an expired session, and logging in again would invalidate the
-        session of every other running task
-        Returns
-        -------
-        alive : bool or None
-            None if it could not be determined
-        """
-        try:
-            response = self.s.get(
-                self.urlBase + "view=updateGlobalData&ajax=1",
-                verify=config.do_ssl_verify,
-                timeout=60,
-                allow_redirects=False,
-            )
-        except requests.exceptions.RequestException:
+    async def _is_session_alive(self):
+        """Checks with a light request whether the session is still valid."""
+        client = self.s
+        if client is None:
             return None
-        # an expired session gets a redirect or a reload command to the lobby
+        self._mark_inflight(client)
+        try:
+            response = await client.get(
+                self.urlBase + "view=updateGlobalData&ajax=1",
+                timeout=60.0,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            return None
+        finally:
+            await self._release_client(client)
         location = response.headers.get("Location", "")
         if (urllib.parse.urlsplit(location).hostname or "") == "lobby.ikariam.gameforge.com":
             return False
-        if self.__isSessionRotated(response.text, response=response):
+        if self._is_session_rotated(response.text, response=response):
             return False
         try:
-            alive = response.status_code == 200 and json.loads(response.text)[0][0] == "updateGlobalData"
+            alive = (
+                response.status_code == 200
+                and json.loads(response.text)[0][0] == "updateGlobalData"
+            )
         except (ValueError, IndexError, KeyError, TypeError):
             alive = False
         return True if alive else None
 
-    def __sessionExpired(self):
-        self.logger.info("__sessionExpired()")
-        self.__backoff()
+    def _disk_cookies_updated(self, stored_cookies):
+        if not isinstance(stored_cookies, dict) or not stored_cookies:
+            return False
+        cur_php = _get_cookie_value(self.s.cookies, "PHPSESSID") if self.s else None
+        cur_ikariam = _get_cookie_value(self.s.cookies, "ikariam") if self.s else None
+        stored_php = stored_cookies.get("PHPSESSID")
+        stored_ikariam = stored_cookies.get("ikariam")
+        php_changed = bool(stored_php and cur_php != stored_php)
+        ikariam_changed = bool(stored_ikariam and cur_ikariam != stored_ikariam)
+        return php_changed or ikariam_changed
 
-        sessionData = self.getSessionData()
-
-        try:
-            if self.s.cookies["PHPSESSID"] != sessionData["cookies"]["PHPSESSID"]:
-                self.__getCookie(sessionData)
-            else:
-                try:
-                    self.__login(3)
-                except Exception:
-                    self.__sessionExpired()
-        except KeyError:
-            try:
-                self.__login(3)
-            except Exception:
-                self.__sessionExpired()
-
-    def __proxy_error(self):
-        sessionData = self.getSessionData()
-        if "proxy" not in sessionData or sessionData["proxy"]["set"] is False:
-            sys.exit("network error")
-        elif self.padre is True:
-            print("There seems to be a problem connecting to ikariam.")
-            print("Do you want to disable the proxy? [Y/n]")
-            rta = read(values=["y", "Y", "n", "N", ""])
-            if rta.lower() == "n":
-                sys.exit()
-            else:
-                sessionData["proxy"]["set"] = False
-                self.setSessionData(sessionData)
-                print("Proxy disabled, try again.")
-                enter()
-                sys.exit()
-        else:
-            msg = "Network error. Consider disabling the proxy."
-            sendToBot(self, msg)
-            sys.exit()
-
-    def __update_proxy(self, *, obj=None, sessionData=None):
-        # set the proxy
-        if obj is None:
-            obj = self.s
-        if sessionData is None:
+    async def _session_expired(self):
+        self.logger.info("_session_expired()")
+        async with self._get_auth_lock():
             sessionData = self.getSessionData()
-        if "proxy" in sessionData and sessionData["proxy"]["set"] is True:
-            obj.proxies.update(sessionData["proxy"]["conf"])
-        else:
-            # update({}) wouldn't remove an already-set proxy; clear() does.
-            obj.proxies.clear()
+            stored_cookies = (
+                sessionData.get("cookies") if isinstance(sessionData, dict) else None
+            )
+            if self._disk_cookies_updated(stored_cookies):
+                await self._get_cookie(sessionData)
+                return
 
-    def __checkCookie(self):
-        self.logger.info("__checkCookie()")
-        sessionData = self.getSessionData()
+            if self._is_executor_managed():
+                self._notify_expired("session_expired")
+                raise SessionExpiredError("Session expired")
 
-        try:
-            stored_ikariam = sessionData["cookies"].get("ikariam")
-            imported = getattr(self, "_stored_ikariam", None) != stored_ikariam
-            self._stored_ikariam = stored_ikariam
-            if imported or self.s.cookies["PHPSESSID"] != sessionData["cookies"]["PHPSESSID"]:
-                self.__getCookie(sessionData)
-        except KeyError:
-            try:
-                self.__login(3)
-            except Exception:
-                self.__sessionExpired()
+            # Standalone non-executor fallback: try refreshing from saved session
+            await asyncio.sleep(5 * random.randint(0, 10))
+            sessionData = self.getSessionData()
+            stored_cookies = (
+                sessionData.get("cookies") if isinstance(sessionData, dict) else None
+            )
+            if self._disk_cookies_updated(stored_cookies):
+                await self._get_cookie(sessionData)
+                return
+            self._print_session_rotated("Session expired")
+            raise SessionExpiredError("Session expired")
 
-    def __token(self):
-        """Generates a valid actionRequest token from the session, or reuses
-        the one already stored for this account/world/server if it has one
-        Returns
-        -------
-        token : str
-            a string representing a valid actionRequest token
-        """
+    async def _check_cookie(self):
+        self.logger.info("_check_cookie()")
+        async with self._get_auth_lock():
+            sessionData = self.getSessionData()
+            await self._ensure_client_locked(sessionData=sessionData)
+            stored_cookies = (
+                sessionData.get("cookies") if isinstance(sessionData, dict) else None
+            )
+            if isinstance(stored_cookies, dict) and stored_cookies:
+                stored_ikariam = stored_cookies.get("ikariam")
+                stored_php = stored_cookies.get("PHPSESSID")
+                cur_ikariam = _get_cookie_value(self.s.cookies, "ikariam")
+                cur_php = _get_cookie_value(self.s.cookies, "PHPSESSID")
+                prev_ikariam = getattr(self, "_stored_ikariam", None)
+                prev_php = getattr(self, "_stored_php", None)
+
+                ikariam_changed = stored_ikariam is not None and (
+                    (prev_ikariam is not None and prev_ikariam != stored_ikariam)
+                    or (prev_ikariam is None and cur_ikariam != stored_ikariam)
+                )
+                php_changed = stored_php is not None and (
+                    (prev_php is not None and prev_php != stored_php)
+                    or (prev_php is None and cur_php != stored_php)
+                )
+
+                if stored_ikariam is not None:
+                    self._stored_ikariam = stored_ikariam
+                if stored_php is not None:
+                    self._stored_php = stored_php
+
+                if ikariam_changed or php_changed:
+                    await self._get_cookie(sessionData)
+
+    async def _token(self):
+        """Return a valid actionRequest token, serializing refreshes with ``_token_lock``."""
         sessionData = self.getSessionData()
         token = sessionData.get("actionRequestToken")
         if token:
             return token
-        html = self.get()
-        if self.__isSessionRotated(html):
-            self.__printSessionRotated()
-            sys.exit(1)
-        match = re.search(r'actionRequest"?:\s*"(.*?)"', html)
-        if match is None:
-            self.__printSessionRotated()
-            sys.exit(1)
-        token = match.group(1)
-        # self.get() may have logged in again, don't write back the old cookies
-        sessionData = self.getSessionData()
-        sessionData.pop("shared", None)
-        sessionData["actionRequestToken"] = token
-        self.setSessionData(sessionData)
-        return token
 
-    def get(
-        self, url='', params={}, ignoreExpire=False, noIndex=False, fullResponse=False, noQuery=False, **kwargs
+        async with self._get_token_lock():
+            sessionData = self.getSessionData()
+            token = sessionData.get("actionRequestToken")
+            if token:
+                return token
+
+            html = await self.get()
+            if self._is_session_rotated(html):
+                self._print_session_rotated()
+                sys.exit(1)
+            match = re.search(r'actionRequest"?:\s*"(.*?)"', html)
+            if match is None:
+                self._print_session_rotated()
+                sys.exit(1)
+            token = match.group(1)
+            with session_data_lock():
+                sessionData = self.getSessionData()
+                sessionData.pop("shared", None)
+                sessionData["actionRequestToken"] = token
+                self.setSessionData(sessionData)
+            return token
+
+    async def get(
+        self,
+        url="",
+        params=None,
+        ignoreExpire=False,
+        noIndex=False,
+        fullResponse=False,
+        noQuery=False,
+        **kwargs,
     ):
-        """Sends get request to ikariam
-        Parameters
-        ----------
-        url : str
-            this string will be appended to the end of the urlBase of the Session object. urlBase will look like: 'https://s(number)-(country).ikariam.gameforge.com/index.php?'
-        params : dict
-            dictionary containing key-value pairs which represent the parameteres of the get request
-        ignoreExpire: bool
-            if set to True it will ignore if the current session is expired and will simply return whatever response it gets. If it's set to False, it will make sure that the current session is not expired before sending the get request, if it's expired it will login again. If the page only looks expired and the session is not known to be expired, the request is retried once and then IkariamErrorPage is raised
-        noIndex : bool
-            if set to True it will remove 'index.php' from the end of urlBase before appending url params and sending the get request
-        fullResponse : bool
-            if set to True it will retrn the full response object instead of the string containing html or json data
-
-        Returns
-        -------
-        html : str
-            response from the server
-        """
-        self.__checkCookie()
-        self.__update_proxy()
-        self.__useWarmConnections(url, params)
+        """Send an async GET request to Ikariam."""
+        params_arg = dict(params) if isinstance(params, dict) else (list(params) if isinstance(params, (list, tuple)) else params)
+        req_kwargs = dict(kwargs)
+        if "allow_redirects" in req_kwargs:
+            req_kwargs["follow_redirects"] = bool(req_kwargs.pop("allow_redirects"))
+        req_kwargs.pop("verify", None)
 
         if noIndex:
-            url = self.urlBase.replace("index.php", "") + url
+            target_url = self.urlBase.replace("index.php", "") + url
         else:
-            url = self.urlBase + url
+            target_url = self.urlBase + url
         if noQuery:
-            url = url.replace('?','')
+            target_url = target_url.replace("?", "")
+        merged_url = _merge_url_params(target_url, params_arg)
+
         error_page_retried = False
-        warm_retried = False
         while True:
+            await self._check_cookie()
+            client = self.s
             try:
-                self.requestHistory.append(
-                    {
-                        "method": "GET",
-                        "url": url,
-                        "params": params,
-                        "payload": None,
-                        "proxies": self.s.proxies,
-                        "headers": dict(self.s.headers),
-                        "response": None,
-                    }
-                )
-                self.logger.debug(f"About to send: {str(self.requestHistory[-1])}")
-                response = self.s.get(
-                    url, params=params, verify=config.do_ssl_verify, timeout=300, **kwargs
-                )
-                self.requestHistory[-1]["response"] = {
+                req_entry = {
+                    "method": "GET",
+                    "url": merged_url,
+                    "params": params_arg or {},
+                    "payload": None,
+                    "proxies": self._proxy_signature,
+                    "headers": dict(client.headers),
+                    "response": None,
+                }
+                self.requestHistory.append(req_entry)
+                self.logger.debug(f"About to send: {str(req_entry)}")
+
+                before_php = _get_cookie_value(client.cookies, "PHPSESSID")
+                before_ikariam = _get_cookie_value(client.cookies, "ikariam")
+                self._mark_inflight(client)
+                try:
+                    response = await client.get(merged_url, params=None, **req_kwargs)
+                finally:
+                    await self._release_client(client)
+
+                after_php = _get_cookie_value(client.cookies, "PHPSESSID")
+                after_ikariam = _get_cookie_value(client.cookies, "ikariam")
+                if (after_php and after_php != before_php) or (
+                    after_ikariam and after_ikariam != before_ikariam
+                ):
+                    await self._persist_rotated_cookies(client, after_php, after_ikariam)
+
+                req_entry["response"] = {
                     "status": response.status_code,
-                    "elapsed": response.elapsed.total_seconds(),
+                    "elapsed": _response_elapsed(response),
                     "headers": dict(response.headers),
                     "text": response.text,
                 }
                 html = response.text
 
-                # modifica redirect 302
+                # Direct 302 redirect to lobby
                 if response.status_code == 302:
-                    location = response.headers.get('Location', '')
-                    if 'lobby.ikariam.gameforge.com' in location:
+                    location = response.headers.get("Location", "")
+                    if "lobby.ikariam.gameforge.com" in location:
                         self.logger.error(f"Redirected to lobby: {location}")
-                        self.__printSessionRotated()
+                        self._print_session_rotated()
                         sys.exit(1)
 
-                # session rotated, redirect followed by requests (final status 200)
-                for resp in response.history:
+                # Followed redirect history to lobby
+                for resp in getattr(response, "history", None) or []:
                     if resp is not None and resp.status_code == 302:
-                        location = resp.headers.get('Location', '')
-                        if 'lobby.ikariam.gameforge.com' in location:
+                        location = resp.headers.get("Location", "")
+                        if "lobby.ikariam.gameforge.com" in location:
                             self.logger.error(f"Redirected to lobby: {location}")
-                            self.__printSessionRotated()
+                            self._print_session_rotated()
                             sys.exit(1)
 
-                # handle 404 processes
+                # Handle 404
                 if response.status_code == 404:
-                    # Check if the 404 is coming from the actual Ikariam host
-                    if self.host in url:
-                        self.logger.error(f"404 Not Found received from Ikariam: {url}")
-                        # Only expire session if the main entry point fails
-                        if "index.php" in url:
-                            self.__printSessionRotated()
+                    if self.host in target_url:
+                        self.logger.error(f"404 Not Found received from Ikariam: {target_url}")
+                        if "index.php" in target_url:
+                            self._print_session_rotated()
                             sys.exit(1)
                     else:
-                        # Local Web Server or external 404 should not trigger re-login
-                        self.logger.warning(f"Local/External 404 detected at: {url}. Ignoring.")
+                        self.logger.warning(f"Local/External 404 detected at: {target_url}. Ignoring.")
                         return response if fullResponse else html
 
-                if self.__test_server_maintenace(html):
+                if self._test_server_maintenance(html):
                     self.logger.warning("Ikariam world backup is in progress, waiting 10 mins.")
-                    time.sleep(10 * 60)
-                    raise requests.exceptions.ConnectionError  # repeat after 10 minutes
-                if ignoreExpire is False and self.__isExpired(html) and self.__isSessionAlive() is not False:
-                    if error_page_retried:
-                        raise IkariamErrorPage(url)
-                    self.logger.warning(f"Ikariam returned an error page, retrying: {url}")
-                    error_page_retried = True
-                    time.sleep(5)
+                    await asyncio.sleep(10 * 60)
                     continue
+
+                if (
+                    self._is_executor_managed()
+                    and ignoreExpire is False
+                    and self._is_in_vacation(html)
+                ):
+                    self._notify_expired("vacation_mode")
+                    raise SessionExpiredError("The account went into vacation mode")
+
+                if (
+                    ignoreExpire is False
+                    and self._is_expired(html)
+                    and await self._is_session_alive() is not False
+                ):
+                    if error_page_retried:
+                        raise IkariamErrorPage(target_url)
+                    self.logger.warning(f"Ikariam returned an error page, retrying: {target_url}")
+                    error_page_retried = True
+                    await asyncio.sleep(5)
+                    continue
+
                 if ignoreExpire is False:
-                    assert self.__isExpired(html) is False
-                if self.__isSessionRotated(html, response=response):
-                    self.__printSessionRotated()
+                    assert self._is_expired(html) is False
+
+                if self._is_session_rotated(html, response=response):
+                    self._print_session_rotated()
                     sys.exit(1)
-                # --- update developer runtime info ---
+
                 try:
                     self.dev_api_host = self.host
                     self.dev_url_base = self.urlBase
-                    cookies = self.s.cookies.get_dict()
+                    cookies = _cookie_dict(client.cookies)
                     self.dev_ikariam_cookie = cookies.get("ikariam")
                     self.dev_gf_token = cookies.get("gf-token-production")
                 except Exception:
                     pass
 
-                if fullResponse:
-                    return response
-                else:
-                    return html
+                return response if fullResponse else html
             except AssertionError:
-                self.__sessionExpired()
-            except requests.exceptions.ConnectionError:
-                if self._warmer is not None and not warm_retried:
-                    # Ikariam can close a connection opened in advance just as it is used, try again at once
-                    warm_retried = True
-                    continue
-                self.logger.warning(f"Connection error occured, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
-                time.sleep(ConnectionError_wait)
-            except requests.exceptions.Timeout:
-                self.logger.warning(f"5 minute timeout occured on request, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
-                time.sleep(ConnectionError_wait)
+                await self._session_expired()
+            except httpx.UnsupportedProtocol:
+                raise
+            except httpx.TimeoutException:
+                self.logger.warning(
+                    f"Timeout occurred on request, retrying in {ConnectionError_wait}s\n{str(params_arg) + ' --> ' + merged_url}"
+                )
+                await asyncio.sleep(ConnectionError_wait)
+            except httpx.TransportError:
+                self.logger.warning(
+                    f"Connection error occurred, retrying in {ConnectionError_wait}s\n{str(params_arg) + ' --> ' + merged_url}"
+                )
+                await asyncio.sleep(ConnectionError_wait)
 
-    def post(
-        self, url='', payloadPost={}, params={}, ignoreExpire=False, noIndex=False, fullResponse = False, noQuery=False, **kwargs
+    async def post(
+        self,
+        url="",
+        payloadPost=None,
+        params=None,
+        ignoreExpire=False,
+        noIndex=False,
+        fullResponse=False,
+        noQuery=False,
+        **kwargs,
     ):
-        """Sends post request to ikariam
-        Parameters
-        ----------
-        url : str
-            this string will be appended to the end of the urlBase of the Session object. urlBase will look like: 'https://s(number)-(country).ikariam.gameforge.com/index.php?'
-        payloadPost : dict
-            dictionary containing key-value pairs which represent the payload of the post request
-        params : dict
-            dictionary containing key-value pairs which represent the parameteres of the post request
-        ignoreExpire: bool
-            if set to True it will ignore if the current session is expired and will simply return whatever response it gets. If it's set to False, it will make sure that the current session is not expired before sending the post request, if it's expired it will login again. If the page only looks expired and the session is not known to be expired, IkariamErrorPage is raised without sending the request again
-        noIndex : bool
-            if set to True it will remove 'index.php' from the end of urlBase before appending url and params and sending the post request
-
-        Returns
-        -------
-        html : str
-            response from the server
-        """
+        """Send an async POST request to Ikariam."""
         url_original = url
-        payloadPost_original = payloadPost
-        params_original = params
-        self.__checkCookie()
-        self.__update_proxy()
-        self.__useWarmConnections(url, params, payloadPost)
-
-        # add the request id
-        token = self.__token()
-        url = url.replace(actionRequest, token)
-        if "actionRequest" in payloadPost:
-            payloadPost["actionRequest"] = token
-        if "actionRequest" in params:
-            params["actionRequest"] = token
-
-        if noIndex:
-            url = self.urlBase.replace("index.php", "") + url
+        if payloadPost is None:
+            payload_original = {}
+        elif isinstance(payloadPost, dict):
+            payload_original = dict(payloadPost)
+        elif isinstance(payloadPost, (list, tuple)):
+            payload_original = list(payloadPost)
         else:
-            url = self.urlBase + url
-        if noQuery:
-            url = url.replace('?','')
-        warm_retried = False
+            payload_original = payloadPost
+
+        if params is None:
+            params_original = None
+        elif isinstance(params, dict):
+            params_original = dict(params)
+        elif isinstance(params, (list, tuple)):
+            params_original = list(params)
+        else:
+            params_original = params
+
+        req_kwargs = dict(kwargs)
+        if "allow_redirects" in req_kwargs:
+            req_kwargs["follow_redirects"] = bool(req_kwargs.pop("allow_redirects"))
+        req_kwargs.pop("verify", None)
+
+        wrong_request_id_retries = 0
         while True:
+            await self._check_cookie()
+            token = await self._token()
+
+            if isinstance(payload_original, dict):
+                payload_send = dict(payload_original)
+                if "actionRequest" in payload_send:
+                    payload_send["actionRequest"] = token
+            elif isinstance(payload_original, list):
+                payload_send = [
+                    (item[0], token if item[0] == "actionRequest" else item[1])
+                    if isinstance(item, (list, tuple)) and len(item) == 2
+                    else item
+                    for item in payload_original
+                ]
+            elif isinstance(payload_original, str):
+                payload_send = payload_original.replace(actionRequest, token)
+            elif isinstance(payload_original, bytes):
+                payload_send = payload_original.replace(
+                    actionRequest.encode("utf-8"), token.encode("utf-8")
+                )
+            else:
+                payload_send = payload_original
+
+            if params_original is None:
+                params_send = None
+            elif isinstance(params_original, dict):
+                params_send = dict(params_original)
+                if "actionRequest" in params_send:
+                    params_send["actionRequest"] = token
+            elif isinstance(params_original, list):
+                params_send = [
+                    (item[0], token if item[0] == "actionRequest" else item[1])
+                    if isinstance(item, (list, tuple)) and len(item) == 2
+                    else item
+                    for item in params_original
+                ]
+            else:
+                params_send = params_original
+
+            target_url = url_original.replace(actionRequest, token)
+            if noIndex:
+                target_url = self.urlBase.replace("index.php", "") + target_url
+            else:
+                target_url = self.urlBase + target_url
+            if noQuery:
+                target_url = target_url.replace("?", "")
+            merged_url = _merge_url_params(target_url, params_send)
+
+            client = self.s
             try:
-                self.requestHistory.append(
-                    {
-                        "method": "POST",
-                        "url": url,
-                        "params": params,
-                        "payload": payloadPost,
-                        "proxies": self.s.proxies,
-                        "headers": dict(self.s.headers),
-                        "response": None,
-                    }
-                )
-                self.logger.debug(f"About to send: {str(self.requestHistory[-1])}")
-                response = self.s.post(
-                    url,
-                    data=payloadPost,
-                    params=params,
-                    verify=config.do_ssl_verify,
-                    timeout=300,
-                    **kwargs,
-                )
-                self.requestHistory[-1]["response"] = {
+                req_entry = {
+                    "method": "POST",
+                    "url": merged_url,
+                    "params": params_send or {},
+                    "payload": payload_send,
+                    "proxies": self._proxy_signature,
+                    "headers": dict(client.headers),
+                    "response": None,
+                }
+                self.requestHistory.append(req_entry)
+                self.logger.debug(f"About to send: {str(req_entry)}")
+
+                body_kwargs = _prepare_post_body_kwargs(payload_send)
+                before_php = _get_cookie_value(client.cookies, "PHPSESSID")
+                before_ikariam = _get_cookie_value(client.cookies, "ikariam")
+                self._mark_inflight(client)
+                try:
+                    response = await client.post(
+                        merged_url, params=None, **body_kwargs, **req_kwargs
+                    )
+                finally:
+                    await self._release_client(client)
+
+                after_php = _get_cookie_value(client.cookies, "PHPSESSID")
+                after_ikariam = _get_cookie_value(client.cookies, "ikariam")
+                if (after_php and after_php != before_php) or (
+                    after_ikariam and after_ikariam != before_ikariam
+                ):
+                    await self._persist_rotated_cookies(client, after_php, after_ikariam)
+
+                req_entry["response"] = {
                     "status": response.status_code,
-                    "elapsed": response.elapsed.total_seconds(),
+                    "elapsed": _response_elapsed(response),
                     "headers": dict(response.headers),
                     "text": response.text,
                 }
                 resp = response.text
 
-                #  modifica redirect 302
                 if response.status_code == 302:
-                    location = response.headers.get('Location', '')
-                    if 'lobby.ikariam.gameforge.com' in location:
+                    location = response.headers.get("Location", "")
+                    if "lobby.ikariam.gameforge.com" in location:
                         self.logger.error(f"Redirected to lobby: {location}")
-                        self.__printSessionRotated()
+                        self._print_session_rotated()
                         sys.exit(1)
 
-                # session rotated, redirect followed by requests (final status 200)
-                for resp_hist in response.history:
+                for resp_hist in getattr(response, "history", None) or []:
                     if resp_hist is not None and resp_hist.status_code == 302:
-                        location = resp_hist.headers.get('Location', '')
-                        if 'lobby.ikariam.gameforge.com' in location:
+                        location = resp_hist.headers.get("Location", "")
+                        if "lobby.ikariam.gameforge.com" in location:
                             self.logger.error(f"Redirected to lobby: {location}")
-                            self.__printSessionRotated()
+                            self._print_session_rotated()
                             sys.exit(1)
 
-                # handle 404 processes
                 if response.status_code == 404:
-                    # If the POST was to Ikariam and failed, it's a session issue
-                    if self.host in url:
-                        self.logger.error(f"404 Not Found received from Ikariam POST: {url}")
-                        self.__printSessionRotated()
+                    if self.host in target_url:
+                        self.logger.error(f"404 Not Found received from Ikariam POST: {target_url}")
+                        self._print_session_rotated()
                         sys.exit(1)
                     else:
-                        # Probably a request to the local web server's invalid route
-                        self.logger.warning(f"Local 404 detected on POST: {url}. Ignoring.")
+                        self.logger.warning(f"Local 404 detected on POST: {target_url}. Ignoring.")
                         return response if fullResponse else resp
 
-                if self.__test_server_maintenace(resp):
+                if self._test_server_maintenance(resp):
                     self.logger.warning("Ikariam world backup is in progress, waiting 10 mins.")
-                    time.sleep(10 * 60)
-                    raise requests.exceptions.ConnectionError  # repeat after 10 minutes
-                if ignoreExpire is False and self.__isExpired(resp) and self.__isSessionAlive() is not False:
-                    # not sent again, it may be an action, which may also have used up the token
-                    sessionData = self.getSessionData()
-                    if sessionData.pop("actionRequestToken", None) is not None:
-                        sessionData.pop("shared", None)
-                        self.setSessionData(sessionData)
-                    raise IkariamErrorPage(url)
+                    await asyncio.sleep(10 * 60)
+                    continue
+
+                if (
+                    self._is_executor_managed()
+                    and ignoreExpire is False
+                    and self._is_in_vacation(resp)
+                ):
+                    self._notify_expired("vacation_mode")
+                    raise SessionExpiredError("The account went into vacation mode")
+
+                if (
+                    ignoreExpire is False
+                    and self._is_expired(resp)
+                    and await self._is_session_alive() is not False
+                ):
+                    async with self._get_token_lock():
+                        with session_data_lock():
+                            sessionData = self.getSessionData()
+                            if sessionData.pop("actionRequestToken", None) is not None:
+                                sessionData.pop("shared", None)
+                                self.setSessionData(sessionData)
+                    raise IkariamErrorPage(target_url)
+
                 if ignoreExpire is False:
-                    assert self.__isExpired(resp) is False
-                if self.__isSessionRotated(resp, response=response):
-                    self.__printSessionRotated()
+                    assert self._is_expired(resp) is False
+
+                if self._is_session_rotated(resp, response=response):
+                    self._print_session_rotated()
                     sys.exit(1)
+
                 if "TXT_ERROR_WRONG_REQUEST_ID" in resp:
                     self.logger.info("got TXT_ERROR_WRONG_REQUEST_ID, bad actionRequest")
-                    sessionData = self.getSessionData()
-                    if sessionData.pop("actionRequestToken", None) is not None:
-                        sessionData.pop("shared", None)
-                        self.setSessionData(sessionData)
-                    return self.post(
-                        url=url_original,
-                        payloadPost=payloadPost_original,
-                        params=params_original,
-                        ignoreExpire=ignoreExpire,
-                        noIndex=noIndex,
-                        fullResponse=fullResponse,
-                        noQuery=noQuery,
-                    )
-                # --- update developer runtime info ---
+                    async with self._get_token_lock():
+                        with session_data_lock():
+                            sessionData = self.getSessionData()
+                            if sessionData.get("actionRequestToken") == token:
+                                sessionData.pop("actionRequestToken", None)
+                                sessionData.pop("shared", None)
+                                self.setSessionData(sessionData)
+                    wrong_request_id_retries += 1
+                    if wrong_request_id_retries >= MAX_WRONG_REQUEST_ID_RETRIES:
+                        raise IkariamErrorPage(
+                            f"Exceeded {MAX_WRONG_REQUEST_ID_RETRIES} retries on TXT_ERROR_WRONG_REQUEST_ID: {target_url}"
+                        )
+                    continue
+
                 try:
                     self.dev_api_host = self.host
                     self.dev_url_base = self.urlBase
-                    cookies = self.s.cookies.get_dict()
+                    cookies = _cookie_dict(client.cookies)
                     self.dev_ikariam_cookie = cookies.get("ikariam")
                     self.dev_gf_token = cookies.get("gf-token-production")
                 except Exception:
                     pass
 
-                # an action consumes the token and the response carries the next one
-                # (most functions pass the action inside the url string, not in params)
                 url_query = urllib.parse.parse_qs(url_original.split("?", 1)[-1])
-                if "action" in payloadPost or "action" in params or "action" in url_query:
+                if (
+                    _has_action_field(payload_send)
+                    or _has_action_field(params_send)
+                    or "action" in url_query
+                ):
                     new_token = re.search(r'actionRequest"?:\s*"(.*?)"', resp)
-                    sessionData = self.getSessionData()
-                    if new_token:
-                        sessionData.pop("shared", None)
-                        sessionData["actionRequestToken"] = new_token.group(1)
-                        self.setSessionData(sessionData)
-                    elif sessionData.pop("actionRequestToken", None) is not None:
-                        sessionData.pop("shared", None)
-                        self.setSessionData(sessionData)
+                    async with self._get_token_lock():
+                        with session_data_lock():
+                            sessionData = self.getSessionData()
+                            if new_token:
+                                sessionData.pop("shared", None)
+                                sessionData["actionRequestToken"] = new_token.group(1)
+                                self.setSessionData(sessionData)
+                            elif sessionData.pop("actionRequestToken", None) is not None:
+                                sessionData.pop("shared", None)
+                                self.setSessionData(sessionData)
 
                 return resp if not fullResponse else response
             except AssertionError:
-                self.__sessionExpired()
-            except requests.exceptions.ConnectionError:
-                if self._warmer is not None and not warm_retried:
-                    # Ikariam can close a connection opened in advance just as it is used, try again at once
-                    warm_retried = True
-                    continue
-                self.logger.warning(f"Connection error occured, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
-                time.sleep(ConnectionError_wait)
-            except requests.exceptions.Timeout:
-                self.logger.warning(f"5 minute timeout occured on request, retrying in {ConnectionError_wait}s\n{str(params) + ' --> ' + url}")
-                time.sleep(ConnectionError_wait)
+                await self._session_expired()
+            except httpx.UnsupportedProtocol:
+                raise
+            except httpx.TimeoutException:
+                self.logger.warning(
+                    f"Timeout occurred on POST request, retrying in {ConnectionError_wait}s\n{str(params_send) + ' --> ' + merged_url}"
+                )
+                await asyncio.sleep(ConnectionError_wait)
+            except httpx.TransportError:
+                self.logger.warning(
+                    f"Connection error occurred on POST, retrying in {ConnectionError_wait}s\n{str(params_send) + ' --> ' + merged_url}"
+                )
+                await asyncio.sleep(ConnectionError_wait)
+
+    async def raw_request(
+        self,
+        method,
+        url="",
+        params=None,
+        payload=None,
+        allow_redirects=True,
+        noIndex=False,
+        noQuery=False,
+        **kwargs,
+    ):
+        """Send an async HTTP request without triggering session-expiry rotation."""
+        client = await self._ensure_client()
+        target = str(url or "")
+        if not target.startswith(("http://", "https://")):
+            if noIndex:
+                target = self.urlBase.replace("index.php", "") + target
+            else:
+                target = self.urlBase + target
+            if noQuery:
+                target = target.replace("?", "")
+        merged_url = _merge_url_params(target, params)
+        req_kwargs = dict(kwargs)
+        req_kwargs.pop("verify", None)
+        if payload is not None:
+            req_kwargs.update(_prepare_post_body_kwargs(payload))
+        self._mark_inflight(client)
+        try:
+            return await client.request(
+                method.upper(),
+                merged_url,
+                params=None,
+                follow_redirects=allow_redirects,
+                **req_kwargs,
+            )
+        finally:
+            await self._release_client(client)
+
+    async def import_ikariam_cookie(self, new_cookie):
+        """Validate and import a new ``ikariam`` cookie on an isolated temporary
+        ``httpx.AsyncClient`` before mutating the live cookie jar or disk storage.
+        """
+        cleaned = str(new_cookie or "").strip()
+        if cleaned.startswith("ikariam="):
+            cleaned = cleaned[len("ikariam="):].strip()
+        if ";" in cleaned:
+            cleaned = cleaned.split(";", 1)[0].strip()
+        if not cleaned:
+            return {
+                "ok": False,
+                "previous_alive": True,
+                "message": "Provided ikariam cookie is empty.",
+            }
+
+        client = await self._ensure_client()
+        base_headers = dict(client.headers)
+        base_cookies = _cookie_dict(client.cookies)
+        session_data_snapshot = self.getSessionData()
+        proxy_conf = _extract_proxy_conf(session_data_snapshot)
+
+        candidate_cookies = dict(base_cookies)
+        candidate_cookies["ikariam"] = cleaned
+        test_cookies = httpx.Cookies()
+        self._restore_cookies(test_cookies, candidate_cookies)
+
+        async with _build_async_client(
+            proxy_conf=proxy_conf,
+            headers=base_headers,
+            cookies=test_cookies,
+            timeout=httpx.Timeout(60.0, connect=30.0),
+            transport=self._custom_transport,
+        ) as test_client:
+            try:
+                response = await test_client.get(self.urlBase)
+            except httpx.HTTPError as exc:
+                return {
+                    "ok": False,
+                    "previous_alive": True,
+                    "message": f"Network error validating cookie: {exc}. Previous session kept intact.",
+                }
+
+            html = response.text
+            invalid = (
+                self._is_expired(html)
+                or response.status_code == 404
+                or self._is_session_rotated(html, response=response)
+                or self._is_in_vacation(html)
+            )
+            if invalid:
+                previous_alive = False
+                if base_cookies.get("ikariam"):
+                    self._mark_inflight(client)
+                    try:
+                        check = await client.get(self.urlBase, timeout=60.0)
+                        previous_alive = not (
+                            self._is_expired(check.text)
+                            or check.status_code == 404
+                            or self._is_session_rotated(check.text, response=check)
+                            or self._is_in_vacation(check.text)
+                        )
+                    except httpx.HTTPError:
+                        previous_alive = False
+                    finally:
+                        await self._release_client(client)
+                msg = (
+                    "The provided cookie is invalid. This session keeps using the previous cookie."
+                    if previous_alive
+                    else "The provided cookie is invalid and the previous session is no longer valid either."
+                )
+                return {"ok": False, "previous_alive": previous_alive, "message": msg}
+
+            verified_cookies = _cookie_dict(test_client.cookies)
+            verified_cookies["ikariam"] = cleaned
+
+        async with self._get_auth_lock():
+            if self.s is None:
+                await self._ensure_client_locked()
+            self._restore_cookies(self.s.cookies, verified_cookies)
+            with session_data_lock():
+                sessionData = self.getSessionData()
+                sessionData.pop("shared", None)
+                cookies = dict(sessionData.get("cookies") or {})
+                cookies.update(verified_cookies)
+                cookies["ikariam"] = cleaned
+                sessionData["cookies"] = cookies
+                self.setSessionData(sessionData)
+            self._stored_ikariam = cleaned
+            self._stored_php = cookies.get("PHPSESSID")
+            self.dev_ikariam_cookie = cleaned
+
+        return {
+            "ok": True,
+            "previous_alive": True,
+            "message": "Cookie imported successfully.",
+        }
 
     def logout(self):
-        """This function kills the current (chlid) process"""
+        """No-op inside the Executor; legacy standalone child process exit otherwise."""
         self.logger.info("logout()")
+        if self._is_executor_managed():
+            return
         if self.padre is False:
             os._exit(0)
 
     def setSessionData(self, sessionData, shared=False, keep_process_list=True):
-        """Writes relevant session data to disk formatted as JSON (indent=2)
-        Parameters
-        ----------
-        sessionData : dict
-            dictionary containing relevant session data
-        shared : bool
-            Indicates if the new data should be shared among all accounts associated with the user-password
-        keep_process_list : bool
-            If True (default), keeps the process list already stored on disk. Only pass False, inside
-            session_data_lock(), to modify the list on purpose (see updateProcessEntry)
-        """
-        set_session_data(self, sessionData, shared=shared, keep_process_list=keep_process_list)
+        set_session_data(
+            self, sessionData, shared=shared, keep_process_list=keep_process_list
+        )
 
     def getSessionData(self):
-        """Gets fresh session data from disk (hot-reloaded)"""
         return get_session_data(self)
 
     def deleteSessionData(self):
-        """Deletes session data for this user from disk"""
         delete_session_data(self)
 
     @classmethod
-    def from_saved(cls, mail=None, world=None, server=None, player=None):
-        """Create an authenticated Session non-interactively using saved credentials/cookies.
-        ``player`` (in-game name) picks one account when the lobby has several on the same world."""
+    async def from_cookies(
+        cls,
+        *,
+        mail="",
+        username,
+        mundo,
+        servidor,
+        cookies,
+        user_agent=None,
+        locale=None,
+        gf_lang=None,
+        timezone_id=None,
+        account=None,
+        login_servidor=None,
+        account_group=None,
+        word=None,
+        verify=False,
+        save=True,
+        transport=None,
+    ):
+        """Create an authenticated AsyncSession directly from verified cookies."""
+        if not isinstance(cookies, dict) or not cookies:
+            raise ValueError("cookies must be a non-empty dictionary.")
+        if not username or not str(mundo or "") or not servidor:
+            raise ValueError(
+                "username, mundo, and servidor are required for AsyncSession.from_cookies()."
+            )
+
+        self = cls(transport=transport)
+        self.padre = False
+        self.logged = True
+        self.mail = (mail or "").strip()
+        self.password = ""
+        self.username = str(username)
+        self.mundo = str(mundo)
+        self.servidor = str(servidor)
+        self.login_servidor = str(login_servidor or self.servidor)
+        self.account_group = account_group or f"{self.servidor}_{self.mundo}"
+        self.word = word or f"s{self.mundo}-{self.servidor}"
+        self.account = account
+        self.host = f"s{self.mundo}-{self.servidor}.ikariam.gameforge.com"
+        self.urlBase = f"https://{self.host}/index.php?"
+        self.locale = locale or config.IKABOT_LOCALE
+        self.gf_lang = gf_lang or self.locale.split("-")[0]
+        self.accept_language = config.build_accept_language(self.locale, self.gf_lang)
+        self.timezone_id = timezone_id or config.IKABOT_TIMEZONE_ID
+
+        selected_ua = (
+            user_agent
+            or user_agents[sum(ord(c) for c in self.mail) % len(user_agents)]
+        )
+        self.api_user_agent = selected_ua
+        self.user_agent = selected_ua
+        self.cipher = AESCipher(self.mail, self.password)
+        self.headers = _world_headers_for(
+            self.host, self.user_agent, self.accept_language
+        )
+
+        session_data = self.getSessionData()
+        proxy_conf = _extract_proxy_conf(session_data)
+        cookie_jar = httpx.Cookies()
+        self._restore_cookies(cookie_jar, cookies)
+        self.s = _build_async_client(
+            proxy_conf=proxy_conf,
+            headers=self.headers,
+            cookies=cookie_jar,
+            transport=transport,
+        )
+        self._proxy_signature = proxy_conf
+
+        try:
+            if verify:
+                resp = await self.s.get(self.urlBase, timeout=60.0)
+                html = resp.text
+                if self._is_in_vacation(html):
+                    raise RuntimeError("The account is in vacation mode.")
+                if (
+                    self._is_expired(html)
+                    or self._is_session_rotated(html, response=resp)
+                    or resp.status_code == 404
+                ):
+                    raise RuntimeError(
+                        "Provided session cookies are invalid or expired."
+                    )
+
+            if save:
+                self._save_new_cookies()
+                gf_token = cookies.get("gf-token-production")
+                if gf_token:
+                    self.setSessionData(
+                        {"lobby": {"gf-token-production": gf_token}}, shared=True
+                    )
+        except BaseException:
+            await self.aclose()
+            raise
+
+        self.dev_api_host = self.host
+        self.dev_url_base = self.urlBase
+        cookie_dict = _cookie_dict(self.s.cookies)
+        self.dev_ikariam_cookie = cookie_dict.get("ikariam")
+        self.dev_gf_token = cookie_dict.get("gf-token-production")
+        self._stored_ikariam = self.dev_ikariam_cookie
+        self._stored_php = cookie_dict.get("PHPSESSID")
+        return self
+
+    @classmethod
+    async def from_saved(
+        cls,
+        mail=None,
+        world=None,
+        server=None,
+        player=None,
+        account_id=None,
+        user_agent=None,
+        locale=None,
+        gf_lang=None,
+        timezone_id=None,
+        *,
+        transport=None,
+    ):
+        """Create an authenticated AsyncSession non-interactively using saved credentials/cookies."""
         want_player = str(player).strip().lower() if player else None
+        want_account_id = (
+            str(account_id).strip()
+            if account_id is not None and str(account_id).strip()
+            else None
+        )
         if mail and str(mail).strip() and str(mail).strip() != "default_user":
             matching_path, _ = find_user_file_for_email(mail)
             if not matching_path:
@@ -1839,100 +1721,915 @@ class Session:
                         f"Multiple saved accounts found ({', '.join(saved_users)}); please specify --email."
                     )
 
-        self = cls.__new__(cls)
+        self = cls(transport=transport)
         self.padre = False
         self.logged = False
-        self.blackbox = None
         self.mail = resolved_mail
         self.password = ""
-        self.locale = config.IKABOT_LOCALE
-        self.gf_lang = config.IKABOT_GF_LANG
+        if locale:
+            self.locale = str(locale).strip() or config.IKABOT_LOCALE
+        if gf_lang:
+            self.gf_lang = str(gf_lang).strip() or self.locale.split("-")[0]
+        elif locale:
+            self.gf_lang = self.locale.split("-")[0]
         self.accept_language = config.build_accept_language(self.locale, self.gf_lang)
-        self.timezone_id = config.IKABOT_TIMEZONE_ID
-        self.logger = getLogger(__name__)
-        self.requestHistory = deque(maxlen=5)
-        requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
-
-        selected_ua = user_agents[sum(ord(c) for c in self.mail) % len(user_agents)]
+        if timezone_id:
+            self.timezone_id = str(timezone_id).strip() or config.IKABOT_TIMEZONE_ID
+        selected_ua = (
+            user_agent
+            or user_agents[sum(ord(c) for c in self.mail) % len(user_agents)]
+        )
         self.api_user_agent = selected_ua
         self.user_agent = selected_ua
-        self.s = requests.Session()
         self.cipher = AESCipher(self.mail, self.password)
-        self.account = None
 
         want_mundo, want_servidor, raw_world = parse_world_spec(world, server)
 
-        def _world_headers():
-            return {
-                "Host": self.host,
-                "User-Agent": self.user_agent,
-                "Accept": "*/*",
-                "Accept-Language": self.accept_language,
-                "Accept-Encoding": "gzip, deflate, br",
-                "Referer": f"https://{self.host}",
-                "X-Requested-With": "XMLHttpRequest",
-                "Origin": f"https://{self.host}",
-                "DNT": "1",
-                "Connection": "keep-alive",
-                "Pragma": "no-cache",
-                "Cache-Control": "no-cache",
-            }
+        async def _try_world_cookies(cookie_dict, session_data):
+            proxy_conf = _extract_proxy_conf(session_data)
+            test_jar = httpx.Cookies()
+            self._restore_cookies(test_jar, cookie_dict)
+            async with _build_async_client(
+                proxy_conf=proxy_conf,
+                headers=self.headers,
+                cookies=test_jar,
+                transport=transport,
+            ) as old_client:
+                try:
+                    old_resp = await old_client.get(self.urlBase)
+                    html = old_resp.text
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Network/proxy error connecting to {self.host}: {exc}"
+                    )
+                if self._is_in_vacation(html):
+                    raise RuntimeError("The account is in vacation mode.")
+                if (
+                    not self._is_expired(html)
+                    and not self._is_session_rotated(html, response=old_resp)
+                    and old_resp.status_code != 404
+                ):
+                    old_client_ck = _cookie_dict(old_client.cookies)
+                    final_cookies = dict(cookie_dict)
+                    final_cookies.update(old_client_ck)
+                    new_jar = httpx.Cookies()
+                    self._restore_cookies(new_jar, final_cookies)
+                    if self.s is not None:
+                        await self.aclose()
+                    self.s = _build_async_client(
+                        proxy_conf=proxy_conf,
+                        headers=self.headers,
+                        cookies=new_jar,
+                        transport=transport,
+                    )
+                    self._proxy_signature = proxy_conf
+                    if (
+                        old_client_ck.get("PHPSESSID") != cookie_dict.get("PHPSESSID")
+                        or old_client_ck.get("ikariam") != cookie_dict.get("ikariam")
+                    ):
+                        self._save_new_cookies()
+                    return True
+                return False
 
-        def _try_world_cookies(cookie_dict, session_data):
-            old_s = requests.Session()
-            old_s.headers.clear()
-            old_s.headers.update(self.headers)
-            requests.cookies.cookiejar_from_dict(
-                cookie_dict, cookiejar=old_s.cookies, overwrite=True
-            )
-            self.__update_proxy(obj=old_s, sessionData=session_data)
-            try:
-                old_resp = old_s.get(self.urlBase, verify=config.do_ssl_verify)
-                html = old_resp.text
-            except Exception as exc:
-                raise RuntimeError(f"Network/proxy error connecting to {self.host}: {exc}")
-            if self.__isInVacation(html):
-                raise RuntimeError("The account is in vacation mode.")
-            if (
-                not self.__isExpired(html)
-                and not self.__isSessionRotated(html, response=old_resp)
-                and old_resp.status_code != 404
-            ):
-                requests.cookies.cookiejar_from_dict(
-                    cookie_dict, cookiejar=self.s.cookies, overwrite=True
-                )
-                self.__update_proxy(sessionData=session_data)
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
-                return True
-            return False
+        completed = False
 
         def _finalize():
+            nonlocal completed
             self.logged = True
             self.dev_api_host = self.host
             self.dev_url_base = self.urlBase
-            cookies = self.s.cookies.get_dict()
+            cookies = _cookie_dict(self.s.cookies)
             self.dev_ikariam_cookie = cookies.get("ikariam")
             self.dev_gf_token = cookies.get("gf-token-production")
+            self._stored_ikariam = self.dev_ikariam_cookie
+            self._stored_php = cookies.get("PHPSESSID")
+            completed = True
             return self
 
         gf_token = (
             user_data.get("shared", {}).get("lobby", {}).get("gf-token-production")
         )
-        lobby_ok = False
-        if gf_token:
-            cookie_obj = requests.cookies.create_cookie(
-                domain=".gameforge.com",
-                name="gf-token-production",
-                value=gf_token,
-            )
-            self.s.cookies.set_cookie(cookie_obj)
-            try:
-                lobby_ok = self.__test_lobby_cookie()
-            except Exception:
-                lobby_ok = False
+        lobby_client = _build_async_client(transport=transport)
+        try:
+            lobby_ok = False
+            if gf_token:
+                lobby_client.cookies.set(
+                    "gf-token-production", gf_token, domain=".gameforge.com", path="/"
+                )
+                try:
+                    lobby_ok = await self._test_lobby_cookie(lobby_client)
+                except Exception:
+                    lobby_ok = False
 
-        if lobby_ok:
+            if lobby_ok:
+                lobby_headers = {
+                    "Host": "lobby.ikariam.gameforge.com",
+                    "User-Agent": self.user_agent,
+                    "Accept": "application/json",
+                    "Accept-Language": self.accept_language,
+                    "Accept-Encoding": "gzip, deflate",
+                    "Referer": "https://lobby.ikariam.gameforge.com/{}/hub".format(
+                        self.locale.replace("-", "_")
+                    ),
+                    "Authorization": f"Bearer {gf_token}",
+                    "DNT": "1",
+                    "Connection": "close",
+                }
+                lobby_client.headers.clear()
+                lobby_client.headers.update(lobby_headers)
+                accounts = json.loads(
+                    (
+                        await lobby_client.get(
+                            "https://lobby.ikariam.gameforge.com/api/users/me/accounts"
+                        )
+                    ).text,
+                    strict=False,
+                )
+                servers = json.loads(
+                    (
+                        await lobby_client.get(
+                            "https://lobby.ikariam.gameforge.com/api/servers"
+                        )
+                    ).text,
+                    strict=False,
+                )
+                srv_by_group = {
+                    srv["accountGroup"]: (srv["name"], srv["language"])
+                    for srv in servers
+                    if isinstance(srv, dict) and "accountGroup" in srv
+                }
+                candidates = []
+                for acc in accounts:
+                    if not isinstance(acc, dict) or acc.get("blocked") is not False:
+                        continue
+                    num = str(acc["server"]["number"])
+                    login_lang = acc["server"]["language"]
+                    wname, slang = srv_by_group.get(
+                        acc.get("accountGroup"), (f"s{num}", login_lang)
+                    )
+                    candidates.append((acc, num, slang, login_lang, wname))
+
+                if not candidates:
+                    raise ValueError(
+                        f"No unblocked game accounts found for '{self.mail or 'default_user'}'."
+                    )
+
+                avail_str = ", ".join(
+                    f"s{num}-{slang} ({wname}) - {acc.get('name', '?')}"
+                    for acc, num, slang, _, wname in candidates
+                )
+                if want_account_id:
+                    candidates = [
+                        c
+                        for c in candidates
+                        if str(c[0].get("id", "")) == want_account_id
+                    ]
+                    if not candidates:
+                        raise ValueError(
+                            f"Account id '{account_id}' not found on '{self.mail or 'default_user'}'. Available: {avail_str}"
+                        )
+                if want_player:
+                    candidates = [
+                        c
+                        for c in candidates
+                        if str(c[0].get("name", "")).lower() == want_player
+                    ]
+                    if not candidates:
+                        raise ValueError(
+                            f"Player '{player}' not found on '{self.mail or 'default_user'}'. Available: {avail_str}"
+                        )
+                if not raw_world:
+                    matches = [
+                        c
+                        for c in candidates
+                        if want_servidor is None
+                        or c[2].lower() == want_servidor
+                        or c[3].lower() == want_servidor
+                    ]
+                    if len(matches) != 1:
+                        raise ValueError(
+                            f"Please specify --world and/or --player (available: {avail_str})."
+                        )
+                else:
+                    matches = []
+                    for c in candidates:
+                        _, num, slang, login_lang, wname = c
+                        if want_mundo is not None:
+                            if num == want_mundo and (
+                                want_servidor is None
+                                or slang.lower() == want_servidor
+                                or login_lang.lower() == want_servidor
+                            ):
+                                matches.append(c)
+                        elif wname.strip().lower() == raw_world.strip().lower() and (
+                            want_servidor is None
+                            or slang.lower() == want_servidor
+                            or login_lang.lower() == want_servidor
+                        ):
+                            matches.append(c)
+                    if not matches:
+                        raise ValueError(
+                            f"World '{world}' not found on '{self.mail or 'default_user'}'. Available: {avail_str}"
+                        )
+                    if len(matches) > 1:
+                        matched_str = ", ".join(
+                            f"s{num}-{slang} - {acc.get('name', '?')}"
+                            for acc, num, slang, _, _ in matches
+                        )
+                        if (
+                            len({(num, slang.lower()) for _, num, slang, _, _ in matches})
+                            == 1
+                        ):
+                            hint = "specify --player"
+                        else:
+                            hint = f"specify e.g. --world=s{want_mundo or '<number>'}-<lang>"
+                        raise ValueError(
+                            f"World '{world}' matches multiple accounts ({matched_str}); {hint}."
+                        )
+
+                acc, num, slang, login_lang, wname = matches[0]
+                self.account = acc
+                self.username = acc["name"]
+                if not in_executor() and not os.environ.get(PLAYER_ENV_VAR):
+                    setLoggedInPlayer(self.username)
+                self.login_servidor = login_lang
+                self.account_group = acc["accountGroup"]
+                self.mundo = num
+                self.word = wname
+                self.servidor = slang
+                self.host = f"s{self.mundo}-{self.servidor}.ikariam.gameforge.com"
+                self.urlBase = f"https://{self.host}/index.php?"
+                self.headers = _world_headers_for(
+                    self.host, self.user_agent, self.accept_language
+                )
+
+                session_data = self.getSessionData()
+                if "cookies" in session_data and await _try_world_cookies(
+                    session_data["cookies"], session_data
+                ):
+                    return _finalize()
+
+                bb_res = getNewBlackBoxToken(self)
+                blackbox_token = await bb_res if inspect.isawaitable(bb_res) else bb_res
+                if self.api_user_agent:
+                    self.user_agent = self.api_user_agent
+                if not (
+                    any(c.isupper() for c in blackbox_token)
+                    and any(c.islower() for c in blackbox_token)
+                    and any(c.isdigit() for c in blackbox_token)
+                ):
+                    raise RuntimeError("Invalid blackbox token returned from API.")
+                self.blackbox = blackbox_token
+
+                link_headers = {
+                    "authority": "lobby.ikariam.gameforge.com",
+                    "method": "POST",
+                    "path": "/api/users/me/loginLink",
+                    "scheme": "https",
+                    "accept": "application/json",
+                    "accept-encoding": _default_accept_encoding(),
+                    "accept-language": self.accept_language,
+                    "authorization": "Bearer " + gf_token,
+                    "content-type": "application/json",
+                    "origin": "https://lobby.ikariam.gameforge.com",
+                    "referer": "https://lobby.ikariam.gameforge.com/{}/accounts".format(
+                        self.locale.replace("-", "_")
+                    ),
+                    "user-agent": self.user_agent,
+                }
+                lobby_client.headers.clear()
+                lobby_client.headers.update(link_headers)
+                data = {
+                    "server": {"language": self.login_servidor, "number": self.mundo},
+                    "clickedButton": "account_list",
+                    "id": self.account["id"],
+                    "blackbox": self.blackbox,
+                }
+                resp = await lobby_client.post(
+                    "https://lobby.ikariam.gameforge.com/api/users/me/loginLink",
+                    json=data,
+                )
+                resp_json = json.loads(resp.text, strict=False)
+                if "url" not in resp_json:
+                    raise RuntimeError(
+                        f"Lobby loginLink failed ({resp.status_code}): {resp.text}"
+                    )
+                url = resp_json["url"]
+                if not re.search(
+                    r"https://s\d+-\w{2,4}\.ikariam\.gameforge\.com/index\.php\?", url
+                ):
+                    raise RuntimeError(f"Unexpected loginLink URL: {url}")
+
+                self.headers = _world_headers_for(
+                    self.host, self.user_agent, self.accept_language
+                )
+                proxy_conf = _extract_proxy_conf(session_data)
+                game_jar = httpx.Cookies()
+                self._restore_cookies(game_jar, _cookie_dict(lobby_client.cookies))
+                self.s = _build_async_client(
+                    proxy_conf=proxy_conf,
+                    headers=self.headers,
+                    cookies=game_jar,
+                    transport=transport,
+                )
+                self._proxy_signature = proxy_conf
+                html = (await self.s.get(url)).text
+                if self._is_in_vacation(html):
+                    raise RuntimeError("The account is in vacation mode.")
+                if self._is_expired(html):
+                    raise RuntimeError("Game login failed (session immediately expired).")
+                self._save_new_cookies()
+                return _finalize()
+
+            # Fallback: lobby token missing/expired — try stored per-world cookies directly
+            players = user_data.get("players", {})
+            stored_candidates = []
+            if isinstance(players, dict):
+                for uname, mundos in players.items():
+                    if not isinstance(mundos, dict):
+                        continue
+                    for mundo_k, srvs in mundos.items():
+                        if not isinstance(srvs, dict):
+                            continue
+                        for srv_k, pdata in srvs.items():
+                            if isinstance(pdata, dict) and "cookies" in pdata:
+                                stored_candidates.append(
+                                    (uname, str(mundo_k), str(srv_k), pdata)
+                                )
+
+            matched_stored = []
+            for item in stored_candidates:
+                uname, mundo_k, srv_k, _ = item
+                if want_player and str(uname).lower() != want_player:
+                    continue
+                if not raw_world:
+                    if want_servidor is None or srv_k.lower() == want_servidor:
+                        matched_stored.append(item)
+                elif want_mundo is not None and mundo_k == want_mundo and (
+                    want_servidor is None or srv_k.lower() == want_servidor
+                ):
+                    matched_stored.append(item)
+
+            if len(matched_stored) == 1:
+                uname, mundo_k, srv_k, pdata = matched_stored[0]
+                self.username = uname
+                self.mundo = mundo_k
+                self.servidor = srv_k
+                self.login_servidor = srv_k
+                self.account_group = f"{srv_k}_{mundo_k}"
+                self.word = f"s{mundo_k}-{srv_k}"
+                self.host = f"s{mundo_k}-{srv_k}.ikariam.gameforge.com"
+                self.urlBase = f"https://{self.host}/index.php?"
+                self.headers = _world_headers_for(
+                    self.host, self.user_agent, self.accept_language
+                )
+                session_data = self.getSessionData()
+                if await _try_world_cookies(pdata["cookies"], session_data):
+                    return _finalize()
+
+            raise RuntimeError(
+                f"Saved session for '{self.mail or 'default_user'}' has expired or has no valid saved cookies for world '{world or ''}'. Please log in interactively first."
+            )
+        finally:
+            try:
+                await lobby_client.aclose()
+            except Exception:
+                pass
+            if not completed:
+                await self.aclose()
+
+    @classmethod
+    async def interactive_login(
+        cls,
+        *,
+        mail=None,
+        password=None,
+        lobby_only=False,
+        prompt_fn=None,
+        transport=None,
+    ):
+        """Client-side async interactive login (Email & Password, 2FA OTP,
+        interactive captcha, blackbox / manual blackbox / gf-token fallback).
+
+        When ``lobby_only=True``, stops after acquiring ``gf-token-production``
+        and returns ``{"gf_token", "email", "user_agent", "locale", "gf_lang", "timezone_id"}``
+        (or ``None`` if cancelled). Otherwise completes world selection and returns
+        an authenticated ``AsyncSession``.
+        """
+        self = cls(transport=transport)
+        self.padre = True
+
+        async def _ask_text(msg, *, is_password=False, allow_empty=True):
+            if prompt_fn is not None:
+                res = prompt_fn(msg, password=is_password, allow_empty=allow_empty)
+                return await res if inspect.isawaitable(res) else res
+            if is_password:
+                if len(config.predetermined_input) != 0:
+                    return str(config.predetermined_input.pop(0))
+                return getpass.getpass(msg)
+            val = read(msg=msg, empty=allow_empty)
+            return "" if val is None else str(val)
+
+        if lobby_only:
+            if mail is None:
+                mail = await _ask_text("Email: ", allow_empty=False)
+                if not mail:
+                    return None
+            self.mail = mail.strip()
+            if password is None:
+                password = await _ask_text("Password: ", is_password=True, allow_empty=False)
+                if not password:
+                    return None
+            self.password = password
+        else:
+            banner()
+            if mail is None:
+                entered_mail = read(msg="Mail:")
+                entered_mail = "" if entered_mail is None else str(entered_mail)
+            else:
+                entered_mail = str(mail)
+            self.mail = entered_mail
+
+            if not entered_mail:
+                default_user_file = get_user_file_path("")
+                saved_users = get_saved_users()
+                if saved_users and not os.path.exists(default_user_file):
+                    if len(saved_users) == 1:
+                        selected = saved_users[0]
+                        print("\nNo default account found, using saved account: {}".format(selected))
+                    else:
+                        print("\nNo default account found. Select a saved account:")
+                        for i, user in enumerate(saved_users, start=1):
+                            print("  {}. {}".format(i, user))
+                        selected = saved_users[read(min=1, max=len(saved_users), digit=True) - 1]
+                    self.mail = selected
+                if password:
+                    self.password = password
+                else:
+                    self.password = ""
+            else:
+                matching_path, has_duplicates = find_user_file_for_email(entered_mail)
+                if matching_path and not password:
+                    if has_duplicates:
+                        print(
+                            "\n[Warning] '{}' is present in multiple session files. Using the most recently modified one.".format(
+                                entered_mail
+                            )
+                        )
+                    self.password = ""
+                elif password is not None:
+                    self.password = password
+                else:
+                    print("\nNo saved session found for '{}'.".format(entered_mail))
+                    print("Check the files in: {}".format(get_users_dir()))
+                    print("If they are outdated or corrupted, delete them and log in manually.")
+                    self.password = await _ask_text("Password:", is_password=True)
+            banner()
+
+        selected_ua = user_agents[sum(ord(c) for c in self.mail) % len(user_agents)]
+        self.api_user_agent = selected_ua
+        self.user_agent = selected_ua
+        self.cipher = AESCipher(self.mail, self.password)
+        if not lobby_only:
+            migrate_legacy_account(self.mail, self.password, self.logger)
+
+        http = _build_async_client(transport=transport)
+        self.s = http
+        completed = False
+
+        async def _ask_yes_no(msg, default="y"):
+            if prompt_fn is not None:
+                ans = await _ask_text(msg, allow_empty=True)
+                return (ans or default).strip().lower()
+            ans = read(msg=msg, values=["y", "Y", "n", "N", ""], default=default)
+            return (ans or default).strip().lower()
+
+        async def _obtain_blackbox_interactive():
+            """Fetch blackbox from API (restoring api_user_agent) with manual payload fallback."""
+            print("Obtaining new blackbox token, please wait...")
+            try:
+                bb_res = getNewBlackBoxToken(self)
+                blackbox_token = await bb_res if inspect.isawaitable(bb_res) else bb_res
+                if self.api_user_agent:
+                    self.user_agent = self.api_user_agent
+                assert any(c.isupper() for c in blackbox_token), "The token must contain uppercase letters."
+                assert any(c.islower() for c in blackbox_token), "The token must contain lowercase letters."
+                assert any(c.isdigit() for c in blackbox_token), "The token must contain digits."
+                self.blackbox = blackbox_token
+                return True
+            except Exception as exc:
+                self.logger.error("Failed to obtain new blackbox token from API: ", exc_info=True)
+                print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Failed to obtain new blackbox token from API: {exc}")
+                print("You can obtain a manual blackbox payload here:")
+                print("https://ikabot-collective.github.io/IkabotAPI/")
+                manual_val = await _ask_text(
+                    "Paste the manual blackbox payload or raw blackbox token, or press Enter to skip:",
+                    allow_empty=True,
+                )
+                if manual_val and manual_val.strip():
+                    self._set_manual_blackbox_token(manual_val)
+                    return True
+                return False
+
+        async def _handle_proxy_error(session_data, exc):
+            proxy_data = (
+                session_data.get("proxy") if isinstance(session_data, dict) else None
+            )
+            if not isinstance(proxy_data, dict) or proxy_data.get("set") is not True:
+                raise RuntimeError(
+                    f"Network error connecting to {self.host}: {exc}"
+                ) from exc
+            print("There seems to be a problem connecting to ikariam.")
+            ans = await _ask_yes_no("Do you want to disable the proxy? [Y/n] ", default="y")
+            if ans == "n":
+                sys.exit("Proxy connection failed.")
+            with session_data_lock():
+                fresh = self.getSessionData()
+                fresh.pop("shared", None)
+                if isinstance(fresh.get("proxy"), dict):
+                    fresh["proxy"]["set"] = False
+                    self.setSessionData(fresh)
+            print("Proxy disabled, try again.")
+            if prompt_fn is None:
+                enter()
+            sys.exit("Proxy disabled, try again.")
+
+        try:
+            auth_token = None
+
+            if not lobby_only:
+                sessionData = self.getSessionData()
+                saved_gf = (
+                    sessionData.get("shared", {})
+                    .get("lobby", {})
+                    .get("gf-token-production")
+                )
+                if saved_gf:
+                    http.cookies.set(
+                        "gf-token-production", saved_gf, domain=".gameforge.com", path="/"
+                    )
+                    if await self._test_lobby_cookie(http):
+                        auth_token = saved_gf
+
+            if auth_token is None:
+                if not lobby_only and not self.password and self.padre:
+                    if not self.mail:
+                        print(
+                            "\nThe stored session has expired and no account mail was provided."
+                        )
+                        self.mail = await _ask_text("Mail: ", allow_empty=True)
+                    print(
+                        "\nThe stored session has expired. Enter the password for '{}':".format(
+                            self.mail
+                        )
+                    )
+                    self.password = await _ask_text("Password: ", is_password=True)
+
+                # Obtain blackbox token (preserves exact CI smoke-test stdout message)
+                blackbox_loaded = await _obtain_blackbox_interactive()
+
+                if not blackbox_loaded:
+                    print("Falling back to gf-token-production. This is the most reliable login fallback.")
+                    print(
+                        "document.cookie.split(';').forEach(x => {if (x.includes('production')) console.log(x)})"
+                    )
+                    tok = await _ask_text("\nEnter gf-token-production manually:", allow_empty=True)
+                    cleaned = clean_gf_token(tok or "")
+                    if not cleaned:
+                        if lobby_only:
+                            return None
+                        sys.exit("The provided gf-token-production cookie is invalid or expired\n")
+                    http.cookies.set(
+                        "gf-token-production", cleaned, domain=".gameforge.com", path="/"
+                    )
+                    if not await self._test_lobby_cookie(http):
+                        if lobby_only:
+                            raise ValueError(
+                                "The provided gf-token-production cookie is invalid or expired."
+                            )
+                        sys.exit("The provided gf-token-production cookie is invalid or expired\n")
+                    if lobby_only:
+                        return {
+                            "gf_token": cleaned,
+                            "email": self.mail,
+                            "user_agent": self.user_agent,
+                            "locale": self.locale,
+                            "gf_lang": self.gf_lang,
+                            "timezone_id": self.timezone_id,
+                        }
+                    auth_token = cleaned
+                else:
+                    # Gameforge lobby handshake + mauth login
+                    http.headers.clear()
+                    http.headers.update(
+                        {
+                            "Host": "lobby.ikariam.gameforge.com",
+                            "User-Agent": self.user_agent,
+                            "Accept": "*/*",
+                            "Accept-Language": self.accept_language,
+                            "Accept-Encoding": "gzip, deflate",
+                            "DNT": "1",
+                            "Connection": "close",
+                            "Referer": "https://lobby.ikariam.gameforge.com/",
+                        }
+                    )
+                    r_cfg = await http.get(
+                        "https://lobby.ikariam.gameforge.com/config/configuration.js"
+                    )
+                    ge_match = re.search(r'"gameEnvironmentId":"(.*?)"', r_cfg.text)
+                    pg_match = re.search(r'"platformGameId":"(.*?)"', r_cfg.text)
+                    if not ge_match or not pg_match:
+                        raise RuntimeError("gameEnvironmentId / platformGameId not found")
+                    game_env_id = ge_match.group(1)
+                    platform_game_id = pg_match.group(1)
+
+                    http.headers.clear()
+                    http.headers.update(
+                        {
+                            "User-Agent": self.user_agent,
+                            "Accept": "*/*",
+                            "Accept-Language": self.accept_language,
+                            "Accept-Encoding": "gzip, deflate",
+                            "DNT": "1",
+                            "Connection": "close",
+                            "Referer": "https://lobby.ikariam.gameforge.com/",
+                        }
+                    )
+                    r_conn = await http.get("https://gameforge.com/js/connect.js")
+                    if re.search(r"Attention Required", r_conn.text):
+                        raise RuntimeError("Captcha error!")
+
+                    http.headers["Origin"] = "https://lobby.ikariam.gameforge.com"
+                    await http.get("https://gameforge.com/config")
+
+                    try:
+                        http.headers.clear()
+                        http.headers.update(
+                            {
+                                "Host": "pixelzirkus.gameforge.com",
+                                "User-Agent": self.user_agent,
+                                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                "Accept-Language": self.accept_language,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                                "Origin": "https://lobby.ikariam.gameforge.com",
+                                "Referer": "https://lobby.ikariam.gameforge.com/",
+                            }
+                        )
+                        await http.post(
+                            "https://pixelzirkus.gameforge.com/do/simple",
+                            data={
+                                "product": "ikariam",
+                                "server_id": "1",
+                                "language": self.gf_lang,
+                                "location": "VISIT",
+                                "replacement_kid": "",
+                                "fp_eval_id": _fp_eval_id(),
+                                "page": "https%3A%2F%2Flobby.ikariam.gameforge.com%2F",
+                                "referrer": "",
+                                "fingerprint": "2175408712",
+                                "fp_exec_time": "1.00",
+                            },
+                        )
+                    except Exception:
+                        pass
+
+                    async def _post_mauth(payload_data, challenge_id=None):
+                        hdrs = {
+                            "Accept": "*/*",
+                            "Accept-Language": self.accept_language,
+                            "Accept-Encoding": _default_accept_encoding(),
+                            "Access-Control-Request-Headers": "content-type,tnt-installation-id",
+                            "Access-Control-Request-Method": "POST",
+                            "Origin": "https://lobby.ikariam.gameforge.com",
+                            "Referer": "https://lobby.ikariam.gameforge.com/",
+                            "Sec-Fetch-Dest": "empty",
+                            "Sec-Fetch-Mode": "no-cors",
+                            "Sec-Fetch-Site": "same-site",
+                            "TE": "trailers",
+                            "TNT-Installation-Id": "",
+                            "User-Agent": self.user_agent,
+                        }
+                        if challenge_id:
+                            hdrs["Gf-Challenge-Id"] = challenge_id
+                        http.headers.clear()
+                        http.headers.update(hdrs)
+                        return await http.post(
+                            "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions",
+                            json=payload_data,
+                        )
+
+                    login_data = {
+                        "identity": self.mail,
+                        "password": self.password,
+                        "locale": self.locale,
+                        "gfLang": self.gf_lang,
+                        "gameId": platform_game_id,
+                        "gameEnvironmentId": game_env_id,
+                        "blackbox": self.blackbox,
+                    }
+                    r = await _post_mauth(login_data)
+
+                    # 2FA / OTP challenge
+                    if r.status_code == 409 and "OTP_REQUIRED" in r.text:
+                        print("Two-factor authentication (2FA) is required.")
+                        otp_code = await _ask_text("Enter your 2FA code: ", allow_empty=False)
+                        if not otp_code:
+                            if lobby_only:
+                                return None
+                            sys.exit("2FA code not provided.")
+                        login_data["otpCode"] = otp_code.strip()
+                        r = await _post_mauth(login_data)
+
+                    # Interactive image-drop captcha challenge
+                    attempts = 0
+                    need_fresh_challenge = False
+                    while (
+                        ("gf-challenge-id" in r.headers or need_fresh_challenge)
+                        and "token" not in r.text
+                        and attempts < 3
+                    ):
+                        attempts += 1
+                        if need_fresh_challenge:
+                            r = await _post_mauth(login_data)
+                            need_fresh_challenge = False
+                            if "token" in r.text or "gf-challenge-id" not in r.headers:
+                                break
+                        challenge_id = r.headers["gf-challenge-id"].split(";")[0]
+                        http.headers.clear()
+                        http.headers.update(
+                            {
+                                "accept": "*/*",
+                                "accept-encoding": _default_accept_encoding(),
+                                "accept-language": self.accept_language,
+                                "dnt": "1",
+                                "origin": "https://lobby.ikariam.gameforge.com",
+                                "referer": "https://lobby.ikariam.gameforge.com/",
+                                "user-agent": self.user_agent,
+                            }
+                        )
+                        await http.get(f"https://challenge.gameforge.com/challenge/{challenge_id}")
+                        await http.get("https://image-drop-challenge.gameforge.com/index.js")
+                        meta = (
+                            await http.get(
+                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB"
+                            )
+                        ).json()
+                        ts = meta["lastUpdated"]
+                        text_img = (
+                            await http.get(
+                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB/text?{ts}"
+                            )
+                        ).content
+                        drag_img = (
+                            await http.get(
+                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB/drag-icons?{ts}"
+                            )
+                        ).content
+                        await http.get(
+                            f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB/drop-target?{ts}"
+                        )
+                        try:
+                            ans = await asyncio.to_thread(
+                                break_interactive_captcha, text_img, drag_img
+                            )
+                            captcha_sent = (
+                                await http.post(
+                                    f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB",
+                                    json={"answer": ans},
+                                )
+                            ).json()
+                            if captcha_sent.get("status") == "solved":
+                                r = await _post_mauth(login_data, challenge_id=challenge_id)
+                                if (
+                                    "token" not in r.text
+                                    and r.headers.get("gf-challenge-id", "").split(";")[0]
+                                    == challenge_id
+                                ):
+                                    need_fresh_challenge = True
+                            else:
+                                need_fresh_challenge = True
+                        except Exception as exc:
+                            print(
+                                "The interactive captcha has been presented. "
+                                f"Automatic captcha resolution failed because: {exc}"
+                            )
+                            if lobby_only:
+                                break
+                            if not telegramDataIsValid(self):
+                                print(
+                                    "Telegram is not configured, cannot solve interactive captcha via Telegram."
+                                )
+                                break
+                            use_tg = await _ask_yes_no(
+                                "Do you want to solve it via Telegram? (Y/n): ",
+                                default="y",
+                            )
+                            if use_tg == "n":
+                                break
+                            await sendToBot(self, "", Photo=text_img)
+                            await sendToBot(
+                                self,
+                                "Please send the number of the correct image (1, 2, 3 or 4)",
+                                Photo=drag_img,
+                            )
+                            print("Check your Telegram and do it fast. The captcha expires quickly")
+                            captcha_start = time.time()
+                            deadline = time.monotonic() + CAPTCHA_TELEGRAM_TIMEOUT
+                            solved_via_tg = False
+                            while time.monotonic() < deadline:
+                                responses = await getUserResponse(self, fullResponse=True)
+                                if responses and responses[-1]["date"] >= captcha_start:
+                                    try:
+                                        ans = int(responses[-1]["text"]) - 1
+                                        captcha_sent = (
+                                            await http.post(
+                                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB",
+                                                json={"answer": ans},
+                                            )
+                                        ).json()
+                                        if captcha_sent.get("status") == "solved":
+                                            r = await _post_mauth(
+                                                login_data, challenge_id=challenge_id
+                                            )
+                                            if (
+                                                "token" not in r.text
+                                                and r.headers.get("gf-challenge-id", "").split(";")[0]
+                                                == challenge_id
+                                            ):
+                                                need_fresh_challenge = True
+                                        else:
+                                            need_fresh_challenge = True
+                                        solved_via_tg = True
+                                        break
+                                    except ValueError:
+                                        pass
+                                await asyncio.sleep(5)
+                            if not solved_via_tg:
+                                print("Timed out waiting for Telegram captcha reply.")
+                                break
+
+                    if "token" not in r.text:
+                        print(f"Lobby login failed (HTTP {r.status_code}): {r.text[:200]}")
+                        manual_retry = await _ask_text(
+                            "Paste manual blackbox payload to retry, or press Enter to use gf-token-production: ",
+                            allow_empty=True,
+                        )
+                        if manual_retry and manual_retry.strip():
+                            self._set_manual_blackbox_token(manual_retry)
+                            login_data.update(
+                                {
+                                    "locale": self.locale,
+                                    "gfLang": self.gf_lang,
+                                    "blackbox": self.blackbox,
+                                }
+                            )
+                            r = await _post_mauth(login_data)
+
+                    if "token" not in r.text:
+                        print("Falling back to gf-token-production.")
+                        tok = await _ask_text(
+                            "Enter gf-token-production (blank to cancel): ",
+                            allow_empty=True,
+                        )
+                        cleaned = clean_gf_token(tok or "")
+                        if not cleaned:
+                            if lobby_only:
+                                return None
+                            sys.exit("Login failed.")
+                        http.cookies.set(
+                            "gf-token-production", cleaned, domain=".gameforge.com", path="/"
+                        )
+                        if not await self._test_lobby_cookie(http):
+                            if lobby_only:
+                                raise ValueError(
+                                    "The provided gf-token-production cookie is invalid or expired."
+                                )
+                            sys.exit(
+                                "The provided gf-token-production cookie is invalid or expired\n"
+                            )
+                        auth_token = cleaned
+                    else:
+                        auth_token = json.loads(r.text, strict=False)["token"]
+
+                    if lobby_only:
+                        return {
+                            "gf_token": auth_token,
+                            "email": self.mail,
+                            "user_agent": self.user_agent,
+                            "locale": self.locale,
+                            "gf_lang": self.gf_lang,
+                            "timezone_id": self.timezone_id,
+                        }
+
+                    http.cookies.set(
+                        "gf-token-production", auth_token, domain=".gameforge.com", path="/"
+                    )
+
+                self.setSessionData(
+                    {"lobby": {"gf-token-production": auth_token}}, shared=True
+                )
+
+            # Fetch accounts & servers for world selection
             lobby_headers = {
                 "Host": "lobby.ikariam.gameforge.com",
                 "User-Agent": self.user_agent,
@@ -1942,230 +2639,456 @@ class Session:
                 "Referer": "https://lobby.ikariam.gameforge.com/{}/hub".format(
                     self.locale.replace("-", "_")
                 ),
-                "Authorization": f"Bearer {self.s.cookies['gf-token-production']}",
+                "Authorization": f"Bearer {auth_token}",
                 "DNT": "1",
                 "Connection": "close",
             }
-            self.s.headers.clear()
-            self.s.headers.update(lobby_headers)
+            http.headers.clear()
+            http.headers.update(lobby_headers)
             accounts = json.loads(
-                self.s.get("https://lobby.ikariam.gameforge.com/api/users/me/accounts").text,
+                (
+                    await http.get(
+                        "https://lobby.ikariam.gameforge.com/api/users/me/accounts"
+                    )
+                ).text,
                 strict=False,
             )
             servers = json.loads(
-                self.s.get("https://lobby.ikariam.gameforge.com/api/servers").text,
+                (await http.get("https://lobby.ikariam.gameforge.com/api/servers")).text,
                 strict=False,
             )
-            srv_by_group = {
-                srv["accountGroup"]: (srv["name"], srv["language"])
-                for srv in servers
-                if isinstance(srv, dict) and "accountGroup" in srv
-            }
-            candidates = []
-            for acc in accounts:
-                if not isinstance(acc, dict) or acc.get("blocked") is not False:
-                    continue
-                num = str(acc["server"]["number"])
-                login_lang = acc["server"]["language"]
-                wname, slang = srv_by_group.get(
-                    acc.get("accountGroup"), (f"s{num}", login_lang)
-                )
-                candidates.append((acc, num, slang, login_lang, wname))
-
-            if not candidates:
-                raise ValueError(
-                    f"No unblocked game accounts found for '{self.mail or 'default_user'}'."
-                )
-
-            avail_str = ", ".join(
-                f"s{num}-{slang} ({wname}) - {acc.get('name', '?')}"
-                for acc, num, slang, _, wname in candidates
-            )
-            if want_player:
-                candidates = [
-                    c
-                    for c in candidates
-                    if str(c[0].get("name", "")).lower() == want_player
-                ]
-                if not candidates:
-                    raise ValueError(
-                        f"Player '{player}' not found on '{self.mail or 'default_user'}'. Available: {avail_str}"
-                    )
-            if not raw_world:
-                matches = [
-                    c
-                    for c in candidates
-                    if want_servidor is None
-                    or c[2].lower() == want_servidor
-                    or c[3].lower() == want_servidor
-                ]
-                if len(matches) != 1:
-                    raise ValueError(
-                        f"Please specify --world and/or --player (available: {avail_str})."
-                    )
+            unblocked = [a for a in accounts if a.get("blocked") is False]
+            if len(unblocked) == 1:
+                self.account = unblocked[0]
             else:
-                matches = []
-                for c in candidates:
-                    _, num, slang, login_lang, wname = c
-                    if want_mundo is not None:
-                        if num == want_mundo and (
-                            want_servidor is None
-                            or slang.lower() == want_servidor
-                            or login_lang.lower() == want_servidor
-                        ):
-                            matches.append(c)
-                    elif wname.strip().lower() == raw_world.strip().lower() and (
-                        want_servidor is None
-                        or slang.lower() == want_servidor
-                        or login_lang.lower() == want_servidor
-                    ):
-                        matches.append(c)
-                if not matches:
-                    raise ValueError(
-                        f"World '{world}' not found on '{self.mail or 'default_user'}'. Available: {avail_str}"
-                    )
-                if len(matches) > 1:
-                    matched_str = ", ".join(
-                        f"s{num}-{slang} - {acc.get('name', '?')}"
-                        for acc, num, slang, _, _ in matches
-                    )
-                    if len({(num, slang.lower()) for _, num, slang, _, _ in matches}) == 1:
-                        hint = "specify --player"
-                    else:
-                        hint = f"specify e.g. --world=s{want_mundo or '<number>'}-<lang>"
-                    raise ValueError(
-                        f"World '{world}' matches multiple accounts ({matched_str}); {hint}."
-                    )
+                print("With which account do you want to log in?\n")
+                max_name = max(len(a["name"]) for a in unblocked)
+                for idx, acc in enumerate(unblocked, start=1):
+                    ag = acc["accountGroup"]
+                    wname, slang = [
+                        (srv["name"], srv["language"])
+                        for srv in servers
+                        if srv["accountGroup"] == ag
+                    ][0]
+                    try:
+                        lastlogin = lastloginTimetoString(acc["lastLogin"])
+                    except Exception:
+                        lastlogin = "Unknown"
+                    pad = " " * (max_name - len(acc["name"]))
+                    print(f"({idx:d}) {acc['name']}{pad} [{lastlogin} - {slang} - {wname}]")
+                num = read(min=1, max=len(unblocked))
+                self.account = unblocked[num - 1]
 
-            acc, num, slang, login_lang, wname = matches[0]
-            self.account = acc
-            self.username = acc["name"]
-            # a menu serving another account keeps its own name; tasks set theirs when they start
-            if not os.environ.get(PLAYER_ENV_VAR):
-                setLoggedInPlayer(self.username)
-            self.login_servidor = login_lang
-            self.account_group = acc["accountGroup"]
-            self.mundo = num
-            self.word = wname
-            self.servidor = slang
+            self.username = self.account["name"]
+            self.login_servidor = self.account["server"]["language"]
+            self.account_group = self.account["accountGroup"]
+            self.mundo = str(self.account["server"]["number"])
+            self.word, self.servidor = [
+                (srv["name"], srv["language"])
+                for srv in servers
+                if srv["accountGroup"] == self.account_group
+            ][0]
+            config.infoUser = (
+                f"Server:{self.servidor}, World:{self.word}, Player:{self.username}"
+            )
+            setLoggedInPlayer(self.username)
+            banner()
+
             self.host = f"s{self.mundo}-{self.servidor}.ikariam.gameforge.com"
             self.urlBase = f"https://{self.host}/index.php?"
-            self.headers = _world_headers()
-
-            session_data = self.getSessionData()
-            if "cookies" in session_data and _try_world_cookies(
-                session_data["cookies"], session_data
-            ):
-                return _finalize()
-
-            blackbox_token = getNewBlackBoxToken(self)
-            if self.api_user_agent:
-                self.user_agent = self.api_user_agent
-            if not (
-                any(c.isupper() for c in blackbox_token)
-                and any(c.islower() for c in blackbox_token)
-                and any(c.isdigit() for c in blackbox_token)
-            ):
-                raise RuntimeError("Invalid blackbox token returned from API.")
-            self.blackbox = blackbox_token
-
-            link_headers = {
-                "authority": "lobby.ikariam.gameforge.com",
-                "method": "POST",
-                "path": "/api/users/me/loginLink",
-                "scheme": "https",
-                "accept": "application/json",
-                "accept-encoding": "gzip, deflate, br",
-                "accept-language": self.accept_language,
-                "authorization": "Bearer " + self.s.cookies["gf-token-production"],
-                "content-type": "application/json",
-                "origin": "https://lobby.ikariam.gameforge.com",
-                "referer": "https://lobby.ikariam.gameforge.com/{}/accounts".format(
-                    self.locale.replace("-", "_")
-                ),
-                "user-agent": self.user_agent,
-            }
-            self.s.headers.clear()
-            self.s.headers.update(link_headers)
-            data = {
-                "server": {"language": self.login_servidor, "number": self.mundo},
-                "clickedButton": "account_list",
-                "id": self.account["id"],
-                "blackbox": self.blackbox,
-            }
-            resp = self.s.post(
-                "https://lobby.ikariam.gameforge.com/api/users/me/loginLink", json=data
+            self.headers = _world_headers_for(
+                self.host, self.user_agent, self.accept_language
             )
-            resp_json = json.loads(resp.text, strict=False)
-            if "url" not in resp_json:
-                raise RuntimeError(
-                    f"Lobby loginLink failed ({resp.status_code}): {resp.text}"
+
+            sessionData = self.getSessionData()
+            proxy_conf = _extract_proxy_conf(sessionData)
+            used_old = False
+            if "cookies" in sessionData:
+                test_jar = httpx.Cookies()
+                self._restore_cookies(test_jar, sessionData["cookies"])
+                async with _build_async_client(
+                    proxy_conf=proxy_conf,
+                    headers=self.headers,
+                    cookies=test_jar,
+                    transport=transport,
+                ) as old_client:
+                    try:
+                        old_resp = await old_client.get(self.urlBase)
+                        html = old_resp.text
+                    except Exception as exc:
+                        await _handle_proxy_error(sessionData, exc)
+                    if self._is_in_vacation(html):
+                        sys.exit("The account went into vacation mode")
+                    if (
+                        not self._is_expired(html)
+                        and not self._is_session_rotated(html, response=old_resp)
+                        and old_resp.status_code != 404
+                    ):
+                        used_old = True
+                        old_client_ck = _cookie_dict(old_client.cookies)
+                        final_ck = dict(sessionData["cookies"])
+                        final_ck.update(old_client_ck)
+                        await http.aclose()
+                        game_jar = httpx.Cookies()
+                        self._restore_cookies(game_jar, final_ck)
+                        self.s = _build_async_client(
+                            proxy_conf=proxy_conf,
+                            headers=self.headers,
+                            cookies=game_jar,
+                            transport=transport,
+                        )
+                        self._proxy_signature = proxy_conf
+                        if (
+                            old_client_ck.get("PHPSESSID")
+                            != sessionData["cookies"].get("PHPSESSID")
+                            or old_client_ck.get("ikariam")
+                            != sessionData["cookies"].get("ikariam")
+                        ):
+                            self._save_new_cookies()
+
+            if not used_old:
+                bb_ok = await _obtain_blackbox_interactive()
+                self.headers = _world_headers_for(
+                    self.host, self.user_agent, self.accept_language
                 )
-            url = resp_json["url"]
-            if not re.search(
-                r"https://s\d+-\w{2}\.ikariam\.gameforge\.com/index\.php\?", url
-            ):
-                raise RuntimeError(f"Unexpected loginLink URL: {url}")
+                resp = None
+                resp_json = {}
+                if bb_ok:
+                    link_headers = {
+                        "authority": "lobby.ikariam.gameforge.com",
+                        "method": "POST",
+                        "path": "/api/users/me/loginLink",
+                        "scheme": "https",
+                        "accept": "application/json",
+                        "accept-encoding": _default_accept_encoding(),
+                        "accept-language": self.accept_language,
+                        "authorization": "Bearer " + auth_token,
+                        "content-type": "application/json",
+                        "origin": "https://lobby.ikariam.gameforge.com",
+                        "referer": "https://lobby.ikariam.gameforge.com/{}/accounts".format(
+                            self.locale.replace("-", "_")
+                        ),
+                        "user-agent": self.user_agent,
+                    }
+                    http.headers.clear()
+                    http.headers.update(link_headers)
+                    resp = await http.post(
+                        "https://lobby.ikariam.gameforge.com/api/users/me/loginLink",
+                        json={
+                            "server": {
+                                "language": self.login_servidor,
+                                "number": self.mundo,
+                            },
+                            "clickedButton": "account_list",
+                            "id": self.account["id"],
+                            "blackbox": self.blackbox,
+                        },
+                    )
+                    try:
+                        resp_json = json.loads(resp.text, strict=False)
+                        if not isinstance(resp_json, dict):
+                            resp_json = {}
+                    except json.JSONDecodeError:
+                        resp_json = {}
 
-            self.headers = _world_headers()
-            self.s.headers.clear()
-            self.s.headers.update(self.headers)
-            self.__update_proxy(sessionData=session_data)
-            html = self.s.get(url, verify=config.do_ssl_verify).text
-            if self.__isInVacation(html):
-                raise RuntimeError("The account is in vacation mode.")
-            if self.__isExpired(html):
-                raise RuntimeError("Game login failed (session immediately expired).")
-            self.__saveNewCookies()
-            return _finalize()
+                lobby_ck = _cookie_dict(http.cookies)
+                await http.aclose()
 
-        # Fallback: lobby token missing/expired — try stored per-world cookies directly
-        players = user_data.get("players", {})
-        stored_candidates = []
-        if isinstance(players, dict):
-            for uname, mundos in players.items():
-                if not isinstance(mundos, dict):
-                    continue
-                for mundo_k, srvs in mundos.items():
-                    if not isinstance(srvs, dict):
-                        continue
-                    for srv_k, pdata in srvs.items():
-                        if isinstance(pdata, dict) and "cookies" in pdata:
-                            stored_candidates.append(
-                                (uname, str(mundo_k), str(srv_k), pdata)
-                            )
+                if "url" not in resp_json:
+                    if resp is not None:
+                        msg = f"Lobby loginLink failed ({resp.status_code}): {resp.text}"
+                    else:
+                        msg = "Failed to obtain blackbox token for world login."
+                    self.logger.error(msg)
+                    print(msg)
+                    choice = await _ask_yes_no(
+                        "Failed to log in... Do you want to provide the cookie manually? (Y|N): ",
+                        default="y",
+                    )
+                    if choice == "n":
+                        sys.exit(msg)
 
-        matched_stored = []
-        for item in stored_candidates:
-            uname, mundo_k, srv_k, _ = item
-            if want_player and str(uname).lower() != want_player:
+                    while True:
+                        raw_ikariam = await _ask_text(
+                            "\nEnter ikariam cookie manually: ",
+                            allow_empty=True,
+                        )
+                        cleaned_ik = str(raw_ikariam or "").strip()
+                        if "ikariam=" in cleaned_ik:
+                            cleaned_ik = cleaned_ik.split("ikariam=", 1)[1]
+                        if ";" in cleaned_ik:
+                            cleaned_ik = cleaned_ik.split(";", 1)[0]
+                        cleaned_ik = cleaned_ik.strip()
+
+                        if self.s is not None and self.s is not http:
+                            await self.aclose()
+                        game_jar = httpx.Cookies()
+                        manual_ck = dict(lobby_ck)
+                        if cleaned_ik:
+                            manual_ck["ikariam"] = cleaned_ik
+                        self._restore_cookies(game_jar, manual_ck)
+                        self.s = _build_async_client(
+                            proxy_conf=proxy_conf,
+                            headers=self.headers,
+                            cookies=game_jar,
+                            transport=transport,
+                        )
+                        self._proxy_signature = proxy_conf
+                        try:
+                            manual_resp = await self.s.get(self.urlBase)
+                            html = manual_resp.text
+                        except Exception as exc:
+                            await _handle_proxy_error(sessionData, exc)
+                        if self._is_in_vacation(html):
+                            sys.exit("The account went into vacation mode")
+                        if (
+                            cleaned_ik
+                            and not self._is_expired(html)
+                            and not self._is_session_rotated(html, response=manual_resp)
+                            and manual_resp.status_code != 404
+                        ):
+                            break
+                        retry_choice = await _ask_yes_no(
+                            "This cookie is expired. Do you want to try again? (Y|N): ",
+                            default="y",
+                        )
+                        if retry_choice == "n":
+                            sys.exit(msg)
+                    self._save_new_cookies()
+                else:
+                    url = resp_json["url"]
+                    if not re.search(
+                        r"https://s\d+-\w{2,4}\.ikariam\.gameforge\.com/index\.php\?",
+                        url,
+                    ):
+                        raise RuntimeError(f"Unexpected loginLink URL: {url}")
+                    game_jar = httpx.Cookies()
+                    self._restore_cookies(game_jar, lobby_ck)
+                    self.s = _build_async_client(
+                        proxy_conf=proxy_conf,
+                        headers=self.headers,
+                        cookies=game_jar,
+                        transport=transport,
+                    )
+                    self._proxy_signature = proxy_conf
+                    try:
+                        html = (await self.s.get(url)).text
+                    except Exception as exc:
+                        await _handle_proxy_error(sessionData, exc)
+                    if self._is_in_vacation(html):
+                        sys.exit("The account went into vacation mode")
+                    if self._is_expired(html):
+                        sys.exit("Login error.")
+                    self._save_new_cookies()
+
+            self.logged = True
+            self.dev_api_host = self.host
+            self.dev_url_base = self.urlBase
+            ck = _cookie_dict(self.s.cookies)
+            self.dev_ikariam_cookie = ck.get("ikariam")
+            self.dev_gf_token = ck.get("gf-token-production")
+            self._stored_ikariam = self.dev_ikariam_cookie
+            self._stored_php = ck.get("PHPSESSID")
+            completed = True
+            return self
+        finally:
+            if lobby_only or not completed:
+                if self.s is not http:
+                    try:
+                        await http.aclose()
+                    except Exception:
+                        pass
+                await self.aclose()
+            elif self.s is not http:
+                try:
+                    await http.aclose()
+                except Exception:
+                    pass
+
+
+# Alias for import compatibility across Ikabot modules & tests
+Session = AsyncSession
+
+
+class SyncSessionBridge:
+    """Thread-safe synchronous bridge wrapping an ``AsyncSession`` and its
+    running event loop via ``asyncio.run_coroutine_threadsafe``.
+
+    Used by Flask route handlers in ``webServer.py`` and sync custom ``@task``s
+    running inside worker threads.
+    """
+
+    def __init__(self, async_session, loop):
+        object.__setattr__(self, "_async_session", async_session)
+        object.__setattr__(self, "_loop", loop)
+
+    def _run(self, coro):
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            if inspect.iscoroutine(coro):
+                coro.close()
+            raise RuntimeError(
+                "SyncSessionBridge cannot be called from its own event loop thread "
+                "(this would deadlock); await the underlying AsyncSession directly."
+            )
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except Exception:
+            if inspect.iscoroutine(coro):
+                coro.close()
+            raise
+        cancel_event = current_cancel_event.get()
+        if cancel_event is None:
+            return fut.result()
+        while True:
+            if cancel_event.is_set():
+                fut.cancel()
+                raise TaskCancelled()
+            try:
+                return fut.result(timeout=0.05)
+            except concurrent.futures.TimeoutError:
                 continue
-            if not raw_world:
-                if want_servidor is None or srv_k.lower() == want_servidor:
-                    matched_stored.append(item)
-            elif want_mundo is not None and mundo_k == want_mundo and (
-                want_servidor is None or srv_k.lower() == want_servidor
-            ):
-                matched_stored.append(item)
 
-        if len(matched_stored) == 1:
-            uname, mundo_k, srv_k, pdata = matched_stored[0]
-            self.username = uname
-            self.mundo = mundo_k
-            self.servidor = srv_k
-            self.login_servidor = srv_k
-            self.account_group = f"{srv_k}_{mundo_k}"
-            self.word = f"s{mundo_k}-{srv_k}"
-            self.host = f"s{mundo_k}-{srv_k}.ikariam.gameforge.com"
-            self.urlBase = f"https://{self.host}/index.php?"
-            self.headers = _world_headers()
-            session_data = self.getSessionData()
-            if _try_world_cookies(pdata["cookies"], session_data):
-                return _finalize()
+    def get(self, *args, **kwargs):
+        return self._run(self._async_session.get(*args, **kwargs))
 
-        raise RuntimeError(
-            f"Saved session for '{self.mail or 'default_user'}' has expired or has no valid saved cookies for world '{world or ''}'. Please log in interactively first."
+    def post(self, *args, **kwargs):
+        return self._run(self._async_session.post(*args, **kwargs))
+
+    def raw_request(self, *args, **kwargs):
+        return self._run(self._async_session.raw_request(*args, **kwargs))
+
+    def import_ikariam_cookie(self, *args, **kwargs):
+        return self._run(self._async_session.import_ikariam_cookie(*args, **kwargs))
+
+    def setStatus(self, message):
+        return self._async_session.setStatus(message)
+
+    def updateProcessEntry(self, pid, **fields):
+        return self._async_session.updateProcessEntry(pid, **fields)
+
+    def getSessionData(self):
+        return self._async_session.getSessionData()
+
+    def setSessionData(self, sessionData, shared=False, keep_process_list=True):
+        return self._async_session.setSessionData(
+            sessionData, shared=shared, keep_process_list=keep_process_list
         )
+
+    def deleteSessionData(self):
+        return self._async_session.deleteSessionData()
+
+    def isExpired(self, html):
+        return self._async_session.isExpired(html)
+
+    def logout(self):
+        return self._async_session.logout()
+
+    def warmConnections(self, count=6):
+        return self._async_session.warmConnections(count=count)
+
+    def __getattr__(self, name):
+        return getattr(self._async_session, name)
+
+    def __setattr__(self, name, value):
+        if name in ("_async_session", "_loop"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._async_session, name, value)
+
+
+def clean_gf_token(token):
+    """Strip whitespace and optional ``gf-token-production=`` prefix from a lobby token."""
+    raw = str(token or "").strip()
+    if "gf-token-production=" in raw:
+        raw = raw.split("gf-token-production=", 1)[1]
+    if ";" in raw:
+        raw = raw.split(";", 1)[0]
+    return raw.strip().strip('"').strip("'")
+
+
+async def validate_lobby_token(
+    token,
+    *,
+    user_agent=None,
+    locale=None,
+    gf_lang=None,
+    timeout=30.0,
+    transport=None,
+):
+    """Validate a ``gf-token-production`` token against the Gameforge lobby API.
+
+    Returns ``(me_json, accounts, servers)``.
+    """
+    cleaned = clean_gf_token(token)
+    if not cleaned:
+        raise ValueError("gf-token-production token cannot be empty.")
+
+    loc = (locale or config.IKABOT_LOCALE).strip() or config.IKABOT_LOCALE
+    gl = (gf_lang or loc.split("-")[0]).strip() or "en"
+    accept_lang = config.build_accept_language(loc, gl)
+    ua = user_agent or user_agents[0]
+
+    cookies = httpx.Cookies()
+    cookies.set("gf-token-production", cleaned, domain=".gameforge.com", path="/")
+    headers = {
+        "Host": "lobby.ikariam.gameforge.com",
+        "User-Agent": ua,
+        "Accept": "application/json",
+        "Accept-Language": accept_lang,
+        "Accept-Encoding": "gzip, deflate",
+        "DNT": "1",
+        "Connection": "close",
+        "Referer": "https://lobby.ikariam.gameforge.com/",
+        "Authorization": f"Bearer {cleaned}",
+    }
+
+    async with _build_async_client(
+        headers=headers,
+        cookies=cookies,
+        timeout=httpx.Timeout(float(timeout), connect=min(float(timeout), 30.0)),
+        transport=transport,
+    ) as client:
+        me_resp = await client.get("https://lobby.ikariam.gameforge.com/api/users/me")
+        if me_resp.status_code != 200:
+            raise ValueError(
+                f"Invalid or expired gf-token-production token (HTTP {me_resp.status_code})."
+            )
+        me_json = json.loads(me_resp.text, strict=False)
+        if not isinstance(me_json, dict):
+            raise ValueError("Unexpected response format from Gameforge /api/users/me.")
+
+        hub_headers = dict(headers)
+        hub_headers["Referer"] = "https://lobby.ikariam.gameforge.com/{}/hub".format(
+            loc.replace("-", "_")
+        )
+        client.headers.clear()
+        client.headers.update(hub_headers)
+
+        acc_resp = await client.get(
+            "https://lobby.ikariam.gameforge.com/api/users/me/accounts"
+        )
+        if acc_resp.status_code != 200:
+            raise RuntimeError(
+                f"Failed to fetch lobby accounts (HTTP {acc_resp.status_code})."
+            )
+        accounts = json.loads(acc_resp.text, strict=False)
+        if not isinstance(accounts, list):
+            raise RuntimeError("Unexpected response format from /api/users/me/accounts.")
+
+        srv_resp = await client.get("https://lobby.ikariam.gameforge.com/api/servers")
+        if srv_resp.status_code != 200:
+            raise RuntimeError(
+                f"Failed to fetch lobby servers (HTTP {srv_resp.status_code})."
+            )
+        servers = json.loads(srv_resp.text, strict=False)
+        if not isinstance(servers, list):
+            raise RuntimeError("Unexpected response format from /api/servers.")
+
+        return me_json, accounts, servers
 
 
 def parse_world_spec(world_str, server_str=None):
@@ -2189,23 +3112,15 @@ def parse_world_spec(world_str, server_str=None):
     return None, explicit_srv, raw
 
 
-def normal_get(url, params={}):
-    """Sends a get request to provided url
-    Parameters
-    ----------
-    url : str
-        a string representing the url to which to send the get request
-    params : dict
-        a dictionary containing key-value pairs which represent the parameters of the get request
-
-    Returns
-    -------
-    response : requests.Response
-        a requests.Response object which represents the webservers response. For more information on requests.Response refer to https://requests.readthedocs.io/en/master/api/#requests.Response
-    """
+async def normal_get(url, params=None):
+    """Send an async GET request to an arbitrary URL."""
+    merged_url = _merge_url_params(url, params)
     try:
-
-        return requests.get(url, params=params)
-
-    except requests.exceptions.ConnectionError:
-        sys.exit("Internet connection failed")
+        async with httpx.AsyncClient(
+            verify=config.do_ssl_verify,
+            timeout=httpx.Timeout(60.0, connect=30.0),
+            follow_redirects=True,
+        ) as client:
+            return await client.get(merged_url, params=None)
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Internet connection failed: {exc}") from exc

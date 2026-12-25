@@ -1,7 +1,8 @@
+import hashlib
 import unittest
 import json
 import importlib
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from ikabot.function.constructionList import (
     _getFreeSpeedupParams,
@@ -11,7 +12,7 @@ from ikabot.function.constructionList import (
 construction = importlib.import_module("ikabot.function.constructionList")
 
 
-class TestFreeBuildingSpeedup(unittest.TestCase):
+class TestFreeBuildingSpeedup(unittest.IsolatedAsyncioTestCase):
     def _response(self, cost):
         popup = '''<a class="button" id="js_buildingSpeedupActivateBtn"
             href="?action=Premium&amp;function=buildingSpeedup&amp;cityId=14075&amp;position=10&amp;level=3&amp;backgroundView=city&amp;currentCityId=14075&amp;actionRequest=old">
@@ -127,63 +128,63 @@ class TestFreeBuildingSpeedup(unittest.TestCase):
 
         self.assertIsNotNone(_getFreeSpeedupParams(response, "14075", 10))
 
-    def test_never_posts_premium_request_for_nonzero_cost(self):
+    async def test_never_posts_premium_request_for_nonzero_cost(self):
         session = Mock()
-        session.post.return_value = self._response(4)
+        session.post = AsyncMock(return_value=self._response(4))
 
-        self.assertFalse(tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
+        self.assertFalse(await tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
         self.assertEqual(session.post.call_count, 1)
 
-    def test_never_posts_premium_request_for_any_nonzero_cost(self):
+    async def test_never_posts_premium_request_for_any_nonzero_cost(self):
         for cost in (1, 20, 1500):
             with self.subTest(cost=cost):
                 session = Mock()
-                session.post.return_value = self._response(cost)
+                session.post = AsyncMock(return_value=self._response(cost))
 
                 self.assertFalse(
-                    tryFreeBuildingSpeedup(session, "14075", {"position": 10})
+                    await tryFreeBuildingSpeedup(session, "14075", {"position": 10})
                 )
                 self.assertEqual(session.post.call_count, 1)
 
-    def test_never_posts_premium_request_for_nested_nonzero_cost(self):
+    async def test_never_posts_premium_request_for_nested_nonzero_cost(self):
         session = Mock()
-        session.post.return_value = self._response_with_span(
+        session.post = AsyncMock(return_value=self._response_with_span(
             '<span class="ambrosiaIcon">20<span class="ambrosiaIcon">0</span></span>'
-        )
+        ))
 
-        self.assertFalse(tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
+        self.assertFalse(await tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
         self.assertEqual(session.post.call_count, 1)
 
-    def test_posts_premium_request_for_zero_cost(self):
+    async def test_posts_premium_request_for_zero_cost(self):
         session = Mock()
-        session.post.side_effect = [self._response(0), self._response(0), "ok"]
+        session.post = AsyncMock(side_effect=[self._response(0), self._response(0), "ok"])
 
-        with patch.object(construction, "wait"):
-            self.assertTrue(tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
+        with patch.object(construction, "wait", new_callable=AsyncMock):
+            self.assertTrue(await tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
         self.assertEqual(session.post.call_count, 3)
         requests = [request.kwargs["params"] for request in session.post.call_args_list]
         self.assertEqual(requests[0]["view"], "buildingSpeedup")
         self.assertEqual(requests[1]["view"], "buildingSpeedup")
         self.assertEqual(requests[2]["action"], "Premium")
 
-    def test_rechecks_cost_after_random_wait(self):
+    async def test_rechecks_cost_after_random_wait(self):
         session = Mock()
         current_cost = [0]
-        session.post.side_effect = lambda **_: self._response(current_cost[0])
+        session.post = AsyncMock(side_effect=lambda **_: self._response(current_cost[0]))
 
-        def change_cost_during_wait(*_):
+        async def change_cost_during_wait(*_):
             self.assertEqual(session.post.call_count, 1)
             current_cost[0] = 20
 
-        with patch.object(construction, "wait", side_effect=change_cost_during_wait) as mocked_wait:
-            self.assertFalse(tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
+        with patch.object(construction, "wait", new_callable=AsyncMock, side_effect=change_cost_during_wait) as mocked_wait:
+            self.assertFalse(await tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
 
         mocked_wait.assert_called_once()
         self.assertEqual(session.post.call_count, 2)
         for request in session.post.call_args_list:
             self.assertEqual(request.kwargs["params"].get("view"), "buildingSpeedup")
 
-    def test_rejects_invalid_popup_after_random_wait(self):
+    async def test_rejects_invalid_popup_after_random_wait(self):
         for response in (
             "invalid response",
             self._response_with_span(""),
@@ -192,18 +193,18 @@ class TestFreeBuildingSpeedup(unittest.TestCase):
         ):
             with self.subTest(response=response):
                 session = Mock()
-                session.post.side_effect = [self._response(0), response]
+                session.post = AsyncMock(side_effect=[self._response(0), response])
 
-                with patch.object(construction, "wait"):
-                    self.assertFalse(tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
+                with patch.object(construction, "wait", new_callable=AsyncMock):
+                    self.assertFalse(await tryFreeBuildingSpeedup(session, "14075", {"position": 10}))
 
                 self.assertEqual(session.post.call_count, 2)
                 for request in session.post.call_args_list:
                     self.assertEqual(request.kwargs["params"].get("view"), "buildingSpeedup")
 
 
-class TestConstructionSpeedupOptIn(unittest.TestCase):
-    def test_wait_and_total_follow_real_duration_and_speedup_opt_in(self):
+class TestConstructionSpeedupOptIn(unittest.IsolatedAsyncioTestCase):
+    async def test_wait_and_total_follow_real_duration_and_speedup_opt_in(self):
         for enabled, remaining, speedup_result, expected_calls, expected_wait, total in (
             (False, 600, True, 0, 610, 1200),
             (False, 300, True, 0, 310, 900),
@@ -217,6 +218,7 @@ class TestConstructionSpeedupOptIn(unittest.TestCase):
         ):
             with self.subTest(enabled=enabled, remaining=remaining, speedup_result=speedup_result):
                 session = Mock()
+                session.get = AsyncMock(return_value="")
                 building = {"name": "Town hall", "level": 2, "completed": 1000 + remaining}
                 active = {"cityName": "Athens", "position": [building]}
                 finished = {"cityName": "Athens", "position": []}
@@ -224,11 +226,11 @@ class TestConstructionSpeedupOptIn(unittest.TestCase):
                     patch.object(construction, "CONSTRUCTION_FREE_SPEEDUP", enabled),
                     patch.object(construction.time, "time", return_value=1000),
                     patch.object(construction, "getCity", side_effect=[active, finished, finished]),
-                    patch.object(construction, "tryFreeBuildingSpeedup", return_value=speedup_result) as speedup,
-                    patch.object(construction, "sendToBotDebug"),
-                    patch.object(construction, "wait") as wait,
+                    patch.object(construction, "tryFreeBuildingSpeedup", new_callable=AsyncMock, return_value=speedup_result) as speedup,
+                    patch.object(construction, "sendToBotDebug", new_callable=AsyncMock),
+                    patch.object(construction, "wait", new_callable=AsyncMock) as wait,
                 ):
-                    result = construction.waitForConstruction(session, "14075", 3, [600])
+                    result = await construction.waitForConstruction(session, "14075", 3, [600])
 
                 self.assertIs(result, finished)
                 self.assertEqual(speedup.call_count, expected_calls)
@@ -246,7 +248,7 @@ class TestConstructionSpeedupOptIn(unittest.TestCase):
                     ))
 
 
-class TestConstructionTimeUnits(unittest.TestCase):
+class TestConstructionTimeUnits(unittest.IsolatedAsyncioTestCase):
     def test_months_and_years_are_not_read_as_minutes(self):
         day = 86400
         for text, seconds in (
@@ -258,15 +260,15 @@ class TestConstructionTimeUnits(unittest.TestCase):
                 row = '<td class="costs"><div>1</div></td><td class="costs">{}</td>'.format(text)
                 self.assertEqual(construction._parseConstructionTime(row), seconds)
 
-    def _read(self, page, text):
+    async def _read(self, page, text):
         construction._time_units.clear()
         self.addCleanup(construction._time_units.clear)
         session = Mock()
-        session.get.return_value = page
+        session.get = AsyncMock(return_value=page)
         row = '<td class="costs"><div>1</div></td><td class="costs">{}</td>'.format(text)
-        return construction._parseConstructionTime(row, construction.getTimeUnits(session))
+        return construction._parseConstructionTime(row, await construction.getTimeUnits(session))
 
-    def test_units_are_the_ones_of_the_game_page(self):
+    async def test_units_are_the_ones_of_the_game_page(self):
         day = 86400
         # the French labels are the ones of a French server, the others are samples of other alphabets,
         # of letters which mean something else elsewhere (Turkish "d" is a minute) and of longer labels
@@ -282,19 +284,307 @@ class TestConstructionTimeUnits(unittest.TestCase):
             with self.subTest(text=text):
                 names = ("year", "month", "day", "hour", "minute", "second")
                 page = '..."timeunits":{"short":%s},"language":"xx"...' % json.dumps(dict(zip(names, labels)))
-                self.assertEqual(self._read(page, text), seconds)
+                self.assertEqual(await self._read(page, text), seconds)
 
-    def test_each_server_language_has_its_own_units(self):
+    async def test_each_server_language_has_its_own_units(self):
         # the menu serves the command line for several accounts, which may play in different languages
         construction._time_units.clear()
         self.addCleanup(construction._time_units.clear)
         for server, day in (("fr", "j"), ("de", "T")):
             session = Mock(servidor=server)
             names = {"year": "Y", "month": "M", "day": day, "hour": "h", "minute": "m", "second": "s"}
-            session.get.return_value = '"timeunits":{"short":%s}' % json.dumps(names)
-            self.assertEqual(construction.getTimeUnits(session)[day], 86400)
+            session.get = AsyncMock(return_value='"timeunits":{"short":%s}' % json.dumps(names))
+            self.assertEqual((await construction.getTimeUnits(session))[day], 86400)
 
-    def test_unreadable_page_keeps_the_usual_letters(self):
-        self.assertEqual(self._read("<html></html>", "1j 9h"), 86400 + 9 * 3600)
-        self.assertEqual(self._read("<html></html>", "1D 9h"), 86400 + 9 * 3600)
+    async def test_unreadable_page_keeps_the_usual_letters(self):
+        self.assertEqual(await self._read("<html></html>", "1j 9h"), 86400 + 9 * 3600)
+        self.assertEqual(await self._read("<html></html>", "1D 9h"), 86400 + 9 * 3600)
+
+
+class TestConstructionAsyncHelpers(unittest.IsolatedAsyncioTestCase):
+    async def test_checkhash_uses_httpx_and_caches(self):
+        construction._hash_cache.clear()
+        self.addCleanup(construction._hash_cache.clear)
+        payload = b"wood-icon-bytes"
+        wood_digest = hashlib.md5(payload).hexdigest()
+
+        async def fake_aiter_bytes(_size):
+            yield payload
+
+        fake_resp = MagicMock()
+        fake_resp.aiter_bytes = fake_aiter_bytes
+        stream_cm = AsyncMock()
+        stream_cm.__aenter__.return_value = fake_resp
+        client = MagicMock()
+        client.stream.return_value = stream_cm
+        client_cm = AsyncMock()
+        client_cm.__aenter__.return_value = client
+
+        with (
+            patch.object(construction.config, "material_img_hash", [wood_digest, "a", "b", "c", "d"]),
+            patch.object(construction.httpx, "AsyncClient", return_value=client_cm) as mock_client,
+        ):
+            self.assertEqual(await construction.checkhash("https://cdn.example/wood.png"), "wood")
+            self.assertEqual(await construction.checkhash("https://cdn.example/wood.png"), "wood")
+            self.assertEqual(mock_client.call_count, 1)
+            self.assertIs(mock_client.call_args.kwargs.get("follow_redirects"), True)
+
+    async def test_checkhash_raises_value_error_on_unmatched_hash(self):
+        construction._hash_cache.clear()
+        self.addCleanup(construction._hash_cache.clear)
+
+        async def fake_aiter_bytes(_size):
+            yield b"unknown-bytes"
+
+        fake_resp = MagicMock()
+        fake_resp.aiter_bytes = fake_aiter_bytes
+        stream_cm = AsyncMock()
+        stream_cm.__aenter__.return_value = fake_resp
+        client = MagicMock()
+        client.stream.return_value = stream_cm
+        client_cm = AsyncMock()
+        client_cm.__aenter__.return_value = client
+
+        with (
+            patch.object(construction.config, "material_img_hash", ["0", "1", "2", "3", "4"]),
+            patch.object(construction.httpx, "AsyncClient", return_value=client_cm),
+        ):
+            with self.assertRaisesRegex(ValueError, "Unknown material image hash"):
+                await construction.checkhash("https://cdn.example/unknown.png")
+
+    async def test_configurator_filters_empty_origin_lists_for_prepare(self):
+        city = {
+            "id": "100",
+            "name": "Capital",
+            "endUpgradeTime": 0,
+            "availableResources": [0, 0, 0, 0, 0],
+            "position": [
+                {"position": 0, "building": "townHall", "name": "Town Hall", "level": 1, "isBusy": False, "isMaxLevel": False, "canUpgrade": True},
+            ],
+        }
+        target = {
+            "position": 0, "building": "townHall", "name": "Town Hall",
+            "new": False, "level": 1, "upgradeTo": 2, "item": 0, "transport": None,
+        }
+        plan_result = {
+            "targets": [{"upgradeTo": 2, "requested": 2, "costs": [100, 0, 50, 0, 0], "missing": [100, 0, 50, 0, 0], "times": [60]}],
+            "steps": [{"time": 60}],
+        }
+        session = MagicMock()
+
+        # Partial empty origins: wood has provider 101, marble is empty []
+        with (
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(target)])),
+            patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
+            patch.object(construction, "sendResourcesMenu", new_callable=AsyncMock, return_value=({0: [{"id": "101"}], 2: []}, True)),
+            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=[True, True]),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=False),
+            patch.object(construction, "tui_message", new_callable=AsyncMock),
+        ):
+            cfg = await construction.constructionList(session, None, None, [])
+
+        self.assertEqual(cfg["buildings"][0]["transport"]["origins"], {"wood": ["101"]})
+        self.assertNotIn("marble", cfg["buildings"][0]["transport"]["origins"])
+
+        # Round-trip through prepare_constructionList succeeds!
+        own = (["100", "101"], {"100": {"name": "Capital"}, "101": {"name": "WoodCity"}})
+        clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+        with (
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(construction, "getCityById", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
+        ):
+            prepared = await construction.prepare_constructionList(session, **clean_cfg)
+        self.assertEqual(prepared["buildings"][0]["transport"]["origins"], {"wood": ["101"]})
+
+        # All-empty origins: transport key must be omitted completely
+        with (
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(target)])),
+            patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
+            patch.object(construction, "sendResourcesMenu", new_callable=AsyncMock, return_value=({0: [], 2: []}, True)),
+            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=[True, True]),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=False),
+            patch.object(construction, "tui_message", new_callable=AsyncMock),
+        ):
+            cfg2 = await construction.constructionList(session, None, None, [])
+        self.assertNotIn("transport", cfg2["buildings"][0])
+
+    async def test_session_expired_reraises_without_sending_bot_alert(self):
+        from ikabot.web.session import SessionExpiredError
+
+        session = MagicMock()
+        session.get = AsyncMock(side_effect=SessionExpiredError("expired"))
+        with patch.object(construction, "sendToBot", new_callable=AsyncMock) as mock_bot:
+            with self.assertRaises(SessionExpiredError):
+                await construction.sendResourcesNeeded(
+                    session, "100", [100, 0, 0, 0, 0], {0: [{"id": "101"}]}
+                )
+            with self.assertRaises(SessionExpiredError):
+                await construction.do_it(
+                    session,
+                    city_id="100",
+                    buildings=[{"position": 0, "building": "townHall", "upgradeTo": 2}],
+                )
+        mock_bot.assert_not_awaited()
+
+    async def test_research_cost_factor_supports_sync_and_async_session_data(self):
+        studies = {
+            "currResearchType": {
+                "a": {"liClass": "explored", "aHref": "?researchId=2020"},
+                "b": {"liClass": "explored", "aHref": "?researchId=2060"},
+                "c": {"liClass": "explored", "aHref": "?researchId=2100"},
+            }
+        }
+        resp = json.dumps([None, None, [None, {"new_js_params": json.dumps(studies)}]])
+
+        # AsyncProxySession style (awaitable getSessionData / setSessionData)
+        async_session = Mock()
+        async_session.getSessionData = AsyncMock(return_value={})
+        async_session.setSessionData = AsyncMock()
+        async_session.post = AsyncMock(return_value=resp)
+        self.assertAlmostEqual(await construction.research_cost_factor(async_session, {"id": "111"}), 0.86)
+        async_session.setSessionData.assert_awaited_once_with({"reduccion_inv_max": True})
+
+        # AsyncSession style (sync getSessionData / setSessionData)
+        sync_session = Mock()
+        sync_session.getSessionData = Mock(return_value={"reduccion_inv_max": True})
+        self.assertAlmostEqual(await construction.research_cost_factor(sync_session, {"id": "111"}), 0.86)
+
+
+class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
+    def _sample_city(self):
+        return {
+            "id": "100",
+            "name": "Capital",
+            "endUpgradeTime": 0,
+            "availableResources": [5000, 0, 5000, 0, 0],
+            "position": [
+                {"position": 0, "building": "townHall", "name": "Town Hall", "level": 5, "isBusy": False, "isMaxLevel": False, "canUpgrade": True},
+                {"position": 1, "building": "empty", "name": "empty", "type": "land", "isBusy": False},
+            ],
+        }
+
+    async def test_cancel_at_city_selection_returns_none(self):
+        session = MagicMock()
+        with patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await construction.constructionList(session, None, None, []))
+
+    async def test_cancel_inside_choose_places_returns_none(self):
+        city = self._sample_city()
+        session = MagicMock()
+        session.get = AsyncMock(return_value="<html></html>")
+        with (
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "getCity", return_value=city),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await construction.constructionList(session, None, None, []))
+
+    async def test_cancel_at_order_or_confirm_returns_none(self):
+        city = self._sample_city()
+        targets = [
+            {"position": 0, "building": "townHall", "name": "Town Hall", "new": False, "level": 5, "upgradeTo": 6, "item": 0, "transport": None},
+            {"position": 1, "building": "warehouse", "name": "Warehouse", "new": True, "level": 0, "upgradeTo": 2, "item": 1, "transport": None},
+        ]
+        plan_single = {"targets": [{"upgradeTo": 6, "requested": 6, "costs": [100, 0, 0, 0, 0], "missing": [0, 0, 0, 0, 0], "times": [60]}], "steps": [{"time": 60}]}
+        session = MagicMock()
+
+        # Cancel on order select
+        with (
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(t) for t in targets])),
+            patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_single),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await construction.constructionList(session, None, None, []))
+
+        # Cancel on resource provider multi-select propagates cleanly
+        missing_plan = {
+            "targets": [{"upgradeTo": 6, "requested": 6, "costs": [9000, 0, 0, 0, 0], "missing": [4000, 0, 0, 0, 0], "times": [60]}],
+            "steps": [{"time": 60}],
+        }
+        own = (["100", "101"], {"100": {"name": "Capital", "tradegood": 2}, "101": {"name": "WoodCity", "tradegood": 1}})
+        wood_city = {"id": "101", "name": "WoodCity", "availableResources": [9000, 0, 0, 0, 0]}
+        session.get = AsyncMock(return_value="<html></html>")
+        with (
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(targets[0])])),
+            patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=missing_plan),
+            patch.object(construction, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(construction, "getCity", return_value=wood_city),
+            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=[True, True]),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=False),
+            patch.object(construction, "tui_multi_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await construction.constructionList(session, None, None, []))
+
+    async def test_full_upgrade_and_new_building_round_trip(self):
+        city = self._sample_city()
+        offer = {"building": "warehouse", "name": "Warehouse", "buildingId": "7", "type": "land", "costs": [160, 0, 0, 0, 0], "canAfford": True}
+        session = MagicMock()
+        session.get = AsyncMock(return_value="<html></html>")
+
+        def fake_plan(_s, _c, tlist, _order="priority", *_args):
+            t_summaries = []
+            steps = []
+            for t in tlist:
+                t_summaries.append({
+                    "requested": t["upgradeTo"],
+                    "upgradeTo": t["upgradeTo"],
+                    "costs": [100, 0, 0, 0, 0],
+                    "missing": [0, 0, 0, 0, 0],
+                    "times": [60],
+                })
+                steps.append({"time": 60})
+            return {"targets": t_summaries, "steps": steps}
+
+        # choose_places: upgrade pos 0 -> lv 7, add_more=True, build new pos 1 (warehouse) -> lv 2, add_more=False
+        # order select -> "time", confirm building 1 -> True, confirm building 2 -> True
+        select_seq = ["upgrade", 0, "new", 1, offer, "time"]
+        input_seq = [7, 2]
+        confirm_seq = [True, True, True]  # add_more=True (then 0 remaining slots so loop breaks), proceed b1, proceed b2
+
+        with (
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "getCity", return_value=city),
+            patch.object(construction, "ground_options", new_callable=AsyncMock, return_value=([offer], "REQ")),
+            patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, side_effect=fake_plan),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, side_effect=select_seq),
+            patch.object(construction, "tui_input", new_callable=AsyncMock, side_effect=input_seq),
+            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=confirm_seq),
+            patch.object(construction, "tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await construction.constructionList(session, None, None, [])
+
+        self.assertEqual(cfg["city_id"], "100")
+        self.assertEqual(cfg["order"], "time")
+        self.assertIs(cfg["expand"], True)
+        self.assertIsNone(cfg["transport"])
+        self.assertEqual(
+            cfg["buildings"],
+            [
+                {"position": 0, "building": "townHall", "upgradeTo": 7},
+                {"position": 1, "building": "warehouse", "upgradeTo": 2},
+            ],
+        )
+        mock_msg.assert_awaited_once()
+
+        # Round-trip through prepare_constructionList
+        own = (["100"], {"100": {"name": "Capital"}})
+        clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+        with (
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(construction, "getCityById", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "buildable_buildings", new_callable=AsyncMock, return_value=([offer], "REQ")),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, side_effect=fake_plan),
+        ):
+            prepared = await construction.prepare_constructionList(session, **clean_cfg)
+        self.assertEqual(prepared, clean_cfg)
 

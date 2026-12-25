@@ -69,5 +69,42 @@ class TestDerivedPort(unittest.TestCase):
             self.assertEqual(int(derived_port(self.session)), first + 2)
 
 
+class TestWebServerConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_configurator_confirm_and_cancel(self):
+        import importlib.util
+        from unittest.mock import AsyncMock
+        from ikabot.function import webServer as ws_mod
+
+        if importlib.util.find_spec("flask") is None:
+            self.skipTest("flask not installed")
+
+        sess = SimpleNamespace(mail="u@e.com", host="s1-en.ikariam.gameforge.com", username="Hero")
+        with (
+            patch("ikabot.config.IKABOT_WEB_PORT", ""),
+            patch.object(ws_mod, "is_port_in_use", return_value=False),
+            patch.object(ws_mod, "derived_port", return_value="43210"),
+            patch.object(ws_mod, "get_local_network_ip", return_value="10.0.0.5"),
+            patch.object(ws_mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+        ):
+            cfg = await ws_mod.webServer(sess, None, None, [])
+            self.assertEqual(
+                cfg,
+                {"session": sess, "port": "43210", "local_network_ip": "10.0.0.5"},
+            )
+            prepared = await ws_mod.prepare_webServer(
+                sess, port=cfg["port"], local_network_ip=cfg["local_network_ip"]
+            )
+            self.assertEqual(prepared, {"port": "43210", "local_network_ip": "10.0.0.5"})
+
+        # Cancel returns None cleanly
+        with (
+            patch("ikabot.config.IKABOT_WEB_PORT", ""),
+            patch.object(ws_mod, "derived_port", return_value="43210"),
+            patch.object(ws_mod, "get_local_network_ip", return_value="10.0.0.5"),
+            patch.object(ws_mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await ws_mod.webServer(sess, None, None, []))
+
+
 if __name__ == '__main__':
     unittest.main()

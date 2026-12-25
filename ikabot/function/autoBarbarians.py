@@ -1,6 +1,7 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import json
 import math
 import time
@@ -23,6 +24,7 @@ from ikabot.helpers.varios import *
 from ikabot.helpers.pedirInfo import getShipCapacity
 
 from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
+from ikabot.helpers.tui import tui_confirm, tui_message, tui_select
 from ikabot.function.activateMiracle import obtainMiraclesAvailable
 from ikabot.function.sendResources import get_island
 from ikabot.function.attackBarbarians import (
@@ -157,54 +159,49 @@ DEVELOPMENT = False
 
 
 
-def choose_island(session):
-    idsIslands = getIslandsIds(session)
+async def choose_island(session):
+    idsIslands = await getIslandsIds(session)
     islands = []
     for idIsland in idsIslands:
-        html = session.get(island_url + idIsland)
+        html = await session.get(island_url + idIsland)
         island = getIsland(html)
         islands.append(island)
+
+    if not islands:
+        await tui_message("Auto Barbarians", "No islands found.", level="warning")
+        return None
 
     if len(islands) == 1:
         return islands[0]
 
     islands.sort(key=lambda island: island["id"])
 
-    longest_island_name_length = 0
-    for island in islands:
-        longest_island_name_length = max(
-            len(island["name"]), longest_island_name_length
-        )
+    longest_island_name_length = max(len(island["name"]) for island in islands)
 
     def pad(island_name):
         return " " * (longest_island_name_length - len(island_name)) + island_name
 
-    print("In which island do you want to attack the barbarians?")
-    print(" 0) Exit")
-    for i, island in enumerate(islands):
-        num = " " + str(i + 1) if i < 9 else str(i + 1)
-        if island["barbarians"]["destroyed"] == 1:
-            warn = "(currently destroyed)"
-        else:
-            warn = ""
-        print(
-            "{}) [{}:{}] {} ({}) : barbarians lv: {} ({}) {}".format(
-                num,
-                island["x"],
-                island["y"],
-                pad(island["name"]),
-                materials_names[int(island["tradegood"])][0].upper(),
-                island["barbarians"]["level"],
-                island["barbarians"]["city"],
-                warn,
-            )
+    choices = []
+    for island in islands:
+        warn = " (currently destroyed)" if island["barbarians"]["destroyed"] == 1 else ""
+        label = "[{}:{}] {} ({}) : barbarians lv: {} ({}){}".format(
+            island["x"],
+            island["y"],
+            pad(island["name"]),
+            materials_names[int(island["tradegood"])][0].upper(),
+            island["barbarians"]["level"],
+            island["barbarians"]["city"],
+            warn,
         )
+        choices.append((island, label))
 
-    index = read(min=0, max=len(islands))
-    if index == 0:
-        return None
-    else:
-        return islands[index - 1]
+    return await tui_select(
+        "Auto Barbarians — Select Island",
+        choices,
+        subtitle="In which island do you want to attack the barbarians?",
+        allow_cancel=True,
+        cancel_label="Back",
+    )
 
 
 def is_hephaestus_max(islands):
@@ -214,16 +211,14 @@ def is_hephaestus_max(islands):
     return False
 
 
-def choose_schematic():
-    print("Select what type of attack sequence you will do:")
-    print("(0) Exit")
-    print("(1) Default")
-    print("(2) Custom")
-    selected = read(min=0, max=2, digit=True)
-    if selected == 0:
-        return
-
-    return selected
+async def choose_schematic():
+    return await tui_select(
+        "Auto Barbarians — Attack Sequence",
+        [(1, "Default"), (2, "Custom")],
+        subtitle="Select what type of attack sequence you will do",
+        allow_cancel=True,
+        cancel_label="Back",
+    )
 
 
 def check_need_float_city(schematic):
@@ -237,46 +232,44 @@ def check_need_float_city(schematic):
     )
 
 
-def choose_float_city(session, island):
-    ids, cities = getIdsOfCities(session)
+async def choose_float_city(session, island):
+    ids, cities = await getIdsOfCities(session)
     inslands_cities = {}
     for city_id in cities:
         city = cities[city_id]
 
-        html = session.get(city_url + str(city["id"]))
+        html = await session.get(city_url + str(city["id"]))
         city = getCity(html)
 
-        if island["id"] == city["islandId"]:
+        if str(island["id"]) == str(city["islandId"]):
             inslands_cities[city_id] = city
+
+    if not inslands_cities:
+        await tui_message(
+            "Auto Barbarians",
+            "No city found on the selected island for the float.",
+            level="warning",
+        )
+        return None
 
     if len(inslands_cities) == 1:
         return next(iter(inslands_cities.values()))
 
-    print("Select the city where the float will be located:\n")
-    menu_cities = ""
-    longest_city_name_length = 0
-    for city_id in inslands_cities:
-        length = len(cities[city_id]["name"])
-        if length > longest_city_name_length:
-            longest_city_name_length = length
-
-    def pad(city_name):
-        return " " * (longest_city_name_length - len(city_name) + 2)
-
-    i = 0
-    cities_options = {}
+    choices = []
     for city_id in ids:
         city = inslands_cities.get(city_id)
         if city is None:
             continue
-        i += 1
-        cities_options[i] = city_id
         city_name = decodeUnicodeEscape(cities[city_id]["name"])
-        menu_cities += "{: >2}: {}{}\n".format(i, city_name, pad(city_name))
-    menu_cities = menu_cities[:-1]
-    print(menu_cities)
-    cities_options_index = read(min=1, max=len(cities_options))
-    return inslands_cities.get(cities_options[cities_options_index])
+        choices.append((city, city_name))
+
+    return await tui_select(
+        "Auto Barbarians — Float City",
+        choices,
+        subtitle="Select the city where the float will be located",
+        allow_cancel=True,
+        cancel_label="Cancel",
+    )
 
 
 def get_max_schematics_units(schematic):
@@ -307,19 +300,19 @@ def get_max_schematics_units(schematic):
     return {key: dict(value) for key, value in max_units.items()}
 
 
-def get_schematic_information(
+async def get_schematic_information(
     session, city, schematic, ship_capacity, float_city=None, is_in_island=False
 ):
     schematic_units = get_max_schematics_units(schematic)
-    main_city_units = get_units(session, city)
+    main_city_units = await get_units(session, city)
     float_city_units = {}
     if float_city is not None:
-        float_city_units = get_units(session, float_city)
+        float_city_units = await get_units(session, float_city)
         pass
 
     units_data = {}
     for unit_id in schematic_units["total"].keys():
-        units_data[unit_id] = get_unit_data(session, city["id"], str(unit_id))
+        units_data[unit_id] = await get_unit_data(session, city["id"], str(unit_id))
 
     schematic_ships = 2
     if is_in_island is False:
@@ -355,14 +348,16 @@ def get_schematic_information(
     # return all(main_city_units.get(unit_id, {'amount': 0})['amount'] >= amount for unit_id, amount in schematic_units.items()),units_data,schematic_units,main_city_units,schematic_ships
 
 
-def print_grid_units(schematic_units, city_units, schematic_ships, ships_available):
+def format_grid_units(schematic_units, city_units, schematic_ships, ships_available):
     header = ["Unit", "Required", "Available", "Missing"]
     table = []
 
     for unit_id, required in schematic_units.items():
-        available = city_units.get(unit_id, 0)
-        missing = max(0, required - available["amount"])
-        table.append([available["name"], required, available["amount"], missing])
+        available = city_units.get(unit_id) or {"name": f"Unit {unit_id}", "amount": 0}
+        avail_amt = available["amount"] if isinstance(available, dict) else int(available)
+        unit_name = available["name"] if isinstance(available, dict) else f"Unit {unit_id}"
+        missing = max(0, required - avail_amt)
+        table.append([unit_name, required, avail_amt, missing])
 
     col_widths = [
         max(len(str(row[i])) for row in table + [header]) for i in range(len(header))
@@ -378,20 +373,23 @@ def print_grid_units(schematic_units, city_units, schematic_ships, ships_availab
             + " |"
         )
 
-    print(separator)
-    print(format_row(header))
-    print(separator)
+    lines = [separator, format_row(header), separator]
     for row in table:
-        print(format_row(row))
-    print(separator)
+        lines.append(format_row(row))
+    lines.append(separator)
     footer = [
         "ships",
         str(schematic_ships),
         str(ships_available),
         max(0, int(schematic_ships) - int(ships_available)),
     ]
-    print(format_row(footer))
-    print(separator)
+    lines.append(format_row(footer))
+    lines.append(separator)
+    return "\n".join(lines)
+
+
+def print_grid_units(schematic_units, city_units, schematic_ships, ships_available):
+    print(format_grid_units(schematic_units, city_units, schematic_ships, ships_available))
 
 
 def get_barbarians_attack_plan(barbarians_info, schematic):
@@ -427,12 +425,12 @@ def get_amount_ships_schematic(schematic_units, units_data, ship_capacity):
     return schematic_ships
 
 
-def has_units_in_city(session, city, units):
+async def has_units_in_city(session, city, units):
     if not isinstance(units, (dict)):
         raise TypeError(
             f"The type provided for units is invalid, a type (tuple | dict | list) is expected and its type is {type(units)}"
         )
-    city_units = get_units(session, city)
+    city_units = await get_units(session, city)
 
     def has_unit(unit_id, unit_amount):
         unit = city_units.get(str(unit_id))
@@ -557,7 +555,7 @@ def auto_ids_from_saved(island_id, city_id, float_city_id, island, city, float_c
     return island_id, city_id, float_city_id
 
 
-def prepare_autoBarbarians(session, island_id=None, city_id=None, float_city_id=None, schematic="default",
+async def prepare_autoBarbarians(session, island_id=None, city_id=None, float_city_id=None, schematic="default",
                            send_notifications=True, island=None, city=None, float_city=None, units_data=None,
                            ship_capacity=None):
     """Checks the config of an autoBarbarians task started from the CLI
@@ -586,12 +584,12 @@ def prepare_autoBarbarians(session, island_id=None, city_id=None, float_city_id=
     for key, value in (("island_id", island_id), ("city_id", city_id)):
         if value is None:
             raise ValueError("{} is needed".format(key))
-    city_id = requireOwnCity(session, city_id, "city_id")
-    found = get_island(session, island_id, "island_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
+    found = await get_island(session, island_id, "island_id")
     if not isinstance(found.get("barbarians"), dict):
         raise ValueError("island {}:{} has no barbarian village".format(found["x"], found["y"]))
     checked = check_schematic(schematic)
-    known = get_units(session, getCityById(session, city_id))
+    known = await get_units(session, await getCityById(session, city_id))
     used = set(get_max_schematics_units(checked)["total"]) | {u for item in checked for u in item["looting"]["units"]}
     unknown = sorted(u for u in used if u not in known)
     if unknown:
@@ -611,15 +609,15 @@ def prepare_autoBarbarians(session, island_id=None, city_id=None, float_city_id=
     if check_need_float_city(checked):
         if float_city_id is None:
             raise ValueError("float_city_id is needed: the schematic sends units from a city on the island {}:{}".format(found["x"], found["y"]))
-        float_city_id = requireOwnCity(session, float_city_id, "float_city_id")
-        if str(getCityById(session, float_city_id)["islandId"]) != str(found["id"]):
+        float_city_id = await requireOwnCity(session, float_city_id, "float_city_id")
+        if str((await getCityById(session, float_city_id))["islandId"]) != str(found["id"]):
             raise ValueError("float_city_id {} is not on the island {}:{}".format(float_city_id, found["x"], found["y"]))
         config["float_city_id"] = float_city_id
     return config
 
 
 @task("autoBarbarians", prepare=prepare_autoBarbarians)
-def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="default", send_notifications=True,
+async def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="default", send_notifications=True,
           island=None, city=None, float_city=None, units_data=None, ship_capacity=None):
     """Attacks the barbarians of the island again and again, with the waves of the scheme for
     their level, until they reach a level the scheme does not cover
@@ -634,14 +632,14 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
     """
     island_id, city_id, float_city_id = auto_ids_from_saved(island_id, city_id, float_city_id, island, city, float_city)
     schematic = check_schematic(schematic_from_saved(schematic))
-    island = getIsland(session.get(island_url + str(island_id)))
-    city = getCityById(session, city_id)
-    float_city = getCityById(session, float_city_id) if float_city_id is not None else None
-    ship_capacity, _ = getShipCapacity(session)
+    island = getIsland(await session.get(island_url + str(island_id)))
+    city = await getCityById(session, city_id)
+    float_city = await getCityById(session, float_city_id) if float_city_id is not None else None
+    ship_capacity, _ = await getShipCapacity(session)
     # weight and speed of every unit the scheme sends; load_troops adds any other it meets
     units_data = {}
     for unit_id in get_max_schematics_units(schematic)["total"]:
-        units_data[unit_id] = get_unit_data(session, city["id"], str(unit_id))
+        units_data[unit_id] = await get_unit_data(session, city["id"], str(unit_id))
     info = "\nI grinding the barbarians in [{}:{}]\n".format(
         island["x"], island["y"]
     )
@@ -650,12 +648,12 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
     first_loop = True
     while True:
         if first_loop is False:
-            time.sleep(FIVE_MINUTES)
+            await asyncio.sleep(FIVE_MINUTES)
         else:
             first_loop = False
-        html = session.get(island_url + island["id"])
+        html = await session.get(island_url + island["id"])
         island = getIsland(html)
-        babarians_info = get_barbarians_lv(session, island, ship_capacity)
+        babarians_info = await get_barbarians_lv(session, island, ship_capacity)
         barbarians_plan = get_barbarians_attack_plan(babarians_info, schematic)
         if barbarians_plan is None:
             _logger.warning(
@@ -663,7 +661,7 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
                 babarians_info["level"],
             )
             if send_notifications:
-                sendToBot(
+                await sendToBot(
                     session,
                     "It was not possible to continue the attack on the barbarians because they reached a level that is outside the attack scheme.".format(
                         island["x"], island["y"]
@@ -671,7 +669,7 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
                 )
             break
         if island["barbarians"]["destroyed"] == 1:
-            loot(
+            await loot(
                 session,
                 island,
                 city,
@@ -680,9 +678,9 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
                 float_city=float_city,
                 units_data=units_data,
             )
-            wait_for_looting(session, city, island)
+            await wait_for_looting(session, city, island)
             continue
-        ships_available = waitForArrival(session)
+        ships_available = await waitForArrival(session)
         schematic_ships = (
             get_amount_ships_schematic(
                 barbarians_plan["needed_units"]["total"], units_data, ship_capacity
@@ -702,18 +700,18 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
                     ships_available,
                 )
                 if send_notifications:
-                    sendToBot(
+                    await sendToBot(
                         session,
                         "It was not possible to continue the attack on the barbarians due to the long unavailability of ships.",
                     )
                 break
             continue
         if (
-            has_units_in_city(session, city, barbarians_plan["needed_units"]["total"])
+            await has_units_in_city(session, city, barbarians_plan["needed_units"]["total"])
             is False
         ):
             needed_units = barbarians_plan["needed_units"]["total"]
-            city_units = get_units(session, city)
+            city_units = await get_units(session, city)
             missing = {
                 unit_id: amount
                 - city_units.get(str(unit_id), {"amount": 0})["amount"]
@@ -734,20 +732,20 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
             session.setStatus("Stopped: {} lacks {} for barbarians level {}".format(
                 city["name"], missing_text, babarians_info["level"]))
             if send_notifications:
-                sendToBot(
+                await sendToBot(
                     session,
                     "It was not possible to continue the attack on the barbarians due to the lack of necessary troops in the city(ies).\n"
                     "{} lacks: {}".format(city["name"], missing_text),
                 )
             break
         if send_notifications:
-            sendToBot(
+            await sendToBot(
                 session,
                 "Starting attack on barbarians[{}:{}] level ({}).".format(
                     island["x"], island["y"], babarians_info["level"]
                 ),
             )
-        do_attack(
+        await do_attack(
             session,
             island,
             city,
@@ -756,13 +754,13 @@ def do_it(session, island_id=None, city_id=None, float_city_id=None, schematic="
             float_city=float_city,
             units_data=units_data,
         )
-        wait_until_attack_is_over(session, city, island)
+        await wait_until_attack_is_over(session, city, island)
         for attempt_key in attempts.keys():
             attempts[attempt_key] = 0
 
-    babarians_info = get_barbarians_lv(session, island, ship_capacity)
+    babarians_info = await get_barbarians_lv(session, island, ship_capacity)
     if send_notifications:
-        sendToBot(
+        await sendToBot(
             session,
             "Ended attack sequence on bariarians[{}:{}].".format(
                 island["x"], island["y"], babarians_info["level"]
@@ -775,7 +773,7 @@ def ordered_waves(waves):
     return sorted(waves.items(), key=lambda wave: int(wave[0]))
 
 
-def do_attack(session, island, city, schematic, ship_capacity, float_city=None, units_data={}):
+async def do_attack(session, island, city, schematic, ship_capacity, float_city=None, units_data={}):
     battle_start = None
     babarians_info = None
 
@@ -792,7 +790,7 @@ def do_attack(session, island, city, schematic, ship_capacity, float_city=None, 
             float_city_data = []
             for float_attack_round in sends_data["float_city"]:
                 float_attack_data, float_ships_needed, float_travel_time = (
-                    get_send_attack_data(
+                    await get_send_attack_data(
                         session, island, float_city, float_attack_round, units_data, ship_capacity
                     )
                 )
@@ -812,7 +810,7 @@ def do_attack(session, island, city, schematic, ship_capacity, float_city=None, 
         main_city_data = []
         for main_attack_round in sends_data["main_city"]:
             main_attack_data, main_ships_needed, main_travel_time = (
-                get_send_attack_data(
+                await get_send_attack_data(
                     session, island, city, main_attack_round, units_data, ship_capacity
                 )
             )
@@ -831,7 +829,7 @@ def do_attack(session, island, city, schematic, ship_capacity, float_city=None, 
 
         try:
             session.setStatus("Waiting for round (round: {})".format(wave_id))
-            wait_for_round(
+            await wait_for_round(
                 session, city, island, major_travel_time, battle_start, wave_id
             )
 
@@ -840,7 +838,7 @@ def do_attack(session, island, city, schematic, ship_capacity, float_city=None, 
             return None
 
         if babarians_info is None:
-            babarians_info = get_barbarians_lv(session, island, ship_capacity)
+            babarians_info = await get_barbarians_lv(session, island, ship_capacity)
         if battle_start is None:
             battle_start = time.time() + major_travel_time
 
@@ -848,8 +846,8 @@ def do_attack(session, island, city, schematic, ship_capacity, float_city=None, 
         if float_city is not None:
             ships_needed += sum([data["ships_needed"] for data in float_city_data])
 
-        assert getTotalShips(session) >= ships_needed, "Insufficient cargo ships!"
-        ships_available = waitForArrival(session)
+        assert await getTotalShips(session) >= ships_needed, "Insufficient cargo ships!"
+        ships_available = await waitForArrival(session)
         ships_available -= ships_needed
 
         looting_wave = True if len(schematic["waves"]) == i else False
@@ -866,14 +864,14 @@ def do_attack(session, island, city, schematic, ship_capacity, float_city=None, 
 
         if isinstance(main_city_data, list) and len(main_city_data) > 0:
             for data in main_city_data:
-                session.post(params=data["attack_data"])
+                await session.post(params=data["attack_data"])
 
         if isinstance(float_city_data, list) and len(float_city_data) > 0:
             for data in float_city_data:
-                session.post(params=data["attack_data"])
+                await session.post(params=data["attack_data"])
 
         if wave_id == 1:
-            wait_for_arrival(session, minor_travel_city, island)
+            await wait_for_arrival(session, minor_travel_city, island)
 
 
 def split_wave_sends_for_group(wave_id, wave_data):
@@ -896,36 +894,36 @@ def split_wave_sends_for_group(wave_id, wave_data):
     return {"float_city": float_city, "main_city": main_city}
 
 
-def loot(session, island, city, schematic, ship_capacity, float_city=None, units_data={}):
+async def loot(session, island, city, schematic, ship_capacity, float_city=None, units_data={}):
     session.setStatus("Looting remaining resources")
     barbarian_countdown = None
     while True:
-        babarians_info = get_barbarians_lv(session, island, ship_capacity)
-        html = session.get(island_url + island["id"])
+        babarians_info = await get_barbarians_lv(session, island, ship_capacity)
+        html = await session.get(island_url + island["id"])
         island = getIsland(html)
         destroyed = island["barbarians"]["destroyed"] == 1
         resources = babarians_info["resources"]
         if destroyed is False or sum(resources) == 0:
             break
 
-        attacks = get_current_attacks(session, city["id"], island["id"])
+        attacks = await get_current_attacks(session, city["id"], island["id"])
         attacks = filter_loading(attacks) + filter_traveling(attacks)
         if len(attacks) > 0:
             break
 
-        ships_available = waitForArrival(session) - 2
+        ships_available = await waitForArrival(session) - 2
         destin_city = (
             city if schematic["looting"]["from_float"] is False else float_city
         )
         # load_troops() expects a dict with a "units" key; schematic["looting"] has that shape
-        attack_data, ships_needed, travel_time = get_send_attack_data(
+        attack_data, ships_needed, travel_time = await get_send_attack_data(
             session, island, destin_city, schematic["looting"], units_data, ship_capacity
         )
         attack_data["transporter"] = min(ships_available, ships_needed)
 
         # make sure we have time to send the attack
         if barbarian_countdown is None:
-            resp = get_barbarians_info(session, island["id"])
+            resp = await get_barbarians_info(session, island["id"])
             if "barbarianCityCooldownTimer" in resp[2][1]:
                 barbarian_countdown = resp[2][1]["barbarianCityCooldownTimer"][
                     "countdown"
@@ -938,26 +936,26 @@ def loot(session, island, city, schematic, ship_capacity, float_city=None, units
         ):
             send_scatter = True
 
-        session.post(params=attack_data)
+        await session.post(params=attack_data)
 
         if send_scatter:
             # same "units" key requirement as above
-            ram_attack_data, _, ram_travel_time = get_send_attack_data(
+            ram_attack_data, _, ram_travel_time = await get_send_attack_data(
                 session, island, destin_city, {"from_float": False, "units": {"307": 1}}, units_data, ship_capacity
             )
-            session.post(params=ram_attack_data)
+            await session.post(params=ram_attack_data)
             # wait_next_scatter takes the moment the ram arrives
-            new_countdown = wait_next_scatter(session, time.time() + ram_travel_time)
+            new_countdown = await wait_next_scatter(session, time.time() + ram_travel_time)
             if new_countdown is not None:
                 barbarian_countdown = new_countdown
 
         time_left = barbarian_countdown - time.time() if barbarian_countdown is not None else None
         if time_left is not None and travel_time > time_left:
             break
-        wait_for_arrival(session, city, island)
+        await wait_for_arrival(session, city, island)
 
 
-def get_send_attack_data(session, island, city, attack_round, units_data, ship_capacity):
+async def get_send_attack_data(session, island, city, attack_round, units_data, ship_capacity):
     attack_data = {
         "action": "transportOperations",
         "function": "attackBarbarianVillage",
@@ -993,12 +991,12 @@ def get_send_attack_data(session, island, city, attack_round, units_data, ship_c
         "templateView": "plunder",
         "ajax": 1,
     }
-    return load_troops(session, city, island, attack_round, units_data, attack_data, ship_capacity)
+    return await load_troops(session, city, island, attack_round, units_data, attack_data, ship_capacity)
 
 
-def get_units_scattered(session, city_id=None):
+async def get_units_scattered(session, city_id=None):
     if city_id is None:
-        city_id = getCurrentCityId(session)
+        city_id = await getCurrentCityId(session)
     query = {
         "view": "militaryAdvisor",
         "oldView": "updateGlobalData",
@@ -1010,7 +1008,7 @@ def get_units_scattered(session, city_id=None):
         "ajax": 1,
     }
 
-    resp = session.post(params=query)
+    resp = await session.post(params=query)
     resp = json.loads(resp, strict=False)
 
     scattereds = extract_scattered_units(resp[1][1][1])
@@ -1052,15 +1050,15 @@ def extract_scattered_units(html):
     return scattered_units
 
 
-def wait_next_scatter(session, travel_time, city_id=None, old_scatter=None):
+async def wait_next_scatter(session, travel_time, city_id=None, old_scatter=None):
     if old_scatter is None:
-        old_scatter = get_units_scattered(session, city_id)
+        old_scatter = await get_units_scattered(session, city_id)
 
         wait_time = travel_time
         wait_time -= time.time()
-        wait(wait_time + 5)
+        await wait(wait_time + 5)
 
-        new_scatter = get_units_scattered(session, city_id)
+        new_scatter = await get_units_scattered(session, city_id)
         seen = {(entry["arrival_time"], entry["amount"]) for entry in old_scatter}
         new_entries = [
             entry
@@ -1077,8 +1075,8 @@ def wait_next_scatter(session, travel_time, city_id=None, old_scatter=None):
     pass
 
 
-def get_current_looting(session, city_id, island_id):
-    movements = get_movements(session, city_id)
+async def get_current_looting(session, city_id, island_id):
+    movements = await get_movements(session, city_id)
     curr_looting = []
 
     for movement in movements:
@@ -1096,8 +1094,8 @@ def get_current_looting(session, city_id, island_id):
     return curr_looting
 
 
-def wait_for_looting(session, city, island):
-    lootings = get_current_looting(session, city["id"], island["id"])
+async def wait_for_looting(session, city, island):
+    lootings = await get_current_looting(session, city["id"], island["id"])
     lootings = filter_loading(lootings) + filter_traveling(lootings, onlyCanAbort=False)
     eventTimes = [looting["eventTime"] for looting in lootings]
 
@@ -1106,95 +1104,87 @@ def wait_for_looting(session, city, island):
 
     wait_time = max(eventTimes)
     wait_time -= time.time()
-    wait(wait_time + 5)
+    await wait(wait_time + 5)
 
-    wait_for_looting(session, city, island)
+    await wait_for_looting(session, city, island)
 
 
 @configurator
-def autoBarbarians(session, event, stdin_fd, predetermined_input):
-    ship_capacity, freighter_capacity = getShipCapacity(session)
-    banner()
-    print(
-        
-            "{}⚠️ BEWARE - THE BARBARIAN GRIND TO BE CARRIED OUT MORE EFFICIENTLY REQUIRES THE FOLLOWING RESOURCES ⚠️{}\n".format(
-                bcolors.WARNING, bcolors.ENDC
-            )
-        
+async def autoBarbarians(session, event, stdin_fd, predetermined_input):
+    ship_capacity, _freighter_capacity = await getShipCapacity(session)
+    warning_msg = (
+        "{}BEWARE — THE BARBARIAN GRIND REQUIRES THE FOLLOWING RESOURCES:{}\n\n"
+        "- Leave at least 3 merchant ships available.\n"
+        "- Leave 2 extra battering rams available in the city of origin.\n"
+        "- Avoid using merchant ships during the grind for maximum efficiency.\n\n"
+        "Do you agree that failure to comply with these rules may result in losing out on resources?"
+    ).format(bcolors.WARNING, bcolors.ENDC)
+    agreed = await tui_confirm(
+        "Auto Barbarians — Requirements",
+        warning_msg,
+        default=False,
+        yes_label="Agree & Continue",
+        no_label="Cancel",
     )
-    print(
-        "- You need to leave at least 3 merchant ships available.",
-        "- You leave 2 extra rams available in the city of origin.",
-        "- It is not recommended that merchant ships be used during the grind, as maximizing their use increases the efficiency and effectiveness of attacks.",
-        sep="\n",
-    )
-    print(
-        
-            "\nDo you agree that failure to comply with these rules will result in you losing out on resources? [y/N]"
-        
-    )
-    if read(values=["y", "Y", "n", "N"], default="n") in ["n", "N"]:
+    if not agreed:
         return None
 
-    banner()
-    island = choose_island(session)
+    island = await choose_island(session)
     if island is None:
         return None
 
-    banner()
-    print("From which city do you want to attack?")
-    city = chooseCity(session)
+    city = await chooseCity(
+        session,
+        title="Auto Barbarians — Origin City",
+        allow_none=True,
+    )
     if city is None:
         return None
 
-    has_rams = has_units_in_city(session, city, {"307": 1})
+    has_rams = await has_units_in_city(session, city, {"307": 1})
     if has_rams is False:
-        print(
-            
-                "\nYou do not have 2 or more battering rams in this city, the lack of them may prevent you from collecting all the resources present in the barbarian village, are you sure you want to continue anyway? [y/N]"
-            
+        cont_rams = await tui_confirm(
+            "Auto Barbarians — Missing Battering Rams",
+            "You do not have 2 or more battering rams in this city. Without them, "
+            "you may not be able to collect all resources from the barbarian village.\n\n"
+            "Are you sure you want to continue anyway?",
+            default=False,
         )
-        if read(values=["y", "Y", "n", "N"], default="n") in ["n", "N"]:
+        if not cont_rams:
             return None
 
-    banner()
+    auto_activate_hephaestus = False
     if DEVELOPMENT is True:
-        islands = obtainMiraclesAvailable(session)
+        islands = await obtainMiraclesAvailable(session)
         hephaestus_max = is_hephaestus_max(islands)
-        auto_activate_hephaestus = False
         if hephaestus_max:
-            print(
-                
-                    "Do you want to keep activating your Hephaestus to maximize the grind? [Y/n]"
-                
+            hep_choice = await tui_confirm(
+                "Auto Barbarians — Hephaestus",
+                "Do you want to keep activating your Hephaestus to maximize the grind?",
+                default=True,
             )
-            activate_miracle_input = read(values=["y", "Y", "n", "N", ""])
-            auto_activate_hephaestus = (
-                True if activate_miracle_input in ("y", "Y") else False
-            )
+            if hep_choice is None:
+                return None
+            auto_activate_hephaestus = bool(hep_choice)
 
     schematic = DEFAULT_SCHEMATICS["WITHOUT_HEPHAESTUS"]
     if DEVELOPMENT is True:
-        banner()
-        schematic_option = choose_schematic()
+        schematic_option = await choose_schematic()
         if schematic_option is None:
             return None
 
-        if schematic_option == 1:
-            if auto_activate_hephaestus:
-                schematic = DEFAULT_SCHEMATICS["WITH_HEPHAESTUS"]
-            pass
+        if schematic_option == 1 and auto_activate_hephaestus:
+            schematic = DEFAULT_SCHEMATICS["WITH_HEPHAESTUS"]
         elif schematic_option == 2:
-            # TODO do the part where the user can select a custom structure
+            # TODO custom structure builder
             pass
 
-    banner()
-    success, schematic_informations = get_schematic_information(
+    success, schematic_informations = await get_schematic_information(
         session,
         city,
         schematic,
         ship_capacity,
-        is_in_island=True if city["islandId"] == island["id"] else False,
+        is_in_island=(str(city["islandId"]) == str(island["id"])),
     )
     schematic_units = schematic_informations["schematic_units"]
     main_city_units = schematic_informations["main_city_units"]
@@ -1202,33 +1192,52 @@ def autoBarbarians(session, event, stdin_fd, predetermined_input):
 
     # just read the current count here; waitForArrival() would block the menu in
     # silence until a fleet returns, and do_it() already waits for real ships later
-    ships_available = getAvailableShips(session)
-    print(
-        "For this sequence of attacks you need to have the following troops:\n"
-    )
-    print_grid_units(
+    ships_available = await getAvailableShips(session)
+    grid_text = format_grid_units(
         schematic_units["total"], main_city_units, schematic_ships, ships_available
     )
     if success is False:
-        print(
-            
-                "\nYou do not have all the units needed to start this attack sequence, you want to continue executing the attack only as far as possible? [Y/n]"
-            
+        cont_units = await tui_confirm(
+            "Auto Barbarians — Unit Requirements",
+            "Required troops & ships:\n\n{}\n\n"
+            "You do not have all the units needed to start this attack sequence. "
+            "Continue executing the attack only as far as possible?".format(grid_text),
+            default=True,
         )
-        if read(values=["y", "Y", "n", "N"], default="y") in ["n", "N"]:
+        if not cont_units:
+            return None
+    else:
+        cont_units = await tui_confirm(
+            "Auto Barbarians — Unit Requirements",
+            "Required troops & ships:\n\n{}\n\n"
+            "All required units are available. Proceed?".format(grid_text),
+            default=True,
+        )
+        if not cont_units:
             return None
 
-    banner()
     need_float_city = check_need_float_city(schematic)
     float_city = None
     if need_float_city is True:
-        float_city = choose_float_city(session, island)
+        float_city = await choose_float_city(session, island)
         if float_city is None:
             return None
 
-    banner()
-    print("Do you want to receive Telegram/Discord notifications for this grind? [Y/n]")
-    send_notifications = read(values=["y", "Y", "n", "N"], default="y") not in ["n", "N"]
+    send_notifications = await tui_confirm(
+        "Auto Barbarians — Notifications",
+        "Do you want to receive Telegram/Discord notifications for this grind?",
+        default=True,
+    )
+    if send_notifications is None:
+        return None
+
+    await tui_message(
+        "Auto Barbarians",
+        "Auto-grinding barbarians on [{}:{}] from {}.".format(
+            island["x"], island["y"], city.get("name", city["id"])
+        ),
+        level="success",
+    )
 
     # the task reads the island, the cities and the units' data again: the config keeps ids
     return {

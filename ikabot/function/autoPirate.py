@@ -1,21 +1,24 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import base64
+import inspect
 import json
 import re
 import sys
 import time
 import traceback
 
-import requests
+import httpx
 
 from ikabot.config import *
-from ikabot.helpers.botComm import *
-from ikabot.helpers.getJson import *
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
-from ikabot.helpers.process import run, set_child_mode, updateProcessList
+from ikabot.helpers.botComm import getUserResponse, sendToBot
+from ikabot.helpers.getJson import getCity
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.pedirInfo import getIdsOfCities
+from ikabot.helpers.process import updateProcessList
+from ikabot.helpers.tui import Field, tui_form, tui_input, tui_message, tui_select
 from ikabot.helpers.varios import timeStringToSec, wait
 from ikabot.helpers.apiComm import getPiratesCaptchaSolution
 
@@ -95,7 +98,7 @@ def extract_captcha_image(html):
             return None
     return None
 
-def prepare_autoPirate(
+async def prepare_autoPirate(
     session,
     pirateCount,
     pirateSchedule=False,
@@ -165,13 +168,13 @@ def prepare_autoPirate(
         config["convertPerMission"] = asInt(convertPerMission, "convertPerMission", minimum=0)
 
     # missions are shared by the whole account: a second task would wait for the first one's
-    # missions and then race it for the fortress
+    # missions and then race it for the fortress (scoped strictly to session's account_key)
     running = [p for p in updateProcessList(session) if p["action"] == "autoPirate"]
     if running:
         raise ValueError("autoPirate is already running for this account (pid {})".format(running[0]["pid"]))
 
     # the hardest mission needs the highest fortress level
-    piracy_cities = getPiracyCities(session, max(missions))
+    piracy_cities = await getPiracyCities(session, max(missions))
     if not piracy_cities:
         raise ValueError("none of your cities has a pirate fortress able to do mission {}".format(max(missions)))
     if piracyCities is not None:
@@ -187,7 +190,7 @@ def prepare_autoPirate(
 
 
 @task("autoPirate", prepare=prepare_autoPirate)
-def do_pirate_missions(
+async def do_pirate_missions(
     session,
     pirateCount,
     pirateSchedule=False,
@@ -213,25 +216,25 @@ def do_pirate_missions(
             )
             if pirateMissionChoice is None:
                 session.setStatus("Outside of scheduled hours, waiting for the next range")
-                wait(getSecondsUntilNextRange(dayStart, nightStart))
+                await wait(getSecondsUntilNextRange(dayStart, nightStart))
                 continue
         pirateCount -= 1
         # try the last used fortress city first, fall back to a full scan if it's gone
         cachedCity = (
-            getPiracyCityById(session, cachedCityId, pirateMissionChoice)
+            await getPiracyCityById(session, cachedCityId, pirateMissionChoice)
             if cachedCityId is not None
             else None
         )
         if cachedCity is not None:
             piracyCities = [cachedCity]
         else:
-            piracyCities = getPiracyCities(session, pirateMissionChoice)
+            piracyCities = await getPiracyCities(session, pirateMissionChoice)
             if piracyCities == []:
                 raise Exception(
                     "No city with pirate fortress capable of executing selected mission"
                 )
         cachedCityId = piracyCities[0]["id"]
-        html = session.post(
+        html = await session.post(
             city_url + str(piracyCities[0]["id"])
         )  # this is needed because for some reason you need to look at the town where you are sending a request from in the line below, before you send that request
         if (
@@ -240,8 +243,8 @@ def do_pirate_missions(
             url = "view=pirateFortress&cityId={}&position=17&backgroundView=city&currentCityId={}&actionRequest={}&ajax=1".format(
                 piracyCities[0]["id"], piracyCities[0]["id"], actionRequest
             )
-            html = session.post(url)
-            wait(getCurrentMissionWaitingTime(html), maxRandomWaitingTime)
+            html = await session.post(url)
+            await wait(getCurrentMissionWaitingTime(html), maxRandomWaitingTime)
             pirateCount += 1  # don't count this as an iteration of the loop
             continue
 
@@ -250,7 +253,7 @@ def do_pirate_missions(
             piracyCities[0]["id"],
             actionRequest,
         )
-        html = session.post(url)
+        html = await session.post(url)
 
         if (
             "function=createCaptcha" in html or "js_captchaImage" in html
@@ -260,15 +263,17 @@ def do_pirate_missions(
                     session.setStatus("Resolving captcha " + str(i) + "/20")
                     if i == 19:
                         msg = "Failed to resolve captcha too many times, autoPirate has been terminated."
-                        sendToBot(session, msg)
+                        await sendToBot(session, msg)
                         raise Exception("Failed to resolve captcha too many times")
                     picture = extract_captcha_image(html)
                     if picture is None:
-                        picture = session.get(
-                            "action=Options&function=createCaptcha",
-                            fullResponse=True,
+                        picture = (
+                            await session.get(
+                                "action=Options&function=createCaptcha",
+                                fullResponse=True,
+                            )
                         ).content
-                    captcha = resolveCaptcha(session, picture)
+                    captcha = await resolveCaptcha(session, picture)
                     if captcha == "Error":
                         session.setStatus("Retrying captcha " + str(i + 1) + "/20")
                         # The captcha could not be solved (local solver failed
@@ -276,13 +281,13 @@ def do_pirate_missions(
                         # and trigger a fresh capture request so we get a brand
                         # new captcha (or restore the fortress context) instead
                         # of re-trying against the same stale HTML.
-                        time.sleep(5)
+                        await asyncio.sleep(5)
                         url = "action=PiracyScreen&function=capture&buildingLevel={0}&view=pirateFortress&cityId={1}&position=17&activeTab=tabBootyQuest&backgroundView=city&currentCityId={1}&templateView=pirateFortress&actionRequest={2}&ajax=1".format(
                             piracyMissionToBuildingLevel[pirateMissionChoice],
                             piracyCities[0]["id"],
                             actionRequest,
                         )
-                        html = session.post(url)
+                        html = await session.post(url)
                         if not (
                             "function=createCaptcha" in html
                             or "js_captchaImage" in html
@@ -292,7 +297,7 @@ def do_pirate_missions(
                             break
                         continue
                     session.setStatus("Got captcha: " + captcha)
-                    session.post(city_url + str(piracyCities[0]["id"]))
+                    await session.post(city_url + str(piracyCities[0]["id"]))
                     params = {
                         "action": "PiracyScreen",
                         "function": "capture",
@@ -310,26 +315,41 @@ def do_pirate_missions(
                         "actionRequest": actionRequest,
                         "ajax": "1",
                     }
-                    html = session.post(params=params, noIndex=True)
+                    html = await session.post(params=params, noIndex=True)
                     if (
                         '"showPirateFortressShip":1' in html
                     ):  # if this is true, then the crew is still in the town, that means that the request didn't succeed
-                        time.sleep(5)
+                        await asyncio.sleep(5)
                         continue
                     break
-            except Exception:
+            except Exception as e:
+                if type(e).__name__ == "SessionExpiredError":
+                    raise
                 info = ""
                 msg = "Error in:\n{}\nCause:\n{}".format(
                     info, traceback.format_exc()
                 )
-                sendToBot(session, msg)
+                await sendToBot(session, msg)
                 break
         if autoConvert.lower() == "y":
-            convertCapturePoints(session, piracyCities, convertPerMission)
-        wait(piracyMissionWaitingTime[pirateMissionChoice], maxRandomWaitingTime)
+            await convertCapturePoints(session, piracyCities, convertPerMission)
+        await wait(piracyMissionWaitingTime[pirateMissionChoice], maxRandomWaitingTime)
+
+PIRATE_MISSION_CHOICES = [
+    (1, "2m 30s  (Fortress lvl 1)"),
+    (2, "7m 30s  (Fortress lvl 3)"),
+    (3, "15m     (Fortress lvl 5)"),
+    (4, "30m     (Fortress lvl 7)"),
+    (5, "1h      (Fortress lvl 9)"),
+    (6, "2h      (Fortress lvl 11)"),
+    (7, "4h      (Fortress lvl 13)"),
+    (8, "8h      (Fortress lvl 15)"),
+    (9, "16h     (Fortress lvl 17)"),
+]
+
 
 @configurator
-def autoPirate(session, event, stdin_fd, predetermined_input):
+async def autoPirate(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -338,19 +358,62 @@ def autoPirate(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-
     if not (PIRATE_DECAPTCHA_LOCAL and LOCAL_DECAPTCHA):
-        print("💡 TIP: You can process captchas locally! Run `pip install onnxruntime` to move inference to your client.")
-        print("This feature is not available if you are using the precombile binary for Windows!\n\n")
-        print("{}⚠️ USING THIS FEATURE WILL EXPOSE YOUR IP ADDRESS TO A THIRD PARTY FOR CAPTCHA SOLVING ⚠️{}\n\n".format(bcolors.WARNING, bcolors.ENDC))
+        decaptcha_info = (
+            f"{bcolors.WARNING}WARNING: USING THIS FEATURE WILL EXPOSE YOUR IP ADDRESS TO A THIRD PARTY FOR CAPTCHA SOLVING{bcolors.ENDC}\n"
+            "TIP: Run `pip install onnxruntime` to solve captchas locally (unavailable on Windows precompiled binary)."
+        )
     else:
-        print("{}[SUCCESS]{} You are using local decaptcha!\n\n".format(bcolors.GREEN, bcolors.ENDC))
+        decaptcha_info = f"{bcolors.GREEN}[SUCCESS]{bcolors.ENDC} You are using local decaptcha!"
 
-    print("How many pirate missions should I do? (min = 1)")
-    pirateCount = read(min=1, digit=True)
-    print("Should I schedule pirate missions by the time of day? (y/N)")
-    scheduleInput = read(values=["y", "Y", "n", "N", ""])
+    basic = await tui_form(
+        "Auto Pirate — General Settings",
+        [
+            Field(
+                "pirateCount",
+                "Number of missions",
+                kind="int",
+                default=10,
+                required=True,
+                min_val=1,
+                help_text="How many pirate missions should be executed (min = 1)",
+            ),
+            Field(
+                "pirateSchedule",
+                "Schedule by time of day",
+                kind="bool",
+                default=False,
+                help_text="Run separate daytime and nighttime missions on a schedule",
+            ),
+            Field(
+                "autoConvert",
+                "Auto-convert capture points",
+                kind="bool",
+                default=False,
+                help_text="Automatically convert capture points into crew strength",
+            ),
+            Field(
+                "maxRandomWaitingTime",
+                "Max random delay (sec)",
+                kind="int",
+                default=0,
+                required=True,
+                min_val=0,
+                help_text="Maximum additional random waiting time between missions in seconds (min = 0)",
+            ),
+        ],
+        subtitle="Configure pirate mission runs and options.",
+        info=decaptcha_info,
+        submit_label="Next",
+    )
+    if basic is None:
+        return None
+
+    pirateCount = basic["pirateCount"]
+    pirateSchedule = bool(basic["pirateSchedule"])
+    autoConvert = "y" if basic["autoConvert"] else "n"
+    maxRandomWaitingTime = basic["maxRandomWaitingTime"]
+
     pirateMissionDayChoice = None
     pirateMissionNightChoice = None
     dayStart = None
@@ -359,106 +422,137 @@ def autoPirate(session, event, stdin_fd, predetermined_input):
     nightEnd = None
     pirateMissionChoice = None
 
-    if scheduleInput.lower() == "y":
-        pirateSchedule = True
-        print(
-            """Which pirate mission should I do at daytime? (Default mission)
-    (1) 2m 30s
-    (2) 7m 30s
-    (3) 15m
-    (4) 30m
-    (5) 1h
-    (6) 2h
-    (7) 4h
-    (8) 8h
-    (9) 16h
-    """
+    if pirateSchedule:
+        schedule_form = await tui_form(
+            "Auto Pirate — Day & Night Schedule",
+            [
+                Field(
+                    "pirateMissionDayChoice",
+                    "Daytime mission",
+                    kind="select",
+                    default=1,
+                    choices=PIRATE_MISSION_CHOICES,
+                    required=True,
+                ),
+                Field(
+                    "dayStart",
+                    "Daytime from (hour)",
+                    kind="int",
+                    default=10,
+                    required=True,
+                    min_val=0,
+                    max_val=23,
+                ),
+                Field(
+                    "dayEnd",
+                    "Daytime till (hour)",
+                    kind="int",
+                    default=18,
+                    required=True,
+                    min_val=0,
+                    max_val=23,
+                ),
+                Field(
+                    "pirateMissionNightChoice",
+                    "Nighttime mission",
+                    kind="select",
+                    default=5,
+                    choices=PIRATE_MISSION_CHOICES,
+                    required=True,
+                ),
+                Field(
+                    "nightStart",
+                    "Nighttime from (hour)",
+                    kind="int",
+                    default=19,
+                    required=True,
+                    min_val=0,
+                    max_val=23,
+                ),
+                Field(
+                    "nightEnd",
+                    "Nighttime till (hour)",
+                    kind="int",
+                    default=9,
+                    required=True,
+                    min_val=0,
+                    max_val=23,
+                ),
+            ],
+            subtitle="Choose missions and operating hours (0-23) for day and night.",
+            submit_label="Next",
         )
-        pirateMissionDayChoice = read(min=1, max=9, digit=True)
-        print(
-            """At which hours should I operate at daytime? (Default: 9 hours from 10 till 18)
-        """
-        )
-        print("From: ")
-        dayStart = read(min=0, max=23, digit=True, default=10)
+        if schedule_form is None:
+            return None
 
-        print("Till: ")
-        dayEnd = read(min=0, max=23, digit=True, default=18)
-
-        print(
-            """Which pirate mission should I do at night time?
-        (1) 2m 30s
-        (2) 7m 30s
-        (3) 15m
-        (4) 30m
-        (5) 1h
-        (6) 2h
-        (7) 4h
-        (8) 8h
-        (9) 16h
-        """
-        )
-        pirateMissionNightChoice = read(min=1, max=9, digit=True)
-
-        print(
-            """At which hours should I operate at night time? (Default: 15 hours from 19 till 9): 
-        """
-        )
-        print("From: ")
-        nightStart = read(min=0, max=23, digit=True, default=19)
-
-        print("Till: ")
-        nightEnd = read(min=0, max=23, digit=True, default=9)
-    else:
-        pirateSchedule = False
-        print(
-            """Which pirate mission should I do?
-    (1) 2m 30s
-    (2) 7m 30s
-    (3) 15m
-    (4) 30m
-    (5) 1h
-    (6) 2h
-    (7) 4h
-    (8) 8h
-    (9) 16h
-    """
-        )
-        pirateMissionChoice = read(min=1, max=9, digit=True)
-    if pirateSchedule == True:
+        pirateMissionDayChoice = schedule_form["pirateMissionDayChoice"]
+        dayStart = schedule_form["dayStart"]
+        dayEnd = schedule_form["dayEnd"]
+        pirateMissionNightChoice = schedule_form["pirateMissionNightChoice"]
+        nightStart = schedule_form["nightStart"]
+        nightEnd = schedule_form["nightEnd"]
         pirateMissionChoice = getScheduledMission(
-            dayStart, dayEnd, nightStart, nightEnd,
-            pirateMissionDayChoice, pirateMissionNightChoice,
+            dayStart,
+            dayEnd,
+            nightStart,
+            nightEnd,
+            pirateMissionDayChoice,
+            pirateMissionNightChoice,
         )
         if pirateMissionChoice is None:
             pirateMissionChoice = pirateMissionDayChoice
-    print(
-        "Do you want me to automatically convert capture points to crew strength? (Y|N)"
-    )
-    autoConvert = read(values=["y", "Y", "n", "N"])
+    else:
+        pirateMissionChoice = await tui_select(
+            "Auto Pirate — Mission Selection",
+            PIRATE_MISSION_CHOICES,
+            subtitle="Which pirate mission should I run?",
+            allow_cancel=True,
+            cancel_label="Cancel",
+        )
+        if pirateMissionChoice is None:
+            return None
+
     convertPerMission = 0
-    if autoConvert.lower() == "y":
-        print(
-            'How many points should I convert every time I do a mission? (Type "all" to convert all points at once)'
+    if autoConvert == "y":
+        convertPerMission = await tui_input(
+            "Auto Pirate — Capture Point Conversion",
+            "Points per mission (or 'all')",
+            subtitle='How many points should I convert after each mission? Type "all" to convert all points at once.',
+            default="all",
+            digit=True,
+            min_val=0,
+            additional_values=["all", "ALL"],
         )
-        convertPerMission = read(min=0, additionalValues=["all"], digit=True)
-    print(
-        "Enter a maximum additional random waiting time between missions in seconds. (min = 0)"
+        if convertPerMission is None:
+            return None
+        if isinstance(convertPerMission, str):
+            convertPerMission = convertPerMission.lower()
+
+    required_mission = (
+        max(pirateMissionDayChoice, pirateMissionNightChoice)
+        if pirateSchedule
+        else pirateMissionChoice
     )
-    maxRandomWaitingTime = read(min=0, digit=True)
-    piracyCities = getPiracyCities(session, pirateMissionChoice)
-    if piracyCities == []:
-        print(
-            "You do not have any city with a pirate fortress capable of executing this mission!"
+    piracyCities = await getPiracyCities(session, required_mission)
+    if not piracyCities:
+        await tui_message(
+            "Auto Pirate",
+            "You do not have any city with a pirate fortress capable of executing this mission!",
+            level="error",
         )
-        enter()
         return None
 
-    print(
-        "YAAAAAR!"
-    )  # get data for options such as auto-convert to crew strength, time intervals, number of piracy attempts... ^^
-    enter()
-    
+    await tui_message(
+        "Auto Pirate",
+        f"YARR! Running {pirateCount} pirate mission(s)"
+        + (
+            f" on day/night schedule (day #{pirateMissionDayChoice}, night #{pirateMissionNightChoice})."
+            if pirateSchedule
+            else f" (mission #{pirateMissionChoice})."
+        ),
+        level="success",
+    )
+
     return {
         "session": session,
         "pirateCount": pirateCount,
@@ -494,8 +588,10 @@ def _is_png_bytes(image):
         return False
 
 
-def resolveCaptcha(session, picture):
+async def resolveCaptcha(session, picture):
     session_data = session.getSessionData()
+    if inspect.isawaitable(session_data):
+        session_data = await session_data
     if (
         "decaptcha" not in session_data
         or session_data["decaptcha"]["name"] == "default"
@@ -504,12 +600,12 @@ def resolveCaptcha(session, picture):
             return "Error"
         if PIRATE_DECAPTCHA_LOCAL and LOCAL_DECAPTCHA:
             try:
-                return get_captcha_string(picture)
+                return await asyncio.to_thread(get_captcha_string, picture)
             except Exception:
                 pass  # Fall back to remote solving if local decaptcha fails
         if _is_png_bytes(picture):
             try:
-                return getPiratesCaptchaSolution(session, picture)
+                return await getPiratesCaptchaSolution(session, picture)
             except Exception as e:
                 _logger.warning(
                     "Remote pirates captcha API failed: %s" % e
@@ -518,49 +614,57 @@ def resolveCaptcha(session, picture):
         return "Error"
     elif session_data["decaptcha"]["name"] == "custom":
         files = {"upload_file": picture}
-        captcha = requests.post(
-            "{0}".format(session_data["decaptcha"]["endpoint"]), files=files
-        ).text
-        return captcha
-    elif session_data["decaptcha"]["name"] == "9kw.eu":
-        credits = requests.get(
-            "https://www.9kw.eu/index.cgi?action=usercaptchaguthaben&apikey={}".format(
-                session_data["decaptcha"]["relevant_data"]["apiKey"]
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            resp = await client.post(
+                "{0}".format(session_data["decaptcha"]["endpoint"]), files=files
             )
-        ).text
-        if int(credits) < 10:
-            raise Exception("You do not have enough 9kw.eu credits!")
-        captcha_id = requests.post(
-            "https://www.9kw.eu/index.cgi?action=usercaptchaupload&apikey={}".format(
-                session_data["decaptcha"]["relevant_data"]["apiKey"]
-            ),
-            headers={"Content-Type": "multipart/form-data"},
-            files={"file-upload-01": picture},
-        ).text
-        while True:
-            captcha_result = requests.get(
-                "https://www.9kw.eu/index.cgi?action=usercaptchacorrectdata&id={}&apikey={}".format(
-                    captcha_id, session_data["decaptcha"]["relevant_data"]["apiKey"]
+            return resp.text
+    elif session_data["decaptcha"]["name"] == "9kw.eu":
+        api_key = session_data["decaptcha"]["relevant_data"]["apiKey"]
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            credits = (
+                await client.get(
+                    "https://www.9kw.eu/index.cgi?action=usercaptchaguthaben&apikey={}".format(
+                        api_key
+                    )
                 )
             ).text
-            if captcha_result != "":
-                return captcha_result.upper()
-            wait(5)
+            if int(credits) < 10:
+                raise Exception("You do not have enough 9kw.eu credits!")
+            captcha_id = (
+                await client.post(
+                    "https://www.9kw.eu/index.cgi?action=usercaptchaupload&apikey={}".format(
+                        api_key
+                    ),
+                    files={"file-upload-01": picture},
+                )
+            ).text
+            while True:
+                captcha_result = (
+                    await client.get(
+                        "https://www.9kw.eu/index.cgi?action=usercaptchacorrectdata&id={}&apikey={}".format(
+                            captcha_id, api_key
+                        )
+                    )
+                ).text
+                if captcha_result != "":
+                    return captcha_result.upper()
+                await wait(5)
     elif session_data["decaptcha"]["name"] == "telegram":
-        sendToBot(session, "Please solve the captcha", Photo=picture)
+        await sendToBot(session, "Please solve the captcha", Photo=picture)
         captcha_time = time.time()
         while True:
-            response = getUserResponse(session, fullResponse=True)
+            response = await getUserResponse(session, fullResponse=True)
             if len(response) == 0:
-                time.sleep(5)
+                await asyncio.sleep(5)
                 continue
             response = response[-1]
             if response["date"] > captcha_time:
                 return response["text"]
-            time.sleep(5)
+            await asyncio.sleep(5)
 
 
-def getPiracyCityById(session, city_id, pirateMissionChoice):
+async def getPiracyCityById(session, city_id, pirateMissionChoice):
     """Checks a single city for a pirate fortress capable of the given mission.
     Parameters
     ----------
@@ -573,7 +677,7 @@ def getPiracyCityById(session, city_id, pirateMissionChoice):
     city : dict | None
         the city (as returned by getCity) if it has a usable pirate fortress, None otherwise
     """
-    html = session.get(city_url + str(city_id))
+    html = await session.get(city_url + str(city_id))
     city = getCity(html)
     for building in city["position"]:
         if (
@@ -584,7 +688,7 @@ def getPiracyCityById(session, city_id, pirateMissionChoice):
     return None
 
 
-def getPiracyCities(session, pirateMissionChoice):
+async def getPiracyCities(session, pirateMissionChoice):
     """Gets all user's cities which have a pirate fortress in them
     Parameters
     ----------
@@ -594,16 +698,16 @@ def getPiracyCities(session, pirateMissionChoice):
     -------
     piracyCities : list[dict]
     """
-    cities_ids = getIdsOfCities(session)[0]
+    cities_ids = (await getIdsOfCities(session))[0]
     piracyCities = []
     for city_id in cities_ids:
-        city = getPiracyCityById(session, city_id, pirateMissionChoice)
+        city = await getPiracyCityById(session, city_id, pirateMissionChoice)
         if city is not None:
             piracyCities.append(city)
     return piracyCities
 
 
-def getPirateFortressHtml(session, cityId):
+async def getPirateFortressHtml(session, cityId):
     """Gets the crew tab of the pirate fortress. The fortress always sits on position 17
     Parameters
     ----------
@@ -626,10 +730,10 @@ def getPirateFortressHtml(session, cityId):
         "actionRequest": actionRequest,
         "ajax": 1,
     }
-    return session.post(params=params)
+    return await session.post(params=params)
 
 
-def getPirateFortressPoints(session, cityId):
+async def getPirateFortressPoints(session, cityId):
     """Gets the capture points and the crew strength of the account. Both are shared by
     every city, so any city with a pirate fortress can be used to read them
     Parameters
@@ -643,7 +747,7 @@ def getPirateFortressPoints(session, cityId):
     (capturePoints, crewStrength) : tuple
         None if the fortress did not report them
     """
-    html = getPirateFortressHtml(session, cityId)
+    html = await getPirateFortressHtml(session, cityId)
     capturePoints = re.search(r'\\"capturePoints\\":\\"(\d+)\\"', html)
     # crewPoints only counts the crew converted from capture points, the strength the
     # game shows also includes the basic and the bonus crew
@@ -653,14 +757,14 @@ def getPirateFortressPoints(session, cityId):
     return int(capturePoints.group(1)), int(crewStrength.group(1))
 
 
-def convertCapturePoints(session, piracyCities, convertPerMission):
+async def convertCapturePoints(session, piracyCities, convertPerMission):
     """Converts all the users capture points into crew strength
     Parameters
     ----------
     session : ikabot.web.session.Session
     piracyCities: a list containing all cities which have a pirate fortress
     """
-    html = getPirateFortressHtml(session, piracyCities[0]["id"])
+    html = await getPirateFortressHtml(session, piracyCities[0]["id"])
     if "conversionProgressBar" in html:  # if a conversion is still in progress
         return
     rta = re.search(r'\\"capturePoints\\":\\"(\d+)\\"', html)
@@ -688,7 +792,7 @@ def convertCapturePoints(session, piracyCities, convertPerMission):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    html = session.post(params=data, noIndex=True)
+    html = await session.post(params=data, noIndex=True)
 
 
 def getCurrentMissionWaitingTime(html):

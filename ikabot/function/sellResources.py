@@ -3,21 +3,28 @@
 
 import json
 import math
-import time
+import re
 import traceback
 from decimal import *
 
 from ikabot.config import *
 from ikabot.helpers.botComm import *
-from ikabot.helpers.gui import *
 from ikabot.helpers.market import *
 from ikabot.helpers.naval import getTotalShips
-from ikabot.helpers.pedirInfo import read
+from ikabot.helpers.pedirInfo import getShipCapacity
 from ikabot.helpers.planRoutes import waitForArrival
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.signals import setInfoSignal
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_input,
+    tui_message,
+    tui_multi_select,
+    tui_select,
+)
 from ikabot.helpers.varios import addThousandSeparator, wait, getDateTime
-from ikabot.helpers.pedirInfo import getShipCapacity
 from ikabot.helpers.taskConfig import asId, asInt, getCityById, requireOwnCity
 from ikabot.function.sendResources import RESOURCE_KEYS
 from ikabot.function.buyResources import market_city, rejection, resource_index
@@ -29,7 +36,7 @@ BUY = "333"
 OFFER_KEYS = ("resource", "tradegood1", "tradegood2", "tradegood3", "tradegood4")
 
 
-def chooseCommercialCity(commercial_cities):
+async def chooseCommercialCity(commercial_cities):
     """
     Parameters
     ----------
@@ -37,16 +44,16 @@ def chooseCommercialCity(commercial_cities):
 
     Returns
     -------
-    commercial_city : dict
+    commercial_city : dict or None
     """
-    print("In which city do you want to sell resources?\n")
-    for i, city in enumerate(commercial_cities):
-        print("({:d}) {}".format(i + 1, city["name"]))
-    ind = read(min=1, max=len(commercial_cities))
-    return commercial_cities[ind - 1]
+    return await tui_select(
+        "Sell Resources — Trading Post",
+        [(city, city["name"]) for city in commercial_cities],
+        subtitle="In which city do you want to sell resources?",
+    )
 
 
-def getMarketInfo(session, city):
+async def getMarketInfo(session, city):
     """
     Parameters
     ----------
@@ -69,11 +76,11 @@ def getMarketInfo(session, city):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    resp = session.post(params=params, noIndex=True)
+    resp = await session.post(params=params, noIndex=True)
     return json.loads(resp, strict=False)[1][1][1]
 
 
-def getOffers(session, my_market_city, resource_type):
+async def getOffers(session, my_market_city, resource_type):
     """The offers to buy ``resource_type`` in range of the trading post
     Parameters
     ----------
@@ -105,7 +112,7 @@ def getOffers(session, my_market_city, resource_type):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    resp = session.post(params=data)
+    resp = await session.post(params=data)
     html = json.loads(resp, strict=False)[1][1][1]
 
     processed_offers = []
@@ -132,7 +139,7 @@ def getOffers(session, my_market_city, resource_type):
     return processed_offers
 
 
-def sellToOffers(session, city_to_buy_from, resource_type):
+async def sellToOffers(session, city_to_buy_from, resource_type):
     """
     Parameters
     ----------
@@ -140,74 +147,112 @@ def sellToOffers(session, city_to_buy_from, resource_type):
     city_to_buy_from : dict
     resource_type : int
     """
-    banner()
-
-    offers = getOffers(session, city_to_buy_from, resource_type)
+    offers = await getOffers(session, city_to_buy_from, resource_type)
 
     if len(offers) == 0:
-        print("No offers available.")
-        enter()
+        await tui_message(
+            "Sell Resources",
+            "No buy offers available in range.",
+            level="warning",
+        )
         return None
 
-    print("Which offers do you want to sell to?\n")
-
-    chosen_offers = []
-    total_amount = 0
-    profit = 0
-    for offer in offers:
+    offer_choices = []
+    for idx, offer in enumerate(offers):
         cityname, username, amount, price, dist, destination_city_id = offer
         cityname = cityname.strip()
         amount = int(amount)
         price = int(price)
-        msg = "{} ({}): {} at {:d} each ({} in total) [Y/n]".format(
+        label = "{} ({}): {} @ {:d} gold (total {}, dist {})".format(
             cityname,
             username,
             addThousandSeparator(amount),
             price,
             addThousandSeparator(price * amount),
+            dist,
         )
-        rta = read(msg=msg, values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "n":
-            continue
-        chosen_offers.append(offer)
-        total_amount += amount
-        profit += amount * price
+        offer_choices.append((idx, label, True))
 
-    if len(chosen_offers) == 0:
+    selected_indices = await tui_multi_select(
+        "Sell Resources — Select Buy Offers",
+        offer_choices,
+        subtitle="Select offers to sell {} from {}".format(
+            materials_names[resource_type], city_to_buy_from["name"]
+        ),
+        require_one=False,
+        confirm_label="Continue",
+    )
+    if not selected_indices:
         return None
 
-    available = city_to_buy_from["availableResources"][resource_type]
-    amount_to_sell = min(available, total_amount)
+    chosen_offers = [offers[i] for i in selected_indices]
+    total_amount = sum(int(offer[2]) for offer in chosen_offers)
 
-    banner()
-    print(
-        "\nHow much do you want to sell? [max = {}]".format(
-            addThousandSeparator(amount_to_sell)
+    available = city_to_buy_from["availableResources"][resource_type]
+    max_sellable = min(available, total_amount)
+    if max_sellable <= 0:
+        await tui_message(
+            "Sell Resources",
+            "{} has no {} available to sell.".format(
+                city_to_buy_from["name"], materials_names[resource_type]
+            ),
+            level="warning",
         )
+        return None
+
+    amount_to_sell = await tui_input(
+        "Sell Resources — Amount",
+        "How much do you want to sell?",
+        subtitle="{} from {}".format(
+            materials_names[resource_type], city_to_buy_from["name"]
+        ),
+        info=(
+            "Available in city: {}\n"
+            "Selected offers total: {}\n"
+            "Maximum sellable: {}".format(
+                addThousandSeparator(available),
+                addThousandSeparator(total_amount),
+                addThousandSeparator(max_sellable),
+            )
+        ),
+        default=max_sellable,
+        digit=True,
+        min_val=0,
+        max_val=max_sellable,
     )
-    amount_to_sell = read(min=0, max=amount_to_sell)
-    if amount_to_sell == 0:
+    if not amount_to_sell:
         return None
 
     left_to_sell = amount_to_sell
     profit = 0
     for offer in chosen_offers:
-        cityname, username, amount, price, dist, destination_city_id = offer
-        cityname = cityname.strip()
-        amount = int(amount)
-        price = int(price)
-        sell = min(amount, left_to_sell)
-        left_to_sell -= sell
-        profit += sell * price
-    print(
-        "\nSell {} of {} for a total of {}? [Y/n]".format(
-            addThousandSeparator(amount_to_sell),
+        amount = int(offer[2])
+        price = int(offer[3])
+        sell_qty = min(amount, left_to_sell)
+        left_to_sell -= sell_qty
+        profit += sell_qty * price
+
+    min_price = min(int(offer[3]) for offer in chosen_offers)
+    proceed = await tui_confirm(
+        "Confirm Sale",
+        (
+            "City:      {}\n"
+            "Resource:  {}\n"
+            "Amount:    {}\n"
+            "Min price: {} gold/unit\n"
+            "Profit:    {} gold"
+        ).format(
+            city_to_buy_from["name"],
             materials_names[resource_type],
+            addThousandSeparator(amount_to_sell),
+            min_price,
             addThousandSeparator(profit),
-        )
+        ),
+        default=True,
+        yes_label="Sell Now",
+        no_label="Cancel",
     )
-    rta = read(values=["y", "Y", "n", "N", ""])
-    if rta.lower() == "n":
+    if not proceed:
         return None
 
     # the task reads the offers again before each sale: the config keeps the offers the
@@ -218,12 +263,12 @@ def sellToOffers(session, city_to_buy_from, resource_type):
         "city_id": str(city_to_buy_from["id"]),
         "resource": RESOURCE_KEYS[resource_type],
         "amount": amount_to_sell,
-        "min_price": min(int(offer[3]) for offer in chosen_offers),
+        "min_price": min_price,
         "buyers": [str(offer[5]) for offer in chosen_offers],
     }
 
 
-def createOffer(session, my_offering_market_city, resource_type):
+async def createOffer(session, my_offering_market_city, resource_type):
     """
     Parameters
     ----------
@@ -231,37 +276,80 @@ def createOffer(session, my_offering_market_city, resource_type):
     my_offering_market_city : dict
     resource_type : int
     """
-    banner()
-
-    html = getMarketInfo(session, my_offering_market_city)
+    html = await getMarketInfo(session, my_offering_market_city)
     total_available_amount_of_resource = my_offering_market_city["availableResources"][
         resource_type
     ]
-
-    print(
-        "How much do you want to sell? [max = {}]".format(
-            addThousandSeparator(total_available_amount_of_resource)
+    if total_available_amount_of_resource <= 0:
+        await tui_message(
+            "Create Market Offer",
+            "{} has no {} available to sell.".format(
+                my_offering_market_city["name"], materials_names[resource_type]
+            ),
+            level="warning",
         )
-    )
-    amount_to_sell = read(min=0, max=total_available_amount_of_resource)
-    if amount_to_sell == 0:
         return None
 
     price_min, price_max = price_limits(html, resource_type)
-    print("\nAt what price? [min = {:d}, max = {:d}]".format(price_min, price_max))
-    price = read(min=price_min, max=price_max)
+    form_vals = await tui_form(
+        "Create Market Offer",
+        [
+            Field(
+                key="amount",
+                label="Amount to sell",
+                kind="int",
+                default=total_available_amount_of_resource,
+                required=True,
+                min_val=0,
+                max_val=total_available_amount_of_resource,
+                help_text="Max available: {}".format(
+                    addThousandSeparator(total_available_amount_of_resource)
+                ),
+            ),
+            Field(
+                key="price",
+                label="Price per unit (gold)",
+                kind="int",
+                default=price_max,
+                required=True,
+                min_val=price_min,
+                max_val=price_max,
+                help_text="Allowed range: {}..{} gold".format(price_min, price_max),
+            ),
+        ],
+        subtitle="{} in {}".format(
+            materials_names[resource_type], my_offering_market_city["name"]
+        ),
+        submit_label="Review Offer",
+    )
+    if form_vals is None:
+        return None
 
-    print(
-        "\nI will sell {} of {} at {}: {}".format(
-            addThousandSeparator(amount_to_sell),
+    amount_to_sell = int(form_vals["amount"])
+    if amount_to_sell == 0:
+        return None
+    price = int(form_vals["price"])
+
+    proceed = await tui_confirm(
+        "Confirm Market Offer",
+        (
+            "City:     {}\n"
+            "Resource: {}\n"
+            "Amount:   {}\n"
+            "Price:    {} gold/unit\n"
+            "Total:    {} gold"
+        ).format(
+            my_offering_market_city["name"],
             materials_names[resource_type],
+            addThousandSeparator(amount_to_sell),
             addThousandSeparator(price),
             addThousandSeparator(price * amount_to_sell),
-        )
+        ),
+        default=True,
+        yes_label="Create Offer",
+        no_label="Cancel",
     )
-    print("\nProceed? [Y/n]")
-    rta = read(values=["y", "Y", "n", "N", ""])
-    if rta.lower() == "n":
+    if not proceed:
         return None
 
     # the task reads the trading post's capacity when it adds to the offer
@@ -425,9 +513,9 @@ def offers_text(resource, min_price, buyers):
     return text
 
 
-def prepare_sellResources(session, mode=None, city_id=None, resource=None, amount=None, min_price=None, buyers=None,
-                          price=None, amount_to_sell=None, offers=None, resource_type=None, city_to_buy_from=None,
-                          sell_market_capacity=None, city=None):
+async def prepare_sellResources(session, mode=None, city_id=None, resource=None, amount=None, min_price=None, buyers=None,
+                                price=None, amount_to_sell=None, offers=None, resource_type=None, city_to_buy_from=None,
+                                sell_market_capacity=None, city=None):
     """Checks the config of a sellResources task started from the CLI
     Parameters
     ----------
@@ -466,11 +554,11 @@ def prepare_sellResources(session, mode=None, city_id=None, resource=None, amoun
     for key, value in (("city_id", city_id), ("resource", resource), ("amount", amount)):
         if value is None:
             raise ValueError("{} is needed".format(key))
-    city_id = requireOwnCity(session, city_id, "city_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
     resource = resource_index(resource)
     amount = asInt(amount, "amount", minimum=1)
     name = RESOURCE_KEYS[resource]
-    market = market_city(session, city_id)
+    market = await market_city(session, city_id)
     have = market["availableResources"][resource]
     if amount > have:
         raise ValueError("{} has {} {}, asked to sell {}".format(
@@ -484,7 +572,7 @@ def prepare_sellResources(session, mode=None, city_id=None, resource=None, amoun
             if not isinstance(buyers, (list, tuple)) or not buyers:
                 raise ValueError("buyers must be a list of city ids or null, got {!r}".format(buyers))
             buyers = list(dict.fromkeys(asId(b, "buyers[{}]".format(i)) for i, b in enumerate(buyers)))
-        matching = matching_buy_offers(getOffers(session, market, resource), min_price, buyers)
+        matching = matching_buy_offers(await getOffers(session, market, resource), min_price, buyers)
         on_offer = sum(o[2] for o in matching)
         if on_offer == 0:
             raise ValueError("there are no {} in range of {}".format(offers_text(resource, min_price, buyers), market["name"]))
@@ -496,7 +584,7 @@ def prepare_sellResources(session, mode=None, city_id=None, resource=None, amoun
 
     if price is None:
         raise ValueError("price is needed for create_offer")
-    html = getMarketInfo(session, market)
+    html = await getMarketInfo(session, market)
     lowest, highest = price_limits(html, resource)
     price = asInt(price, "price", minimum=lowest, maximum=highest)
     current = own_offers(html)[resource]
@@ -508,8 +596,8 @@ def prepare_sellResources(session, mode=None, city_id=None, resource=None, amoun
 
 
 @task("sellResources", prepare=prepare_sellResources)
-def do_it(session, mode, city_id=None, resource=None, amount=None, min_price=None, buyers=None, price=None,
-          amount_to_sell=None, offers=None, resource_type=None, city_to_buy_from=None, sell_market_capacity=None, city=None):
+async def do_it(session, mode, city_id=None, resource=None, amount=None, min_price=None, buyers=None, price=None,
+                amount_to_sell=None, offers=None, resource_type=None, city_to_buy_from=None, sell_market_capacity=None, city=None):
     """
     Parameters
     ----------
@@ -533,52 +621,66 @@ def do_it(session, mode, city_id=None, resource=None, amount=None, min_price=Non
             buyers = saved["buyers"] if buyers is None else buyers
     resource = resource_index(resource)
     try:
-        market = market_city(session, city_id)
+        market = await market_city(session, city_id)
     except ValueError as e:
         msg = "Nothing was sold: {}".format(e)
         session.setStatus(msg)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
         return
     setInfoSignal(session, "\nI sell {} of {} in {}\n".format(
         addThousandSeparator(amount), materials_names[resource], market["name"]))
     if mode == "sell_to_offers":
-        sell_to_offers(session, market, resource, amount, min_price, buyers)
+        await sell_to_offers(session, market, resource, amount, min_price, buyers)
     elif mode == "create_offer":
-        create_offer(session, market, resource, amount, price)
+        await create_offer(session, market, resource, amount, price)
 
 
 @configurator
-def sellResources(session, event, stdin_fd, predetermined_input):
-    banner()
+async def sellResources(session, event, stdin_fd, predetermined_input):
+    try:
+        commercial_cities = await getCommercialCities(session)
+        if len(commercial_cities) == 0:
+            await tui_message(
+                "Sell Resources",
+                "There is no trading post built.",
+                level="warning",
+            )
+            return None
 
-    commercial_cities = getCommercialCities(session)
-    if len(commercial_cities) == 0:
-        print("There is no store built")
-        enter()
+        if len(commercial_cities) == 1:
+            city = commercial_cities[0]
+        else:
+            city = await chooseCommercialCity(commercial_cities)
+            if city is None:
+                return None
+
+        resource = await tui_select(
+            "Sell Resources — Resource",
+            [(index, material_name) for index, material_name in enumerate(materials_names)],
+            subtitle="Trading post: {}".format(city["name"]),
+        )
+        if resource is None:
+            return None
+
+        selected = await tui_select(
+            "Sell Resources — Mode",
+            [
+                ("sell_to_offers", "Sell to existing buy offers"),
+                ("create_offer", "Create your own sell offer"),
+            ],
+            subtitle="{} in {}".format(materials_names[resource], city["name"]),
+        )
+        if selected is None:
+            return None
+
+        if selected == "sell_to_offers":
+            return await sellToOffers(session, city, resource)
+        return await createOffer(session, city, resource)
+    except KeyboardInterrupt:
         return None
 
-    if len(commercial_cities) == 1:
-        city = commercial_cities[0]
-    else:
-        city = chooseCommercialCity(commercial_cities)
-        banner()
 
-    print("What resource do you want to sell?")
-    for index, material_name in enumerate(materials_names):
-        print("({:d}) {}".format(index + 1, material_name))
-    selected_material = read(min=1, max=len(materials_names))
-    resource = selected_material - 1
-    banner()
-
-    print("Do you want to sell to existing offers (1) or do you want to make your own offer (2)?")
-    selected = read(min=1, max=2)
-    if selected == 1:
-        return sellToOffers(session, city, resource)
-    else:
-        return createOffer(session, city, resource)
-
-
-def sell(session, city, offer, amount, resource_type, ships_available, ship_capacity):
+async def sell(session, city, offer, amount, resource_type, ships_available, ship_capacity):
     """Sells ``amount`` to one offer to buy
     Parameters
     ----------
@@ -628,8 +730,8 @@ def sell(session, city, offer, amount, resource_type, ships_available, ship_capa
         data["tradegood{:d}Price".format(resource_type)] = precio
         data["cargo_tradegood{:d}".format(resource_type)] = amount
 
-    session.get(city_url + str(city["id"]), noIndex=True)
-    problem = rejection(session.post(params=data))
+    await session.get(city_url + str(city["id"]), noIndex=True)
+    problem = rejection(await session.post(params=data))
     if problem is not None:
         return "the game did not take the sale: {}".format(problem)
     session.setStatus(
@@ -638,7 +740,7 @@ def sell(session, city, offer, amount, resource_type, ships_available, ship_capa
     return None
 
 
-def sell_to_offers(session, city, resource, amount, min_price=None, buyers=None):
+async def sell_to_offers(session, city, resource, amount, min_price=None, buyers=None):
     """Sells to the best paid offers that match, reading them again before each sale.
     Ends when it sold ``amount``, or when no offer matches any more
     Parameters
@@ -652,17 +754,17 @@ def sell_to_offers(session, city, resource, amount, min_price=None, buyers=None)
     buyers : list[str] or None
     """
     name = RESOURCE_KEYS[resource]
-    ship_capacity, _ = getShipCapacity(session)
+    ship_capacity, _ = await getShipCapacity(session)
     sold = 0
     earned = 0
     problem = None
     while sold < amount:
         session.setStatus("Selling {} {} from {}: waiting for free ships".format(
             addThousandSeparator(amount - sold), name, city["name"]))
-        ships_available = waitForArrival(session)
-        available = getCityById(session, city["id"])["availableResources"][resource]
+        ships_available = await waitForArrival(session)
+        available = (await getCityById(session, city["id"]))["availableResources"][resource]
         offer, sell_amount = next_sale(
-            getOffers(session, city, resource), amount - sold, ships_available * ship_capacity, available, min_price, buyers
+            await getOffers(session, city, resource), amount - sold, ships_available * ship_capacity, available, min_price, buyers
         )
         if offer is None:
             problem = "there are no more {}".format(offers_text(resource, min_price, buyers))
@@ -670,7 +772,7 @@ def sell_to_offers(session, city, resource, amount, min_price=None, buyers=None)
         if sell_amount == 0:
             problem = "{} has no {} left".format(city["name"], name)
             break
-        problem = sell(session, city, offer, sell_amount, resource, ships_available, ship_capacity)
+        problem = await sell(session, city, offer, sell_amount, resource, ships_available, ship_capacity)
         if problem is not None:
             break
         sold += sell_amount
@@ -680,11 +782,11 @@ def sell_to_offers(session, city, resource, amount, min_price=None, buyers=None)
         addThousandSeparator(sold), addThousandSeparator(amount), name, addThousandSeparator(earned), getDateTime())
     if problem is not None:
         msg += ": {}".format(problem)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
     session.setStatus(msg)
 
 
-def create_offer(session, city, resource, amount, price):
+async def create_offer(session, city, resource, amount, price):
     """Offers ``amount`` for sale in the trading post at ``price``, adding it as the
     trading post makes room, and tells the user when it is sold
     Parameters
@@ -698,51 +800,51 @@ def create_offer(session, city, resource, amount, price):
     """
     name = RESOURCE_KEYS[resource]
 
-    def stop(problem):
+    async def stop(problem):
         msg = "Offered {} of {} {} at {} in {}: {}".format(
             addThousandSeparator(amount - left), addThousandSeparator(amount), name, price, city["name"], problem)
         session.setStatus(msg)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
 
     left = amount
-    current = own_offers(getMarketInfo(session, city))[resource]
+    current = own_offers(await getMarketInfo(session, city))[resource]
     if current["type"] == BUY and current["amount"] > 0:
-        return stop("there is an offer to buy {} {}".format(addThousandSeparator(current["amount"]), name))
+        return await stop("there is an offer to buy {} {}".format(addThousandSeparator(current["amount"]), name))
     previous_on_sell = current["amount"]
     while True:
-        html = getMarketInfo(session, city)
+        html = await getMarketInfo(session, city)
         offers_now = own_offers(html)
         if offers_now[resource]["type"] == BUY and offers_now[resource]["amount"] > 0:
-            return stop("there is an offer to buy {} {}".format(addThousandSeparator(offers_now[resource]["amount"]), name))
+            return await stop("there is an offer to buy {} {}".format(addThousandSeparator(offers_now[resource]["amount"]), name))
         on_sale = offers_now[resource]["amount"]
         # if part of the pre-existing offer sold while we waited, lower the baseline so we wait for our own units
         previous_on_sell = min(previous_on_sell, on_sale)
         # trading post capacity is shared across all 5 goods
         total_on_market = sum(o["amount"] for o in offers_now)
         room = max(0, storageCapacityOfMarket(html) - total_on_market)
-        available = getCityById(session, city["id"])["availableResources"][resource]
+        available = (await getCityById(session, city["id"]))["availableResources"][resource]
         add = min(left, room, available)
         if add > 0:
-            problem = rejection(session.post(params=offers_payload(city, offers_now, resource, on_sale + add, price)))
+            problem = rejection(await session.post(params=offers_payload(city, offers_now, resource, on_sale + add, price)))
             if problem is not None:
-                return stop("the game did not take the offer: {}".format(problem))
+                return await stop("the game did not take the offer: {}".format(problem))
             left -= add
         if left == 0:
             break
         if room > 0 and available == 0:
-            return stop("{} has no {} left".format(city["name"], name))
+            return await stop("{} has no {} left".format(city["name"], name))
         session.setStatus("Offered {} of {} {} at {} in {}: the rest when the trading post has room (checks every 2 hours)".format(
             addThousandSeparator(amount - left), addThousandSeparator(amount), name, price, city["name"]))
-        wait(60 * 60 * 2)
+        await wait(60 * 60 * 2)
 
     # wait until the last of our offer is actually bought, and let the user know
     session.setStatus("Offered {} {} at {} in {}: waiting until it is sold".format(
         addThousandSeparator(amount), name, price, city["name"]))
     while True:
-        current_offer = own_offers(getMarketInfo(session, city))[resource]
+        current_offer = own_offers(await getMarketInfo(session, city))[resource]
         if current_offer["type"] != SELL or current_offer["amount"] <= previous_on_sell:
             break
-        wait(60 * 60 * 2)
+        await wait(60 * 60 * 2)
     msg = "{} of {} was sold at {:d}".format(addThousandSeparator(amount), materials_names[resource], price)
-    sendToBot(session, msg)
+    await sendToBot(session, msg)
     session.setStatus("{} @{}".format(msg, getDateTime()))

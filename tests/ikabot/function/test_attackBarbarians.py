@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.attackBarbarians import check_plan, do_it, prepare_attackBarbarians, wait_for_round
 
@@ -42,57 +42,181 @@ class TestCheckPlan(unittest.TestCase):
                     check_plan(plan, UNITS, 10)
 
 
-@patch("ikabot.function.attackBarbarians.getTotalShips", return_value=10)
-@patch("ikabot.function.attackBarbarians.get_units", return_value=UNITS)
-@patch("ikabot.function.attackBarbarians.getCityById", return_value={"id": "111"})
-@patch("ikabot.function.attackBarbarians.get_island", return_value=ISLAND)
-@patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
-class TestPrepareAttackBarbarians(unittest.TestCase):
-    def test_ids_and_plan(self, *_):
-        config = prepare_attackBarbarians(MagicMock(), island_id="50:60", city_id=111, plan=[{"round": 1, "units": {"303": 5}}])
+@patch("ikabot.function.attackBarbarians.getTotalShips", new_callable=AsyncMock, return_value=10)
+@patch("ikabot.function.attackBarbarians.get_units", new_callable=AsyncMock, return_value=UNITS)
+@patch("ikabot.function.attackBarbarians.getCityById", new_callable=AsyncMock, return_value={"id": "111"})
+@patch("ikabot.function.attackBarbarians.get_island", new_callable=AsyncMock, return_value=ISLAND)
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestPrepareAttackBarbarians(unittest.IsolatedAsyncioTestCase):
+    async def test_ids_and_plan(self, *_):
+        config = await prepare_attackBarbarians(MagicMock(), island_id="50:60", city_id=111, plan=[{"round": 1, "units": {"303": 5}}])
         self.assertEqual(config, {"island_id": "4415", "city_id": "111",
                                   "plan": [{"round": 1, "units": {"303": 5}, "ships": 0, "loot": False}]})
 
-    def test_rejects_other_cities_and_islands_without_barbarians(self, _ids, mock_island, *_):
+    async def test_rejects_other_cities_and_islands_without_barbarians(self, _ids, mock_island, *_):
         with self.assertRaisesRegex(ValueError, "city_id 999 is not one of your cities"):
-            prepare_attackBarbarians(MagicMock(), island_id=4415, city_id=999, plan=[{"round": 1, "units": {"303": 5}}])
+            await prepare_attackBarbarians(MagicMock(), island_id=4415, city_id=999, plan=[{"round": 1, "units": {"303": 5}}])
         mock_island.return_value = {"id": "1", "x": 1, "y": 2}
         with self.assertRaisesRegex(ValueError, "island 1:2 has no barbarian village"):
-            prepare_attackBarbarians(MagicMock(), island_id=1, city_id=111, plan=[{"round": 1, "units": {"303": 5}}])
+            await prepare_attackBarbarians(MagicMock(), island_id=1, city_id=111, plan=[{"round": 1, "units": {"303": 5}}])
 
-    def test_a_config_saved_by_an_older_menu(self, *_):
+    async def test_a_config_saved_by_an_older_menu(self, *_):
         saved = {"island": dict(ISLAND, cities=[]), "city": {"id": "111", "name": "Alpha", "position": []},
                  "babarians_info": {"ships": 3}, "ship_capacity": 500,
                  "plan": [{"units": {"303": 5}, "loot": False, "round": 1, "ships": 1}, {"units": {"307": 1}, "loot": True, "round": 2}]}
-        config = prepare_attackBarbarians(MagicMock(), **json.loads(json.dumps(saved)))
+        config = await prepare_attackBarbarians(MagicMock(), **json.loads(json.dumps(saved)))
         self.assertEqual((config["island_id"], config["city_id"], len(config["plan"])), ("4415", "111", 2))
 
 
-class TestFixedBugs(unittest.TestCase):
-    @patch("ikabot.function.attackBarbarians.wait")
+class TestFixedBugs(unittest.IsolatedAsyncioTestCase):
+    @patch("ikabot.function.attackBarbarians.wait", new_callable=AsyncMock)
     @patch("ikabot.function.attackBarbarians.getIsland", return_value={"barbarians": {"underAttack": 1}})
-    def test_a_later_round_reads_the_island_by_its_id(self, _island, _wait):
+    async def test_a_later_round_reads_the_island_by_its_id(self, _island, _wait):
         # it used to ask for the island with the city's id
         session = MagicMock()
-        wait_for_round(session, {"id": "111"}, ISLAND, 0, 1.0, 2)
+        session.get = AsyncMock(return_value="<html></html>")
+        await wait_for_round(session, {"id": "111"}, ISLAND, 0, 1.0, 2)
         self.assertTrue(session.get.call_args.args[0].endswith("4415"))
 
     @patch("ikabot.function.attackBarbarians.setInfoSignal")
-    @patch("ikabot.function.attackBarbarians.wait_until_attack_is_over")
-    @patch("ikabot.function.attackBarbarians.get_barbarians_lv", return_value={"ships": 2})
-    @patch("ikabot.function.attackBarbarians.waitForArrival", return_value=10)
-    @patch("ikabot.function.attackBarbarians.wait_for_round")
-    @patch("ikabot.function.attackBarbarians.load_troops", side_effect=lambda s, c, i, r, u, data, cap, *a: (data, 0, 60))
-    @patch("ikabot.function.attackBarbarians.getShipCapacity", return_value=(500, 1000))
-    @patch("ikabot.function.attackBarbarians.getCityById", return_value={"id": "111", "x": 50, "y": 60})
+    @patch("ikabot.function.attackBarbarians.wait_until_attack_is_over", new_callable=AsyncMock)
+    @patch("ikabot.function.attackBarbarians.get_barbarians_lv", new_callable=AsyncMock, return_value={"ships": 2})
+    @patch("ikabot.function.attackBarbarians.waitForArrival", new_callable=AsyncMock, return_value=10)
+    @patch("ikabot.function.attackBarbarians.wait_for_round", new_callable=AsyncMock)
+    @patch("ikabot.function.attackBarbarians.load_troops", new_callable=AsyncMock, side_effect=lambda s, c, i, r, u, data, cap, *a: (data, 0, 60))
+    @patch("ikabot.function.attackBarbarians.getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000))
+    @patch("ikabot.function.attackBarbarians.getCityById", new_callable=AsyncMock, return_value={"id": "111", "x": 50, "y": 60})
     @patch("ikabot.function.attackBarbarians.getIsland", return_value=ISLAND)
-    def test_the_loot_round_gets_the_island_and_the_city_in_order(self, *_):
+    async def test_the_loot_round_gets_the_island_and_the_city_in_order(self, *_):
         # loot(session, island, city, ...) was called with the city and the island swapped
+        session = MagicMock()
+        session.get = AsyncMock(return_value="<html></html>")
+        session.post = AsyncMock(return_value="{}")
         plan = [{"round": 1, "units": {"303": 5}, "ships": 0, "loot": False}, {"round": 2, "units": {"307": 1}, "loot": True}]
-        with patch("ikabot.function.attackBarbarians.loot") as mock_loot:
-            do_it.__wrapped__(MagicMock(), island_id="4415", city_id="111", plan=plan)
-        session, island, city = mock_loot.call_args.args[:3]
+        with patch("ikabot.function.attackBarbarians.loot", new_callable=AsyncMock) as mock_loot:
+            await do_it.__wrapped__(session, island_id="4415", city_id="111", plan=plan)
+        _, island, city = mock_loot.call_args.args[:3]
         self.assertEqual((island["id"], city["id"]), ("4415", "111"))
+
+    async def test_plan_attack_places_loot_round_after_later_battle_rounds(self):
+        from ikabot.function import attackBarbarians as mod
+
+        units = {
+            "303": {"name": "Hoplite", "amount": 100},
+        }
+        # Round 1: 20 hoplites, 0 ships -> "attack"
+        # Round 2 (battle round 5): 20 hoplites, round=5, 0 ships -> "loot"
+        # Loot round: 10 hoplites
+        forms = iter([
+            {"unit_303": 20, "ships": 0},
+            {"unit_303": 20, "round": 5, "ships": 0},
+            {"unit_303": 10},
+        ])
+        selects = iter(["attack", "loot"])
+        session = MagicMock()
+        with (
+            patch.object(mod, "get_units", new_callable=AsyncMock, return_value=units),
+            patch.object(mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=lambda *a, **k: next(forms)),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=lambda *a, **k: next(selects)),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+        ):
+            plan = await mod.plan_attack(session, {"id": "111"}, units)
+
+        self.assertEqual(len(plan), 3)
+        self.assertEqual([r["round"] for r in plan], [1, 5, 6])
+        self.assertEqual([r["loot"] for r in plan], [False, False, True])
+
+        # Must pass check_plan without raising "the loot round must be the last one of the plan"
+        checked = check_plan(plan, units, 10)
+        self.assertEqual([r["loot"] for r in checked], [False, False, True])
+        self.assertEqual(checked[1]["round"], 5)
+
+
+class TestAttackBarbariansConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_returns_none(self):
+        from ikabot.function import attackBarbarians as mod
+
+        session = MagicMock()
+        # Cancel at island selection
+        with patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await mod.attackBarbarians(session, None, None, []))
+
+        # Cancel at city selection
+        with (
+            patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=dict(ISLAND, name="Isle", tradegood="1")),
+            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
+            patch.object(mod, "get_barbarians_lv", new_callable=AsyncMock, return_value={"level": 3, "troops": [("Barbarian", 10)], "ships": 1}),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.attackBarbarians(session, None, None, []))
+
+        # Cancel inside plan_attack form
+        with (
+            patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=dict(ISLAND, name="Isle", tradegood="1")),
+            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
+            patch.object(mod, "get_barbarians_lv", new_callable=AsyncMock, return_value={"level": 3, "troops": [("Barbarian", 10)], "ships": 1}),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value={"id": "111", "name": "Alpha"}),
+            patch.object(mod, "get_units", new_callable=AsyncMock, return_value=UNITS),
+            patch.object(mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.attackBarbarians(session, None, None, []))
+
+        # Cancel at final confirmation
+        with (
+            patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=dict(ISLAND, name="Isle", tradegood="1")),
+            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
+            patch.object(mod, "get_barbarians_lv", new_callable=AsyncMock, return_value={"level": 3, "troops": [("Barbarian", 10)], "ships": 1}),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value={"id": "111", "name": "Alpha"}),
+            patch.object(mod, "get_units", new_callable=AsyncMock, return_value=UNITS),
+            patch.object(mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"unit_303": 20, "unit_307": 0, "unit_305": 0, "ships": 2}),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="finish"),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.attackBarbarians(session, None, None, []))
+
+    async def test_valid_config_round_trip_through_prepare(self):
+        from ikabot.function import attackBarbarians as mod
+
+        island = dict(ISLAND, name="BarbIsle", tradegood="1", barbarians={"level": 3, "destroyed": 0, "underAttack": 0, "city": "Barbarian Village"})
+        session = MagicMock()
+        session.get = AsyncMock(return_value="<html></html>")
+        forms = iter([
+            {"unit_303": 25, "unit_307": 2, "unit_305": 0, "ships": 3},
+            {"unit_303": 10, "unit_307": 0, "unit_305": 0},
+        ])
+        selects = iter([island, "loot"])
+
+        with (
+            patch.object(mod, "getIslandsIds", new_callable=AsyncMock, return_value=["4415", "4416"]),
+            patch.object(mod, "getIsland", side_effect=[island, dict(island, id="4416", name="Other")]),
+            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
+            patch.object(mod, "get_barbarians_lv", new_callable=AsyncMock, return_value={"level": 3, "troops": [("Barbarian", 10)], "ships": 3}),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value={"id": "111", "name": "Alpha"}),
+            patch.object(mod, "get_units", new_callable=AsyncMock, return_value=UNITS),
+            patch.object(mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=lambda *a, **k: next(selects)),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=lambda *a, **k: next(forms)),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+            patch.object(mod, "getCityById", new_callable=AsyncMock, return_value={"id": "111"}),
+            patch.object(mod, "get_island", new_callable=AsyncMock, return_value=island),
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+        ):
+            cfg = await mod.attackBarbarians(session, None, None, [])
+            self.assertIsNotNone(cfg)
+            self.assertEqual(cfg["island_id"], "4415")
+            self.assertEqual(cfg["city_id"], "111")
+            clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+            prepared = await prepare_attackBarbarians(session, **clean_cfg)
+            self.assertEqual(prepared["island_id"], "4415")
+            self.assertEqual(prepared["city_id"], "111")
+            self.assertEqual(len(prepared["plan"]), 2)
+            self.assertEqual(prepared["plan"][0]["units"], {"303": 25, "307": 2})
+            self.assertEqual(prepared["plan"][0]["ships"], 3)
+            self.assertTrue(prepared["plan"][1]["loot"])
 
 
 if __name__ == "__main__":

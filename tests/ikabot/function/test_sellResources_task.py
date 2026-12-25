@@ -1,9 +1,9 @@
 import json
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.sellResources import (
-    BUY, SELL, do_it, next_sale, offers_payload, own_offers, prepare_sellResources,
+    BUY, SELL, do_it, next_sale, offers_payload, own_offers, prepare_sellResources, sellResources,
 )
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
@@ -64,27 +64,27 @@ class TestOwnOffers(unittest.TestCase):
             own_offers("<html>maintenance</html>")
 
 
-@patch("ikabot.function.sellResources.getOffers", return_value=[buy_offer(12, 400, city_id=1), buy_offer(10, 5000, city_id=2)])
-@patch("ikabot.function.sellResources.market_city", side_effect=lambda session, city_id: dict(MARKET))
-@patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN)
-class TestPrepareSellResources(unittest.TestCase):
+@patch("ikabot.function.sellResources.getOffers", new_callable=AsyncMock, return_value=[buy_offer(12, 400, city_id=1), buy_offer(10, 5000, city_id=2)])
+@patch("ikabot.function.sellResources.market_city", new_callable=AsyncMock, side_effect=lambda session, city_id: dict(MARKET))
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestPrepareSellResources(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         page = own_offers_page([(SELL, 0, 7), (BUY, 2000, 5), (SELL, 0, 15), (SELL, 0, 13), (SELL, 0, 8)])
-        patcher = patch("ikabot.function.sellResources.getMarketInfo", return_value=page)
+        patcher = patch("ikabot.function.sellResources.getMarketInfo", new_callable=AsyncMock, return_value=page)
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_sell_to_offers(self, *_):
-        config = prepare_sellResources(MagicMock(), mode="sell_to_offers", city_id=111, resource="wood", amount=3000,
-                                       min_price="10", buyers=[2, "2", 1])
+    async def test_sell_to_offers(self, *_):
+        config = await prepare_sellResources(MagicMock(), mode="sell_to_offers", city_id=111, resource="wood", amount=3000,
+                                             min_price="10", buyers=[2, "2", 1])
         self.assertEqual(config, {"mode": "sell_to_offers", "city_id": "111", "resource": "wood", "amount": 3000,
                                   "min_price": 10, "buyers": ["2", "1"]})
 
-    def test_create_offer(self, *_):
-        config = prepare_sellResources(MagicMock(), mode="create_offer", city_id=111, resource=0, amount=3000, price=9)
+    async def test_create_offer(self, *_):
+        config = await prepare_sellResources(MagicMock(), mode="create_offer", city_id=111, resource=0, amount=3000, price=9)
         self.assertEqual(config, {"mode": "create_offer", "city_id": "111", "resource": "wood", "amount": 3000, "price": 9})
 
-    def test_rejects_what_cannot_be_sold(self, *_):
+    async def test_rejects_what_cannot_be_sold(self, *_):
         sell = dict(mode="sell_to_offers", city_id=111, resource="wood", amount=3000)
         create = dict(mode="create_offer", city_id=111, resource="wood", amount=3000, price=9)
         bad = [
@@ -103,41 +103,45 @@ class TestPrepareSellResources(unittest.TestCase):
         for config, error in bad:
             with self.subTest(error):
                 with self.assertRaisesRegex(ValueError, error):
-                    prepare_sellResources(MagicMock(), **config)
+                    await prepare_sellResources(MagicMock(), **config)
 
-    def test_configs_saved_by_an_older_menu(self, *_):
+    async def test_configs_saved_by_an_older_menu(self, *_):
         sold_to = {"mode": "sell_to_offers", "amount_to_sell": 300, "resource_type": 0,
                    "offers": [buy_offer(12, 400, city_id=1), buy_offer(11, 900, city_id=2)],
                    "city_to_buy_from": {"id": "111", "name": "Alpha", "position": []}}
-        config = prepare_sellResources(MagicMock(), **json.loads(json.dumps(sold_to)))
+        config = await prepare_sellResources(MagicMock(), **json.loads(json.dumps(sold_to)))
         self.assertEqual((config["amount"], config["min_price"], config["buyers"]), (300, 11, ["1", "2"]))
         offered = {"mode": "create_offer", "amount_to_sell": 300, "price": 9, "resource_type": 0, "sell_market_capacity": 14400,
                    "city": {"id": "111", "name": "Alpha", "position": []}}
-        self.assertEqual(prepare_sellResources(MagicMock(), **offered),
+        self.assertEqual(await prepare_sellResources(MagicMock(), **offered),
                          {"mode": "create_offer", "city_id": "111", "resource": "wood", "amount": 300, "price": 9})
 
 
-@patch("ikabot.function.sellResources.sendToBot")
+@patch("ikabot.function.sellResources.sendToBot", new_callable=AsyncMock)
 @patch("ikabot.function.sellResources.setInfoSignal")
-@patch("ikabot.function.sellResources.getShipCapacity", return_value=(500, 1000))
-@patch("ikabot.function.sellResources.waitForArrival", return_value=20)
-@patch("ikabot.function.sellResources.getCityById", return_value=dict(MARKET))
-@patch("ikabot.function.sellResources.market_city", side_effect=lambda session, city_id: dict(MARKET))
-class TestSellTask(unittest.TestCase):
-    def test_ends_when_the_offers_run_out(self, *_):
+@patch("ikabot.function.sellResources.getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000))
+@patch("ikabot.function.sellResources.waitForArrival", new_callable=AsyncMock, return_value=20)
+@patch("ikabot.function.sellResources.getCityById", new_callable=AsyncMock, return_value=dict(MARKET))
+@patch("ikabot.function.sellResources.market_city", new_callable=AsyncMock, side_effect=lambda session, city_id: dict(MARKET))
+class TestSellTask(unittest.IsolatedAsyncioTestCase):
+    async def test_ends_when_the_offers_run_out(self, *_):
         sold = []
         offers = [[buy_offer(12, 400)], []]
         session = MagicMock()
-        with patch("ikabot.function.sellResources.getOffers", side_effect=lambda *a: offers.pop(0)), \
-                patch("ikabot.function.sellResources.sell", side_effect=lambda s, c, o, amount, *a: sold.append(amount)):
-            do_it.__wrapped__(session, mode="sell_to_offers", city_id="111", resource="wood", amount=3000, min_price=10)
+
+        async def record_sell(s, c, o, amount, *a):
+            sold.append(amount)
+            return None
+
+        with patch("ikabot.function.sellResources.getOffers", new_callable=AsyncMock, side_effect=lambda *a: offers.pop(0)), \
+                patch("ikabot.function.sellResources.sell", side_effect=record_sell):
+            await do_it.__wrapped__(session, mode="sell_to_offers", city_id="111", resource="wood", amount=3000, min_price=10)
         self.assertEqual(sold, [400])
 
-    def test_create_offer_counts_other_goods_against_market_capacity(self, *_):
+    async def test_create_offer_counts_other_goods_against_market_capacity(self, *_):
         from ikabot.function.sellResources import SELL, create_offer
 
         session = MagicMock()
-        session.post.return_value = "[]"
         # trading post capacity is 5000, wine already uses 4000 -> only 1000 room for wood
         other_offers = [
             {"type": SELL, "amount": 0, "price": 5},
@@ -154,13 +158,100 @@ class TestSellTask(unittest.TestCase):
             [{"type": SELL, "amount": 0, "price": 5}] * 5,
         ]
         posted = []
-        session.post.side_effect = lambda params=None: (posted.append(params), "[]")[1]
-        with patch("ikabot.function.sellResources.getMarketInfo", return_value=""), \
+
+        async def record_post(params=None):
+            posted.append(params)
+            return "[]"
+
+        session.post = AsyncMock(side_effect=record_post)
+        with patch("ikabot.function.sellResources.getMarketInfo", new_callable=AsyncMock, return_value=""), \
                 patch("ikabot.function.sellResources.own_offers", side_effect=offers_seq), \
                 patch("ikabot.function.sellResources.storageCapacityOfMarket", return_value=5000), \
-                patch("ikabot.function.sellResources.wait"):
-            create_offer(session, dict(MARKET), 0, 1500, 8)
+                patch("ikabot.function.sellResources.wait", new_callable=AsyncMock):
+            await create_offer(session, dict(MARKET), 0, 1500, 8)
         self.assertEqual([p["resource"] for p in posted], [1000, 500])
+
+
+@patch("ikabot.function.sellResources.getOffers", new_callable=AsyncMock, return_value=[buy_offer(12, 400, city_id=1), buy_offer(10, 5000, city_id=2)])
+@patch("ikabot.function.sellResources.market_city", new_callable=AsyncMock, side_effect=lambda session, city_id: dict(MARKET))
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestSellResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        page = own_offers_page([(SELL, 0, 7), (BUY, 2000, 5), (SELL, 0, 15), (SELL, 0, 13), (SELL, 0, 8)])
+        patcher = patch("ikabot.function.sellResources.getMarketInfo", new_callable=AsyncMock, return_value=page)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_no_commercial_cities_and_cancel_return_none(self, *_):
+        session = MagicMock()
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[]), \
+                patch("ikabot.function.sellResources.tui_message", new_callable=AsyncMock) as mock_msg:
+            self.assertIsNone(await sellResources(session, None, None, []))
+        mock_msg.assert_awaited_once()
+
+        # Cancel on resource select
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await sellResources(session, None, None, []))
+
+        # Cancel on multi-select offers
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "sell_to_offers"]), \
+                patch("ikabot.function.sellResources.tui_multi_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await sellResources(session, None, None, []))
+
+        # Cancel on create_offer form
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "create_offer"]), \
+                patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await sellResources(session, None, None, []))
+
+    async def test_sell_to_offers_round_trips_through_prepare(self, *_):
+        session = MagicMock()
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "sell_to_offers"]), \
+                patch("ikabot.function.sellResources.tui_multi_select", new_callable=AsyncMock, return_value=[0, 1]), \
+                patch("ikabot.function.sellResources.tui_input", new_callable=AsyncMock, return_value=3000), \
+                patch("ikabot.function.sellResources.tui_confirm", new_callable=AsyncMock, return_value=True):
+            cfg = await sellResources(session, None, None, [])
+
+        self.assertIsNotNone(cfg)
+        self.assertIs(cfg["session"], session)
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_sellResources(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "mode": "sell_to_offers",
+                "city_id": "111",
+                "resource": "wood",
+                "amount": 3000,
+                "min_price": 10,
+                "buyers": ["1", "2"],
+            },
+        )
+
+    async def test_create_offer_round_trips_through_prepare(self, *_):
+        session = MagicMock()
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "create_offer"]), \
+                patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, return_value={"amount": 2500, "price": 9}), \
+                patch("ikabot.function.sellResources.tui_confirm", new_callable=AsyncMock, return_value=True):
+            cfg = await sellResources(session, None, None, [])
+
+        self.assertIsNotNone(cfg)
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_sellResources(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "mode": "create_offer",
+                "city_id": "111",
+                "resource": "wood",
+                "amount": 2500,
+                "price": 9,
+            },
+        )
 
 
 if __name__ == "__main__":

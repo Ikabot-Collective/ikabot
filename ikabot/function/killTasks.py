@@ -1,129 +1,198 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 import datetime
+import inspect
 import json
-import sys
 
-from ikabot.config import *
+from ikabot.config import isWindows
+from ikabot.executor.context import current_task_manager
+from ikabot.executor.protocol import session_account_key
 from ikabot.helpers.decorators import configurator
-from ikabot.helpers.gui import *
 from ikabot.helpers.ipc import build_task_command, save_batch_file, save_task_config
-from ikabot.helpers.pedirInfo import enter, read
 from ikabot.helpers.process import run, updateProcessList
+from ikabot.helpers.tui import tui_confirm, tui_message, tui_select, tui_view
+
+
+def _get_executor_client(session):
+    client = getattr(session, "_executor_client", None)
+    if client is not None and hasattr(client, "stop_task"):
+        return client
+    return None
+
+
+async def _list_running_tasks(session):
+    client = _get_executor_client(session)
+    if client is not None and hasattr(client, "list_tasks"):
+        ak = getattr(session, "account_key", None)
+        res = client.list_tasks(account_key=ak, include_finished=False)
+        if inspect.isawaitable(res):
+            res = await res
+        return list(res.get("tasks", []))
+
+    tm = current_task_manager.get() or getattr(session, "_task_manager", None)
+    if tm is not None:
+        return tm.list_tasks(
+            account_key=session_account_key(session), include_finished=False
+        )
+
+    return updateProcessList(session)
+
+
+async def _stop_running_task(session, process):
+    tid = process.get("task_id", process.get("pid"))
+    client = _get_executor_client(session)
+    if client is not None:
+        res = client.stop_task(task_id=int(tid))
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+
+    tm = current_task_manager.get() or getattr(session, "_task_manager", None)
+    if tm is not None:
+        stopped = await tm.stop_task(int(tid))
+        return {"stopped": [int(tid)] if stopped else []}
+
+    if isWindows:
+        run("taskkill /F /PID {}".format(tid))
+    else:
+        run("kill -9 {}".format(tid))
+    return {"stopped": [int(tid)]}
 
 
 def _save_one_config(session, process):
     path = save_task_config(session, process)
-    print("Saved the task config to:\n{}\n".format(path))
-    print("Relaunch it with:")
-    print(build_task_command(session, process, path))
+    cmd = build_task_command(session, process, path)
+    return (
+        "Saved the task config to:\n{}\n\nRelaunch it with:\n{}".format(path, cmd)
+    )
 
 
 def _save_all_configs(session, processes):
     path, saved, skipped = save_batch_file(session, processes, "all")
+    lines = []
     if skipped:
-        print("Skipped (no config available): {}".format(", ".join(skipped)))
+        lines.append("Skipped (no config available): {}".format(", ".join(skipped)))
     if path is None:
-        print("Nothing to save.")
-        return
-    print("Saved {} task config(s) to:\n{}\n".format(saved, path))
-    print("Relaunch them all with:")
-    print('ikabot --batch="@{}"'.format(path))
-    print("\nAdd --player=<name> (or --world / --email) to launch them on another account.")
+        lines.append("Nothing to save.")
+        return "\n".join(lines), False
+    lines.append("Saved {} task config(s) to:\n{}".format(saved, path))
+    lines.append("")
+    lines.append("Relaunch them all with:")
+    lines.append('ikabot --batch="@{}"'.format(path))
+    lines.append("")
+    lines.append(
+        "Add --player=<name> (or --world / --email) to launch them on another account."
+    )
+    return "\n".join(lines), True
 
 
-def _print_process_rows(process_list):
-    for idx, process in enumerate(process_list, start=1):
-        if "date" in process and process["date"] is not None:
-            print(
-                "({}) {:<35}{:>20} {:>10}".format(
-                    idx,
-                    process["action"],
-                    datetime.datetime.fromtimestamp(process["date"]).strftime(
-                        "%b %d %H:%M:%S"
-                    ),
-                    process["pid"],
-                )
-            )
-        else:
-            print(
-                "({}) {:<35} {:>10}".format(
-                    idx,
-                    process["action"],
-                    process["pid"],
-                )
-            )
+def _format_task_label(process):
+    tid = process.get("task_id", process.get("pid"))
+    action = process.get("action", "")
+    if "date" in process and process["date"] is not None:
+        started = datetime.datetime.fromtimestamp(process["date"]).strftime(
+            "%b %d %H:%M:%S"
+        )
+        return "{:<30} | {:>15} | Task ID: {}".format(action, started, tid)
+    return "{:<30} | Task ID: {}".format(action, tid)
 
 
 @configurator
-def killTasks(session, event, stdin_fd, predetermined_input):
+async def killTasks(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
+    session : ikabot.web.session.AsyncSession
+    event : Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
     try:
         while True:
-            banner()
-            process_list = updateProcessList(session)
+            process_list = await _list_running_tasks(session)
             process_list = [
                 process for process in process_list if process["action"] != "killTasks"
             ]
             if len(process_list) == 0:
-                print("There are no tasks running")
-                enter()
+                await tui_message(
+                    "Manage Running Tasks",
+                    "There are no tasks running.",
+                    level="info",
+                )
                 event.set()
-                return
-            print("Running tasks. Enter a task's number to kill it.\n")
-            print("(0) Exit")
-            _print_process_rows(process_list)
-            print("\n(c) View / save a task config")
-            print("(a) Save all task configs to a file")
-            choise = read(
-                min=0,
-                max=len(process_list),
-                digit=True,
-                additionalValues=["c", "C", "a", "A"],
+                return None
+
+            choices = [
+                (("stop", idx), "Stop: " + _format_task_label(process))
+                for idx, process in enumerate(process_list)
+            ]
+            choices.append((("view_cfg", None), "(c) View / save a task config"))
+            choices.append((("save_all", None), "(a) Save all task configs to a file"))
+
+            picked = await tui_select(
+                "Manage Running Tasks",
+                choices,
+                subtitle="Select a running task to stop it, or inspect/save task configs.",
+                allow_cancel=True,
+                cancel_label="Exit",
             )
-            if choise == 0:
+            if picked is None:
                 event.set()
-                return
-            elif isinstance(choise, str) and choise.lower() == "a":
-                banner()
-                _save_all_configs(session, process_list)
-                enter()
-            elif isinstance(choise, str) and choise.lower() == "c":
-                banner()
-                print("Which task's config do you wish to view?\n")
-                print("(0) Back")
-                _print_process_rows(process_list)
-                cfg_choice = read(min=0, max=len(process_list), digit=True)
-                if cfg_choice == 0:
+                return None
+
+            kind, idx = picked
+            if kind == "save_all":
+                msg, ok = _save_all_configs(session, process_list)
+                await tui_message(
+                    "Save All Task Configs",
+                    msg,
+                    level="success" if ok else "warning",
+                )
+            elif kind == "view_cfg":
+                cfg_choices = [
+                    (i, _format_task_label(process))
+                    for i, process in enumerate(process_list)
+                ]
+                cfg_idx = await tui_select(
+                    "View / Save Task Config",
+                    cfg_choices,
+                    subtitle="Select a task whose config you wish to inspect:",
+                    allow_cancel=True,
+                    cancel_label="Back",
+                )
+                if cfg_idx is None:
                     continue
-                target = process_list[cfg_choice - 1]
-                banner()
-                print(f"Task: {target['action']} (PID: {target['pid']})\n")
+                target = process_list[cfg_idx]
+                tid = target.get("task_id", target.get("pid"))
                 cfg = target.get("config")
                 if cfg is None:
-                    print("No config dictionary available for this task.")
-                    enter()
+                    await tui_message(
+                        f"Task: {target['action']} (Task ID: {tid})",
+                        "No config dictionary available for this task.",
+                        level="warning",
+                    )
                     continue
-                print(json.dumps(cfg, indent=2, ensure_ascii=False))
-                print("\nSingle-line JSON (--config):")
-                print(json.dumps(cfg, ensure_ascii=False))
-                print("\n(s) Save to a file to relaunch it from the command line")
-                print("(Enter) Back")
-                if str(read(values=["s", "S", ""])).lower() == "s":
-                    _save_one_config(session, target)
-                    enter()
+                pretty_json = json.dumps(cfg, indent=2, ensure_ascii=False)
+                compact_json = json.dumps(cfg, ensure_ascii=False)
+                body = (
+                    f"Task: {target['action']} (Task ID: {tid})\n\n"
+                    f"{pretty_json}\n\n"
+                    f"Single-line JSON (--config):\n{compact_json}"
+                )
+                await tui_view(f"Task Config — {target['action']}", body)
+                should_save = await tui_confirm(
+                    "Save Task Config",
+                    f"Save config for {target['action']} (Task ID: {tid}) to a file to relaunch from CLI?",
+                    default=False,
+                    yes_label="Save",
+                    no_label="Back",
+                )
+                if should_save:
+                    msg = _save_one_config(session, target)
+                    await tui_message("Task Config Saved", msg, level="success")
             else:
-                if isWindows:
-                    run("taskkill /F /PID {}".format(process_list[choise - 1]["pid"]))
-                else:
-                    run("kill -9 {}".format(process_list[choise - 1]["pid"]))
+                target = process_list[idx]
+                await _stop_running_task(session, target)
     except KeyboardInterrupt:
         event.set()
-        return
+        return None

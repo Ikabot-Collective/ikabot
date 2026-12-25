@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from ikabot.helpers.sessionStorage import get_task_pids_by_account
-from ikabot.web.session import Session
+from ikabot.web.session import AsyncSession, Session
 
 MY_PID = 11
 OWN_TASK = 12  # another task of the account whose session was lost
@@ -21,7 +21,7 @@ def proc(pid):
 
 class TestCloseIkabot(unittest.TestCase):
     def setUp(self):
-        self.session = Session.__new__(Session)
+        self.session = AsyncSession()
         self.session.mail = ""
         self.session.username = "PlayerOne"
         self.session.mundo = "74"
@@ -40,10 +40,13 @@ class TestCloseIkabot(unittest.TestCase):
                 mock.patch("ikabot.web.session.os._exit", side_effect=SystemExit), \
                 mock.patch("ikabot.web.session.get_task_pids_by_account", return_value=pids_by_account):
             with self.assertRaises(SystemExit):
-                self.session._Session__closeIkabot()
+                self.session._close_ikabot()
 
     def terminated(self):
         return {pid for pid, p in self.children.items() if p.terminate.called}
+
+    def test_session_alias_is_async_session(self):
+        self.assertIs(Session, AsyncSession)
 
     def test_shared_parent_only_closes_this_account(self):
         self.close({

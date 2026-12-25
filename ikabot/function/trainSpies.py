@@ -1,10 +1,10 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import json
 import random
 import re
-import time
 import traceback
 
 from ikabot.config import *
@@ -15,7 +15,15 @@ from ikabot.helpers.gui import *
 from ikabot.helpers.market import getGold
 from ikabot.helpers.pedirInfo import *
 from ikabot.helpers.signals import setInfoSignal
-from ikabot.helpers.taskConfig import asInt, requireOwnCity
+from ikabot.helpers.taskConfig import asBool, asInt, requireOwnCity
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_message,
+    tui_select,
+    tui_view,
+)
 from ikabot.helpers.varios import *
 
 CRYSTAL = 3  # index of crystal in the 5 resource list
@@ -40,9 +48,9 @@ CRYSTAL_FLOOR = "crystal floor"
 UNKNOWN_COST = "unknown cost"
 
 
-def pause(bounds):
+async def pause(bounds):
     """Sleeps a random time within bounds, like a person moving between screens"""
-    time.sleep(random.uniform(*bounds))
+    await asyncio.sleep(random.uniform(*bounds))
 
 
 def parseSafehouse(html):
@@ -277,7 +285,7 @@ class SpyTrainer:
         self.settings = settings
         self.notification_mode = notification_mode
 
-    def _read_safehouse(self, city_id, position):
+    async def _read_safehouse(self, city_id, position):
         params = {
             "view": "safehouse",
             "cityId": city_id,
@@ -286,7 +294,7 @@ class SpyTrainer:
             "currentCityId": city_id,
             "ajax": "1",
         }
-        response = json.loads(self.session.post(params=params), strict=False)
+        response = json.loads(await self.session.post(params=params), strict=False)
         html = next(
             (
                 entry[1][1]
@@ -300,7 +308,7 @@ class SpyTrainer:
         )
         return parseSafehouse(html)
 
-    def _train(self, order):
+    async def _train(self, order):
         params = {
             "action": "Espionage",
             "function": "buildSpy",
@@ -313,19 +321,19 @@ class SpyTrainer:
             "actionRequest": actionRequest,
             "ajax": "1",
         }
-        response = json.loads(self.session.post(params=params), strict=False)
+        response = json.loads(await self.session.post(params=params), strict=False)
         return orderAccepted(response)
 
-    def _gather(self, cities_ids, cities, results):
+    async def _gather(self, cities_ids, cities, results):
         """Reads the safehouse of every city, the cities that cannot train go to results"""
         gathered = []
         for i, city_id in enumerate(cities_ids):
             if i:
-                pause(READ_DELAY)
+                await pause(READ_DELAY)
             # the names keep the unicode escapes without the backslash (Atenu00e9a)
             name = decodeUnicodeEscape(cities[city_id]["name"])
             try:
-                city = getCity(self.session.get(city_url + str(city_id)))
+                city = getCity(await self.session.get(city_url + str(city_id)))
                 safehouse = next(
                     (b for b in city["position"] if b["building"] == "safehouse"), None
                 )
@@ -334,19 +342,21 @@ class SpyTrainer:
                         {"name": name, "status": "SKIP", "note": "No safehouse"}
                     )
                     continue
-                pause(OPEN_DELAY)
+                await pause(OPEN_DELAY)
                 gathered.append(
                     {
                         "id": city_id,
                         "name": name,
                         "position": safehouse["position"],
                         "crystal": city["availableResources"][CRYSTAL],
-                        "safehouse": self._read_safehouse(
+                        "safehouse": await self._read_safehouse(
                             city_id, safehouse["position"]
                         ),
                     }
                 )
-            except Exception:
+            except Exception as e:
+                if type(e).__name__ == "SessionExpiredError":
+                    raise
                 results.append(
                     {
                         "name": name,
@@ -356,7 +366,7 @@ class SpyTrainer:
                 )
         return gathered
 
-    def run_pass(self, cities_ids, cities):
+    async def run_pass(self, cities_ids, cities):
         """Reads every city, plans and sends the orders.
 
         Returns
@@ -365,17 +375,17 @@ class SpyTrainer:
             one {name, status, note} per city
         """
         results = []
-        gathered = self._gather(cities_ids, cities, results)
+        gathered = await self._gather(cities_ids, cities, results)
         if not gathered:
             return results
 
-        gold, _ = getGold(self.session, cities[cities_ids[0]])
+        gold, _ = await getGold(self.session, cities[cities_ids[0]])
         orders, notes = planSpyTraining(gathered, gold, self.settings)
         ordered = {order["id"] for order in orders}
 
         for i, order in enumerate(orders):
             if i:
-                pause(ORDER_DELAY)
+                await pause(ORDER_DELAY)
             note = "{:d} {} ({} gold, {} crystal)".format(
                 order["amount"],
                 "spy" if order["amount"] == 1 else "spies",
@@ -385,7 +395,7 @@ class SpyTrainer:
             if order["id"] in notes:
                 note += ", " + describeShortfall(notes[order["id"]])
             try:
-                if self._train(order):
+                if await self._train(order):
                     results.append(
                         {"name": order["name"], "status": "TRAINED", "note": note}
                     )
@@ -397,7 +407,9 @@ class SpyTrainer:
                             "note": "The game refused the order",
                         }
                     )
-            except Exception:
+            except Exception as e:
+                if type(e).__name__ == "SessionExpiredError":
+                    raise
                 results.append(
                     {
                         "name": order["name"],
@@ -423,10 +435,10 @@ class SpyTrainer:
                 )
             results.append({"name": city["name"], "status": status, "note": note})
 
-        self._notify(results)
+        await self._notify(results)
         return results
 
-    def _notify(self, results):
+    async def _notify(self, results):
         if self.notification_mode == 3:
             return
         if self.notification_mode == 1:
@@ -440,10 +452,10 @@ class SpyTrainer:
             msg += "{} {}: {}\n".format(
                 "✅" if r["status"] == "TRAINED" else "❌", r["name"], r["note"]
             )
-        sendToBot(self.session, msg)
+        await sendToBot(self.session, msg)
 
 
-def _print_results_table(results):
+def _format_results_table(results):
     status_colors = {
         "OK": bcolors.GREEN,
         "TRAINED": bcolors.BLUE,
@@ -453,20 +465,27 @@ def _print_results_table(results):
         "ERROR": bcolors.RED,
     }
     col_city = max([8] + [len(r["name"]) for r in results])
-    print()
-    print("{:<{w}}  {:<7}  Note".format("City", "Status", w=col_city))
-    print("─" * (col_city + 50))
+    lines = [
+        "{:<{w}}  {:<7}  Note".format("City", "Status", w=col_city),
+        "─" * (col_city + 50),
+    ]
     for r in results:
         color = status_colors.get(r["status"], "")
-        print(
+        lines.append(
             "{:<{w}}  {}{:<7}{}  {}".format(
                 r["name"], color, r["status"], bcolors.ENDC, r["note"], w=col_city
             )
         )
+    return "\n".join(lines)
+
+
+def _print_results_table(results):
+    print()
+    print(_format_results_table(results))
     print()
 
 
-def prepare_trainSpies(
+async def prepare_trainSpies(
     session,
     run_hours,
     cities_ids=None,
@@ -506,9 +525,10 @@ def prepare_trainSpies(
                     cities_ids
                 )
             )
-        cities_ids = list(
-            dict.fromkeys(requireOwnCity(session, cid, "cities_ids") for cid in cities_ids)
-        )
+        normalized_ids = []
+        for cid in cities_ids:
+            normalized_ids.append(await requireOwnCity(session, cid, "cities_ids"))
+        cities_ids = list(dict.fromkeys(normalized_ids))
 
     if settings is None:
         checked_settings = dict(DEFAULT_SETTINGS)
@@ -527,16 +547,19 @@ def prepare_trainSpies(
             for key, default in DEFAULT_SETTINGS.items()
         }
 
+    check_now = True if check_now is None else asBool(check_now, "check_now")
+
     return {
         "run_hours": run_hours,
         "cities_ids": cities_ids,
         "settings": checked_settings,
         "notification_mode": notification_mode,
+        "check_now": check_now,
     }
 
 
 @task("trainSpies", prepare=prepare_trainSpies)
-def do_trainSpies(
+async def do_trainSpies(
     session,
     run_hours,
     cities_ids=None,
@@ -553,34 +576,36 @@ def do_trainSpies(
         "\nTrain spies: {}, every {:d}h\n".format(which, run_hours),
     )
 
-    def run_pass():
+    async def run_pass():
         try:
-            own_ids, own_cities = getIdsOfCities(session)
+            own_ids, own_cities = await getIdsOfCities(session)
             if cities_ids is None:
                 ids = own_ids
             else:
                 ids = [str(cid) for cid in cities_ids if str(cid) in own_cities]
             if ids:
-                trainer.run_pass(ids, own_cities)
-        except Exception:
+                await trainer.run_pass(ids, own_cities)
+        except Exception as e:
+            if type(e).__name__ == "SessionExpiredError":
+                raise
             if notification_mode in (1, 2):
-                sendToBot(session, "❌ Train spies\n{}".format(traceback.format_exc()))
+                await sendToBot(session, "❌ Train spies\n{}".format(traceback.format_exc()))
         session.setStatus("Spies checked @{}".format(getDateTime()))
 
     if check_now:
-        run_pass()
+        await run_pass()
         if run_hours == 0:
             return
     elif run_hours == 0:
         return
 
     while True:
-        wait(run_hours * 3600, maxrandom=600)
-        run_pass()
+        await wait(run_hours * 3600, maxrandom=600)
+        await run_pass()
 
 
 @configurator
-def trainSpies(session, event, stdin_fd, predetermined_input):
+async def trainSpies(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -589,90 +614,172 @@ def trainSpies(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    print("Trains spies in your safehouses, once or every few hours.")
-    print(
-        "Each spy costs gold (from the account) and crystal (from the city that trains it).\n"
+    scope = await tui_select(
+        "Train Spies",
+        [
+            ("select", "Select specific cities (pick cities to leave out)"),
+            ("all", "All cities"),
+        ],
+        subtitle="Trains spies in your safehouses (150 gold + 40 crystal per spy)",
+        allow_cancel=True,
+        cancel_label="Back",
     )
-
-    print("Which cities?")
-    print("1. Select specific cities (next screen: pick the cities to leave out)")
-    print("2. All cities")
-    print("(') Back to main menu")
-    choice = read(min=1, max=2, digit=True, additionalValues=["'"])
-    if choice == "'":
+    if scope is None:
         return None
-    all_cities = int(choice) == 2
+
+    all_cities = scope == "all"
     if all_cities:
-        cities_ids, cities = getIdsOfCities(session)
+        cities_ids, cities = await getIdsOfCities(session)
     else:
-        cities_ids, cities = ignoreCities(session, msg="Select cities:")
+        ignored_result = await ignoreCities(
+            session,
+            msg="Select cities to leave out:",
+            title="Train Spies — Exclude Cities",
+            allow_none=True,
+        )
+        if ignored_result is None:
+            return None
+        cities_ids, cities = ignored_result
         if not cities_ids:
-            print("No cities selected.")
-            enter()
+            await tui_message("Train Spies", "No cities selected.", level="warning")
             return None
 
-    print("\nHow many spies should each city have?")
-    print("  0 = fill the safehouse")
-    print(
-        "  N = keep N spies per city (spies at home, on missions and in training count)"
-    )
-    print("  e.g. 10 in a city that has 4 trains 6 more. Default 0:")
-    target = read(min=0, digit=True, default=0)
-
-    print("\nGold the bot must never spend (a spy costs 150 gold).")
-    print("  e.g. 200000 with 210000 in the account spends only 10000 (66 spies).")
-    print("  0 = it may spend all the gold. Default 0:")
-    gold_floor = read(min=0, digit=True, default=0)
-
-    print("\nCrystal the bot must never spend in each city (a spy costs 40 crystal,")
-    print("taken from the city that trains it).")
-    print("  e.g. 5000 in a city with 5200 crystal trains only 5 spies.")
-    print("  0 = it may spend all the crystal of the city. Default 0:")
-    crystal_floor = read(min=0, digit=True, default=0)
-
-    print("\nMost spies ordered at a time, all cities together.")
-    print("  Spreads the spending over several runs; the cities with more empty")
-    print("  slots are served first. e.g. 50.")
-    print("  0 = no limit, every city is filled in this run. Default 100:")
-    max_per_pass = read(min=0, digit=True, default=100)
-
-    print("\nTelegram/Discord notifications:")
-    print("1. Every time spies are trained")
-    print("2. Only on errors")
-    print("3. Never")
-    notification_mode = int(read(min=1, max=3, digit=True, default=3))
-
-    print("\nHow often?")
-    print("  0    = run once now and stop")
-    print("  1-24 = run now and then every X hours in the background,")
-    print("         refilling the slots that become free (e.g. spies lost on missions)")
-    run_hours = read(min=0, max=24, digit=True)
-
-    settings = {
-        "target": int(target),
-        "goldFloor": int(gold_floor),
-        "crystalFloor": int(crystal_floor),
-        "maxPerPass": int(max_per_pass),
-    }
-
-    print(
-        "\nTraining spies in {:d} {}...".format(
+    fields = [
+        Field(
+            "target",
+            "Target spies per city",
+            kind="int",
+            default=0,
+            min_val=0,
+            help_text="0 = fill safehouse, N = keep N spies per city",
+        ),
+        Field(
+            "goldFloor",
+            "Gold floor (keep)",
+            kind="int",
+            default=0,
+            min_val=0,
+            help_text="Gold never to spend (150 gold/spy; 0 = no limit)",
+        ),
+        Field(
+            "crystalFloor",
+            "Crystal floor per city",
+            kind="int",
+            default=0,
+            min_val=0,
+            help_text="Crystal never to spend in each city (40 crystal/spy; 0 = no limit)",
+        ),
+        Field(
+            "maxPerPass",
+            "Max spies per pass",
+            kind="int",
+            default=100,
+            min_val=0,
+            help_text="Max spies across all cities per run (0 = no limit)",
+        ),
+        Field(
+            "notification_mode",
+            "Notifications",
+            kind="select",
+            default=3,
+            choices=[
+                (1, "Every time spies are trained"),
+                (2, "Only on errors"),
+                (3, "Never"),
+            ],
+            help_text="Telegram/Discord notifications",
+        ),
+        Field(
+            "run_hours",
+            "Repeat every (hours)",
+            kind="int",
+            default=0,
+            min_val=0,
+            max_val=24,
+            help_text="0 = run once now & stop, 1-24 = repeat in background",
+        ),
+    ]
+    city_summary = (
+        "All cities ({:d})".format(len(cities_ids))
+        if all_cities
+        else "{:d} selected {}".format(
             len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
         )
     )
-    results = SpyTrainer(session, settings, notification_mode).run_pass(
+    form_data = await tui_form(
+        "Train Spies — Settings",
+        fields,
+        subtitle=f"Scope: {city_summary}",
+        submit_label="Continue",
+    )
+    if form_data is None:
+        return None
+
+    target = int(form_data["target"])
+    gold_floor = int(form_data["goldFloor"])
+    crystal_floor = int(form_data["crystalFloor"])
+    max_per_pass = int(form_data["maxPerPass"])
+    notification_mode = int(form_data["notification_mode"])
+    run_hours = int(form_data["run_hours"])
+
+    notif_labels = {1: "Every training", 2: "Errors only", 3: "Never"}
+    confirm_body = "\n".join(
+        [
+            f"Cities:        {city_summary}",
+            f"Target/city:   {'Fill safehouse' if target == 0 else target}",
+            f"Gold floor:    {addThousandSeparator(gold_floor)}",
+            f"Crystal floor: {addThousandSeparator(crystal_floor)}",
+            f"Max per pass:  {'No limit' if max_per_pass == 0 else max_per_pass}",
+            f"Notifications: {notif_labels.get(notification_mode, notification_mode)}",
+            f"Schedule:      {'Run once now' if run_hours == 0 else f'Run now & every {run_hours}h'}",
+            "\nRun immediate spy training pass now?",
+        ]
+    )
+    confirmed = await tui_confirm("Train Spies — Confirm", confirm_body, default=True)
+    if not confirmed:
+        return None
+
+    settings = {
+        "target": target,
+        "goldFloor": gold_floor,
+        "crystalFloor": crystal_floor,
+        "maxPerPass": max_per_pass,
+    }
+
+    await tui_message(
+        "Train Spies",
+        "Training spies in {:d} {}...".format(
+            len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
+        ),
+        level="info",
+        wait_enter=False,
+    )
+    results = await SpyTrainer(session, settings, notification_mode).run_pass(
         cities_ids, cities
     )
-    _print_results_table(results)
-    enter()
+    table_text = (
+        _format_results_table(results) if results else "No cities processed."
+    )
+    await tui_view(
+        "Train Spies — Pass Results",
+        table_text,
+        subtitle="Checked {:d} {}".format(
+            len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
+        ),
+    )
 
-    if int(run_hours) == 0:
+    if run_hours == 0:
         return None
+
+    await tui_message(
+        "Train Spies",
+        "Background spy training scheduled every {:d}h.".format(run_hours),
+        level="success",
+    )
 
     return {
         "session": session,
-        "run_hours": int(run_hours),
+        "run_hours": run_hours,
         "cities_ids": None if all_cities else cities_ids,
         "settings": settings,
         "notification_mode": notification_mode,

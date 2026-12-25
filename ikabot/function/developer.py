@@ -1,36 +1,44 @@
-from ikabot.helpers.dns import getAddress
-import ikabot
+#! /usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import asyncio
+import inspect
 import os
-import sys
+
+import ikabot
 from ikabot.helpers.decorators import configurator
+from ikabot.helpers.dns import getAddress
+from ikabot.helpers.tui import tui_view
 
 
 @configurator
-def developer(session, event, stdin_fd, *args):
-    print("\n=== Developer Information ===\n")
-
-    # 1. Get the ikabot package directory
+async def developer(session, event, stdin_fd, *args):
     try:
         ikabot_dir = os.path.dirname(ikabot.__file__)
     except Exception as e:
         ikabot_dir = f"Error locating package: {e}"
 
-    # 2. Ikabot public API address (blackbox / decaptcha etc)
     try:
-        api_address = getAddress()
+        api_address = await asyncio.to_thread(getAddress)
     except Exception as e:
         api_address = f"Could not resolve: {e}"
 
-    print(f"Ikabot Install Directory: {ikabot_dir}")
-    print("Ikabot API address:", api_address)
-    print("CUSTOM_API_ADDRESS:", os.getenv("CUSTOM_API_ADDRESS"))
+    session_data = session.getSessionData()
+    if inspect.isawaitable(session_data):
+        session_data = await session_data
+    cookies = (session_data or {}).get("cookies", {})
 
-    print("\nGame host:", getattr(session, "host", "Not available"))
-    print("Game URL base:", getattr(session, "urlBase", "Not available"))
-
-    cookies = session.getSessionData().get("cookies", {})
-    print("\nCookies:")
-    print("ikariam:", cookies.get("ikariam", "Not set"))
-    print("gf-token-production:", cookies.get("gf-token-production", "Not set"))
-    input("\nPress enter to return...")
+    lines = [
+        f"Ikabot Install Directory: {ikabot_dir}",
+        f"Ikabot API address:       {api_address}",
+        f"CUSTOM_API_ADDRESS:       {os.getenv('CUSTOM_API_ADDRESS')}",
+        "",
+        f"Game host:                {getattr(session, 'host', 'Not available')}",
+        f"Game URL base:            {getattr(session, 'urlBase', 'Not available')}",
+        "",
+        "Cookies:",
+        f"  ikariam:                {cookies.get('ikariam', 'Not set')}",
+        f"  gf-token-production:    {cookies.get('gf-token-production', 'Not set')}",
+    ]
+    await tui_view("Developer Data", "\n".join(lines))
     return None

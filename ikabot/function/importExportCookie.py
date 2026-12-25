@@ -1,53 +1,56 @@
-from ikabot.helpers.decorators import configurator
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import inspect
 import json
 import sys
 import time
-import urllib.parse
 from datetime import datetime
 
-import requests
-
-from ikabot.config import *
-from ikabot.helpers.botComm import *
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import read
+from ikabot.config import isWindows
+from ikabot.helpers.botComm import sendToBot, telegramDataIsValid, updateTelegramData
+from ikabot.helpers.decorators import configurator
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.tui import (
+    tui_confirm,
+    tui_input,
+    tui_message,
+    tui_select,
+    tui_view,
+)
 
 
 def wait_for_key_or_timeout(key, timeout_seconds):
     """Wait for a specific key or timeout, whichever comes first.
-    
+
     Parameters
     ----------
     key : str
         The key to wait for
     timeout_seconds : int
         Maximum seconds to wait before returning
-    
+
     Returns
     -------
     bool
         True if the key was pressed, False if timeout occurred
     """
     if isWindows:
-        # Windows implementation using msvcrt
         import msvcrt
+
         start_time = time.time()
         while (time.time() - start_time) < timeout_seconds:
             if msvcrt.kbhit():
-                pressed = msvcrt.getch().decode('utf-8', errors='ignore')
+                pressed = msvcrt.getch().decode("utf-8", errors="ignore")
                 if pressed == key:
                     return True
             time.sleep(0.1)
         return False
     else:
-        # Unix/Linux implementation using select
         import select
         import termios
         import tty
-        
+
         old_settings = termios.tcgetattr(sys.stdin)
         try:
             tty.setcbreak(sys.stdin.fileno())
@@ -64,199 +67,184 @@ def wait_for_key_or_timeout(key, timeout_seconds):
 
 
 @configurator
-def importExportCookie(session, event, stdin_fd, predetermined_input):
+async def importExportCookie(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
+    session : ikabot.web.session.AsyncSession
+    event : Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
-    banner()
     try:
-        print("Do you want to import or export the cookie?")
-        print("(0) Exit")
-        print("(1) Import")
-        print("(2) Export")
-        action = read(min=0, max=2)
-        if action == 1:
-            importCookie(session)
-        elif action == 2:
-            exportCookie(session)
+        action = await tui_select(
+            "Import / Export Cookie",
+            [
+                ("import", "Import 'ikariam' cookie"),
+                ("export", "Export 'ikariam' cookie"),
+            ],
+            subtitle="Synchronize sessions or play in browser without logging ikabot out.",
+            allow_cancel=True,
+            cancel_label="Back",
+        )
+        if action == "import":
+            await importCookie(session)
+        elif action == "export":
+            await exportCookie(session)
 
         event.set()
+        return None
     except KeyboardInterrupt:
         event.set()
+        return None
+
+
+async def _extract_ikariam_cookie(session):
+    """Read the current 'ikariam' cookie safely via session.getSessionData()."""
+    session_data = session.getSessionData()
+    if inspect.isawaitable(session_data):
+        session_data = await session_data
+    cookies = (session_data or {}).get("cookies") or {}
+    return cookies.get("ikariam")
+
+
+async def importCookie(session):
+    info_text = (
+        f"{bcolors.WARNING}WARNING: INSERTING AN INVALID COOKIE WILL LOG YOU OUT "
+        f"OF YOUR OTHER SESSIONS.{bcolors.ENDC}\n\n"
+        "Export the cookie from another ikabot instance or browser, then paste your "
+        "'ikariam' cookie value below."
+    )
+    raw = await tui_input(
+        "Import Cookie",
+        "ikariam cookie",
+        info=info_text,
+    )
+    if raw is None:
+        return
+    newcookie = str(raw).strip()
+    if newcookie.startswith("ikariam="):
+        newcookie = newcookie[len("ikariam="):].strip()
+    elif "ikariam=" in newcookie:
+        newcookie = newcookie.replace("ikariam=", "").strip()
+
+    result = session.import_ikariam_cookie(newcookie)
+    if inspect.isawaitable(result):
+        result = await result
+    if result.get("ok"):
+        await tui_message(
+            "Cookie Imported",
+            "Success! This ikabot session will now use the cookie you provided.",
+            level="success",
+        )
+        get_res = session.get()
+        if inspect.isawaitable(get_res):
+            await get_res
         return
 
-
-def _redirectedToLobby(response):
-    try:
-        candidates = [response.url] + [h.headers.get("Location", "") for h in response.history]
-        return any(
-            (urllib.parse.urlsplit(c).hostname or "") == "lobby.ikariam.gameforge.com"
-            for c in candidates
-        )
-    except Exception:
-        return False
-
-
-def _clearIkariamCookies(session):
-    for c in [c for c in session.s.cookies if c.name == "ikariam"]:
-        session.s.cookies.clear(c.domain, c.path, c.name)
-
-
-def importCookie(session):
-    banner()
-    print(
-        "{}⚠️ INSERTING AN INVALID COOKIE WILL LOG YOU OUT OF YOUR OTHER SESSIONS ⚠️{}\n\n".format(
-            bcolors.WARNING, bcolors.ENDC
-        )
+    default_msg = (
+        "The cookie you provided is not valid. This session keeps using the previous cookie."
+        if result.get("previous_alive")
+        else "The cookie you provided is not valid and the previous session is no longer valid either."
     )
-    print("Go ahead and export the cookie from another ikabot instance now and then")
-    print('type your "ikariam" cookie below:')
-    newcookie = read()
-    newcookie = newcookie.strip()
-    newcookie = newcookie.replace("ikariam=", "")
-    cookies = session.getSessionData()["cookies"]
-    cookies["ikariam"] = newcookie
-    oldcookies = [c for c in session.s.cookies if c.name == "ikariam"]
-    _clearIkariamCookies(session)
-    if session.host in session.s.cookies._cookies:
-        session.s.cookies.set("ikariam", newcookie, domain=session.host, path="/")
-    else:
-        session.s.cookies.set("ikariam", newcookie, domain="", path="/")
+    await tui_message(
+        "Cookie Import Failed",
+        result.get("message") or default_msg,
+        level="error",
+    )
 
-    response = session.s.get(session.urlBase)
-    html = response.text
 
-    if (
-        session.isExpired(html)
-        or response.status_code == 404
-        or _redirectedToLobby(response)
-    ):
-        previous_alive = False
-        if oldcookies:
-            _clearIkariamCookies(session)
-            for c in oldcookies:
-                session.s.cookies.set_cookie(c)
-            check = session.s.get(session.urlBase)
-            previous_alive = not (
-                session.isExpired(check.text)
-                or check.status_code == 404
-                or _redirectedToLobby(check)
-            )
-        if previous_alive:
-            print(
-                "{}Failure!{} The cookie you provided is not valid. This session keeps using the previous cookie.".format(
-                    bcolors.RED, bcolors.ENDC
-                )
-            )
-            enter()
-            return
-        print(
-            "{}Failure!{} The cookie you provided is not valid and the previous session is no longer valid either.".format(
-                bcolors.RED, bcolors.ENDC
-            )
+async def exportCookie(session):
+    get_res = session.get()  # get valid cookie in case user has logged the bot out before running this feature
+    if inspect.isawaitable(get_res):
+        await get_res
+    ikariam = await _extract_ikariam_cookie(session)
+    if not ikariam:
+        await tui_message(
+            "Export Cookie Failed",
+            "Could not read the 'ikariam' cookie from session data.",
+            level="error",
         )
-        enter()
-    else:
-        print(
-            "{}Success!{} This ikabot session will now use the cookie you provided".format(
-                bcolors.GREEN, bcolors.ENDC
-            )
-        )
-        sessionData = session.getSessionData()
-        sessionData["cookies"]["ikariam"] = newcookie
-        session.setSessionData(sessionData)
-        enter()
-    session.get()
+        return
 
-
-def exportCookie(session):
-    banner()
-    session.get()  # get valid cookie in case user has logged the bot out before running this feature
-    ikariam = session.getSessionData()["cookies"]["ikariam"]
-    print(
-        "Use this cookie to synchronise two ikabot instances on 2 different machines,\nor to play in the browser without logging ikabot out.\n\n"
+    cookie = json.dumps({"ikariam": ikariam})
+    cookies_js = (
+        'cookies={};i=0;for(let cookie in cookies)'
+        '{{document.cookie=Object.keys(cookies)[i]+"="+cookies[cookie];i++}}'
+    ).format(cookie)
+    export_text = (
+        "Use this cookie to synchronise two ikabot instances on 2 different machines,\n"
+        "or to play in the browser without logging ikabot out.\n\n"
+        f"ikariam={ikariam}\n\n"
+        "To prevent ikabot from logging you out while playing Ikariam:\n"
+        f"  1. Open: https://{session.host}/robots.txt\n"
+        "  2. Open browser DevTools Console (CTRL + SHIFT + J)\n"
+        "  3. Paste the JavaScript snippet below and press Enter:\n\n"
+        f"{cookies_js}\n\n"
+        f"  4. Open: https://{session.host}"
     )
-    print("ikariam=" + ikariam + "\n\n")
+    await tui_view("Export Cookie", export_text)
 
-    cookie = json.dumps(
-        {"ikariam": ikariam}
-    )  # get ikariam cookie, only this cookie is invalidated when the bot logs the user out.
-    cookies_js = 'cookies={};i=0;for(let cookie in cookies){{document.cookie=Object.keys(cookies)[i]+"="+cookies[cookie];i++}}'.format(
-        cookie
+    send_tg = await tui_confirm(
+        "Send Cookie to Telegram",
+        "Would you like to send this cookie snippet to your Telegram bot?",
+        default=False,
+        yes_label="Send to Telegram",
+        no_label="Done",
     )
-    print(
-        f"""To prevent ikabot from logging you out while playing Ikariam do the following:
-    1. Open this link: https://{session.host}/robots.txt
-    2. Open Chrome javascript console by pressing CTRL + SHIFT + J
-    3. Copy the javascript code below, paste it into the console and press enter
-    4. Open this link: https://{session.host}
-    """
-    )
-    print(cookies_js)
-    print("\n")
-    print("(t) Send to Telegram")
-    print("(') Return to main menu")
-    
-    choice = read(values=["t", "T", "'"])
-    
-    if choice.lower() == "t":
-        sendCookieToTelegram(session, cookies_js)
+    if send_tg:
+        await sendCookieToTelegram(session, cookies_js)
 
 
-def sendCookieToTelegram(session, cookies_js):
+async def sendCookieToTelegram(session, cookies_js):
     """Send the cookie JavaScript code to Telegram.
-    
+
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
     cookies_js : str
         The JavaScript code to send
     """
-    banner()
-    
-    # Check if Telegram is configured
-    if not telegramDataIsValid(session):
-        print("Telegram is not configured.")
-        print("You need to set up Telegram to use this feature.\n")
-        
-        # Prompt user to configure Telegram
-        result = updateTelegramData(session)
-        
+    if inspect.iscoroutinefunction(getattr(session, "getSessionData", None)):
+        sdata = await session.getSessionData()
+        try:
+            tg_valid = (
+                len(sdata["shared"]["telegram"]["botToken"]) > 0
+                and len(sdata["shared"]["telegram"]["chatId"]) > 0
+            )
+        except (KeyError, TypeError):
+            tg_valid = False
+    else:
+        tg_valid = telegramDataIsValid(session)
+
+    if not tg_valid:
+        result = await updateTelegramData(session)
         if not result:
-            print("\nTelegram setup was not completed. Cannot export cookie.")
-            enter()
+            await tui_message(
+                "Telegram Not Configured",
+                "Telegram setup was not completed. Cannot export cookie.",
+                level="warning",
+            )
             return
-        
-        banner()
-        print("Telegram configured successfully!\n")
-    
-    # Build the message with date/time
+
     now = datetime.now()
-    date_time_str = now.strftime("%H:%M %d %b %Y")  # e.g., "03:14 23 Jan 2025"
-    
+    date_time_str = now.strftime("%H:%M %d %b %Y")
+
     msg = "Server:{}, World:{}, Player:{}, {}\n\n{}".format(
         session.servidor,
         session.word,
         session.username,
         date_time_str,
-        cookies_js
+        cookies_js,
     )
-    
-    # Send to Telegram
-    sendToBot(session, msg, Token=True)
-    
-    # Display success message
-    banner()
-    print("Press ' to return to main menu or wait 10 seconds\n")
-    print("{}Sent successfully!{}".format(bcolors.GREEN, bcolors.ENDC))
-    print("\nThe cookie has been sent to your Telegram bot.")
-    print("Paste it into the browser console while on the Ikariam website.\n")
-    
-    # Wait for ' key or 10 seconds
-    wait_for_key_or_timeout("'", 10)
+
+    await sendToBot(session, msg, Token=True)
+
+    await tui_message(
+        "Cookie Sent to Telegram",
+        "Sent successfully!\n\n"
+        "The cookie has been sent to your Telegram bot.\n"
+        "Paste it into the browser console while on the Ikariam website.",
+        level="success",
+    )

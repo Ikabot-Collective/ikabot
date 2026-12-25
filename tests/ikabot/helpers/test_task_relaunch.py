@@ -3,10 +3,13 @@ The exported config is what the process list holds:
   - menu launch: the configurator's result through json (decorators._save_task_config)
   - CLI launch: the prepare result (ipc._start_task)
 Relaunching sends it through _validate_task_config + prepare again."""
+import asyncio
+import inspect
 import json
+import sys
 import unittest
 from contextlib import ExitStack
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import ikabot.function.alertAttacks, ikabot.function.alertLowWine, ikabot.function.activateShrine  # noqa
 import ikabot.function.consolidateResources, ikabot.function.searchForIslandSpaces  # noqa
@@ -160,13 +163,40 @@ class TestRelaunchFromExportedConfig(unittest.TestCase):
         self.addCleanup(stack.close)
         for mod in ["alertAttacks", "alertLowWine", "searchForIslandSpaces"]:
             stack.enter_context(patch(f"ikabot.function.{mod}.requireNotifications"))
-        stack.enter_context(patch("ikabot.helpers.taskConfig.getIdsOfCities", return_value=OWN))
-        stack.enter_context(patch("ikabot.function.donationBot.getIdsOfCities", return_value=OWN))
-        stack.enter_context(patch("ikabot.function.activateShrine.findShrine", return_value=("111", 3)))
-        stack.enter_context(patch("ikabot.function.autoPirate.getPiracyCities", return_value=FORTRESS))
-        stack.enter_context(patch("ikabot.function.autoPirate.updateProcessList", return_value=[]))
-        stack.enter_context(patch("ikabot.function.searchForIslandSpaces.islandIdFromCoords", return_value=50))
-        stack.enter_context(patch("ikabot.function.webServer.is_port_in_use", return_value=False))
+        stack.enter_context(patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN))
+        # During Wave 3 (before Wave 4 migrates ikabot/function/*.py to async def),
+        # bridge sync prepare modules' direct requireOwnCity binding to the real async requireOwnCity,
+        # and patch async helpers with MagicMock for modules whose prepare is still sync.
+        from ikabot.helpers.taskConfig import requireOwnCity as _async_require_own_city
+
+        def _sync_require_own_city(session, value, name):
+            return asyncio.run(_async_require_own_city(session, value, name))
+
+        self._async_prepare_mods = {
+            func.__module__
+            for func in _TASK_REGISTRY.values()
+            if getattr(func, "prepare", None) and inspect.iscoroutinefunction(func.prepare)
+        }
+        async_prepare_mods = self._async_prepare_mods
+
+        def _patch_helper(target, **kwargs):
+            mod_name = target.rsplit(".", 1)[0]
+            if mod_name not in async_prepare_mods:
+                kwargs.setdefault("new_callable", MagicMock)
+            return patch(target, **kwargs)
+
+        for mod_name, mod_obj in list(sys.modules.items()):
+            if not mod_name.startswith("ikabot.function.") or mod_obj is None:
+                continue
+            if getattr(mod_obj, "requireOwnCity", None) is _async_require_own_city:
+                if mod_name not in async_prepare_mods:
+                    stack.enter_context(patch.object(mod_obj, "requireOwnCity", _sync_require_own_city))
+        stack.enter_context(_patch_helper("ikabot.function.donationBot.getIdsOfCities", return_value=OWN))
+        stack.enter_context(_patch_helper("ikabot.function.activateShrine.findShrine", return_value=("111", 3)))
+        stack.enter_context(_patch_helper("ikabot.function.autoPirate.getPiracyCities", return_value=FORTRESS))
+        stack.enter_context(_patch_helper("ikabot.function.autoPirate.updateProcessList", return_value=[]))
+        stack.enter_context(_patch_helper("ikabot.function.searchForIslandSpaces.islandIdFromCoords", return_value=50))
+        stack.enter_context(_patch_helper("ikabot.function.webServer.is_port_in_use", return_value=False))
         # the CI runs without flask, which only the web server needs to start
         find_spec = ikabot.function.webServer.importlib.util.find_spec
         stack.enter_context(patch.object(
@@ -175,56 +205,66 @@ class TestRelaunchFromExportedConfig(unittest.TestCase):
         ))
         academy_city = {"id": "111", "name": "Alpha", "position": [{"building": "academy", "position": 7}],
                         "availableResources": [0, 0, 0, 900000, 0]}
-        stack.enter_context(patch("ikabot.function.research.getCityById", return_value=academy_city))
-        stack.enter_context(patch("ikabot.function.sendResources.getIdsOfCities", return_value=OWN))
+        stack.enter_context(_patch_helper("ikabot.function.research.getCityById", return_value=academy_city))
+        stack.enter_context(_patch_helper("ikabot.function.sendResources.getIdsOfCities", return_value=OWN))
         stocked_city = {"id": "111", "name": "Alpha", "islandId": "77", "availableResources": [5000, 5000, 0, 0, 0]}
-        stack.enter_context(patch("ikabot.function.sendResources.getCityById", return_value=stocked_city))
+        stack.enter_context(_patch_helper("ikabot.function.sendResources.getCityById", return_value=stocked_city))
         island = {"id": "4415", "x": 50, "y": 60, "cities": [{"type": "city", "id": 9000, "name": "Foreign"}]}
-        stack.enter_context(patch("ikabot.function.sendResources.getIsland", return_value=island))
-        stack.enter_context(patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", return_value=[HERMES]))
+        stack.enter_context(_patch_helper("ikabot.function.sendResources.getIsland", return_value=island))
+        stack.enter_context(_patch_helper("ikabot.function.activateMiracle.obtainMiraclesAvailable", return_value=[HERMES]))
         workshop_city = {"id": "111", "name": "Alpha", "position": [{"building": "workshop", "position": 5, "level": 10}]}
-        stack.enter_context(patch("ikabot.function.UpgradeUnits.getCityById", return_value=workshop_city))
+        stack.enter_context(_patch_helper("ikabot.function.UpgradeUnits.getCityById", return_value=workshop_city))
         hoplite = {"completeData": {"303": {"offensive": {"currentLevel": {"upgradeLevel": 5}}}}, "unitDetails": {}}
-        stack.enter_context(patch("ikabot.function.UpgradeUnits.workshop_tab_data", return_value=hoplite))
-        stack.enter_context(patch("ikabot.function.distributeResources.getIdsOfCities", return_value=OWN))
-        stack.enter_context(patch("ikabot.function.resourceTransportManager.getIdsOfCities", return_value=OWN))
-        stack.enter_context(patch("ikabot.function.distributeResources.plan_routes", return_value=[("a route",)]))
+        stack.enter_context(_patch_helper("ikabot.function.UpgradeUnits.workshop_tab_data", return_value=hoplite))
+        stack.enter_context(_patch_helper("ikabot.function.distributeResources.getIdsOfCities", return_value=OWN))
+        stack.enter_context(_patch_helper("ikabot.function.resourceTransportManager.getIdsOfCities", return_value=OWN))
+        stack.enter_context(_patch_helper("ikabot.function.distributeResources.plan_routes", return_value=[("a route",)]))
         market = {"id": "111", "name": "Alpha", "freeSpaceForResources": [9000] * 5}
-        stack.enter_context(patch("ikabot.function.buyResources.market_city", return_value=market))
-        stack.enter_context(patch("ikabot.function.buyResources.live_offers", return_value=[dict(MARKET_OFFER)]))
-        stack.enter_context(patch("ikabot.function.buyResources.getGold", return_value=(10 ** 7, 0)))
-        stack.enter_context(patch("ikabot.function.sellResources.market_city", return_value=dict(market, availableResources=[9000] * 5)))
-        stack.enter_context(patch("ikabot.function.sellResources.getOffers", return_value=[("Shop", "Buyer", 5000, 12, 2, 9000)]))
-        stack.enter_context(patch("ikabot.function.sellResources.getMarketInfo", return_value=""))
-        stack.enter_context(patch("ikabot.function.sellResources.price_limits", return_value=(4, 21)))
+        stack.enter_context(_patch_helper("ikabot.function.buyResources.market_city", return_value=market))
+        stack.enter_context(_patch_helper("ikabot.function.buyResources.live_offers", return_value=[dict(MARKET_OFFER)]))
+        stack.enter_context(_patch_helper("ikabot.function.buyResources.getGold", return_value=(10 ** 7, 0)))
+        stack.enter_context(_patch_helper("ikabot.function.sellResources.market_city", return_value=dict(market, availableResources=[9000] * 5)))
+        stack.enter_context(_patch_helper("ikabot.function.sellResources.getOffers", return_value=[("Shop", "Buyer", 5000, 12, 2, 9000)]))
+        stack.enter_context(_patch_helper("ikabot.function.sellResources.getMarketInfo", return_value=""))
+        stack.enter_context(_patch_helper("ikabot.function.sellResources.price_limits", return_value=(4, 21)))
         for mod in ("attackBarbarians", "autoBarbarians"):
-            stack.enter_context(patch("ikabot.function.{}.get_island".format(mod), return_value=BARBARIANS_ISLAND))
-            stack.enter_context(patch("ikabot.function.{}.getCityById".format(mod), return_value={"id": "111", "islandId": "77"}))
-            stack.enter_context(patch("ikabot.function.{}.get_units".format(mod), return_value=CITY_UNITS))
-        stack.enter_context(patch("ikabot.function.attackBarbarians.getTotalShips", return_value=10))
-        stack.enter_context(patch("ikabot.function.constructionList.getCityById", return_value=BUILDINGS_CITY))
-        stack.enter_context(patch("ikabot.function.constructionList.level_table", return_value=ALL_LEVELS))
-        stack.enter_context(patch("ikabot.function.constructionList.research_cost_factor", return_value=1.0))
-        stack.enter_context(patch("ikabot.function.constructionList.buildable_buildings", return_value=([BUILDABLE], "REQ")))
-        stack.enter_context(patch("ikabot.function.modifyProduction.getCityById", return_value=WORKERS_CITY))
-        stack.enter_context(patch("ikabot.function.modifyProduction.getIdsOfCities", return_value=OWN))
-        stack.enter_context(patch("ikabot.function.donate.getCityById", return_value=WORKERS_CITY))
-        stack.enter_context(patch("ikabot.function.donate.donation_info", return_value=DONATION))
-        stack.enter_context(patch("ikabot.function.trainArmy.city_with_building", return_value={"id": "111", "name": "Alpha", "pos": "4"}))
-        stack.enter_context(patch("ikabot.function.trainArmy.building_units", return_value=[PHALANX]))
-        stack.enter_context(patch("ikabot.function.sellResources.own_offers", return_value=[{"type": "444", "amount": 0, "price": 7}] * 5))
+            stack.enter_context(_patch_helper("ikabot.function.{}.get_island".format(mod), return_value=BARBARIANS_ISLAND))
+            stack.enter_context(_patch_helper("ikabot.function.{}.getCityById".format(mod), return_value={"id": "111", "islandId": "77"}))
+            stack.enter_context(_patch_helper("ikabot.function.{}.get_units".format(mod), return_value=CITY_UNITS))
+        stack.enter_context(_patch_helper("ikabot.function.attackBarbarians.getTotalShips", return_value=10))
+        stack.enter_context(_patch_helper("ikabot.function.constructionList.getCityById", return_value=BUILDINGS_CITY))
+        stack.enter_context(_patch_helper("ikabot.function.constructionList.level_table", return_value=ALL_LEVELS))
+        stack.enter_context(_patch_helper("ikabot.function.constructionList.research_cost_factor", return_value=1.0))
+        stack.enter_context(_patch_helper("ikabot.function.constructionList.buildable_buildings", return_value=([BUILDABLE], "REQ")))
+        stack.enter_context(_patch_helper("ikabot.function.modifyProduction.getCityById", return_value=WORKERS_CITY))
+        stack.enter_context(_patch_helper("ikabot.function.modifyProduction.getIdsOfCities", return_value=OWN))
+        stack.enter_context(_patch_helper("ikabot.function.donate.getCityById", return_value=WORKERS_CITY))
+        stack.enter_context(_patch_helper("ikabot.function.donate.donation_info", return_value=DONATION))
+        stack.enter_context(_patch_helper("ikabot.function.trainArmy.city_with_building", return_value={"id": "111", "name": "Alpha", "pos": "4"}))
+        stack.enter_context(_patch_helper("ikabot.function.trainArmy.building_units", return_value=[PHALANX]))
+        stack.enter_context(_patch_helper("ikabot.function.sellResources.own_offers", return_value=[{"type": "444", "amount": 0, "price": 7}] * 5))
 
     def test_every_task_relaunches_from_its_exported_config(self):
-        session = MagicMock()
+        sync_session = MagicMock()
+        async_session = MagicMock()
+        async_session.get = AsyncMock(return_value="<html></html>")
+        async_session.post = AsyncMock(return_value="{}")
         for label, menu_result in MENU.items():
             name = label.split(" ")[0]
             func = _TASK_REGISTRY[name]
+            session = async_session if func.__module__ in self._async_prepare_mods else sync_session
             with self.subTest(label):
                 # started from the menu: the process list holds the configurator's result
                 exported = json.loads(json.dumps(menu_result, default=list))
-                first = _validate_task_config(name, func, func.prepare(session, **_validate_task_config(name, func, exported)))
+                res1 = func.prepare(session, **_validate_task_config(name, func, exported))
+                if inspect.isawaitable(res1):
+                    res1 = asyncio.run(res1)
+                first = _validate_task_config(name, func, res1)
                 # started from the CLI: the process list holds the prepare result
-                again = _validate_task_config(name, func, func.prepare(session, **json.loads(json.dumps(first))))
+                res2 = func.prepare(session, **json.loads(json.dumps(first)))
+                if inspect.isawaitable(res2):
+                    res2 = asyncio.run(res2)
+                again = _validate_task_config(name, func, res2)
                 self.assertEqual(again, first)
 
     def test_covers_every_task_with_a_prepare(self):

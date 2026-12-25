@@ -13,9 +13,18 @@ from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.varios import *
 from ikabot.helpers.varios import addThousandSeparator
 from ikabot.helpers.taskConfig import asInt, getCityById, findBuildingPosition, requireOwnCity
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_input,
+    tui_message,
+    tui_multi_select,
+    tui_select,
+)
 
 
-def getBuildingInfo(session, city, trainTroops):
+async def getBuildingInfo(session, city, trainTroops):
     """
     Parameters
     ----------
@@ -37,11 +46,11 @@ def getBuildingInfo(session, city, trainTroops):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    data = session.post(params=params)
+    data = await session.post(params=params)
     return json.loads(data, strict=False)
 
 
-def train(session, city, trainings, trainTroops):
+async def train(session, city, trainings, trainTroops):
     """
     Parameters
     ----------
@@ -65,10 +74,10 @@ def train(session, city, trainings, trainTroops):
     }
     for training in trainings:
         payload[training["unit_type_id"]] = training["train"]
-    session.post(params=payload)
+    await session.post(params=payload)
 
 
-def waitForTraining(session, city, trainTroops):
+async def waitForTraining(session, city, trainTroops):
     """
     Parameters
     ----------
@@ -76,16 +85,16 @@ def waitForTraining(session, city, trainTroops):
     city : dict
     trainTroops : bool
     """
-    data = getBuildingInfo(session, city, trainTroops)
+    data = await getBuildingInfo(session, city, trainTroops)
     html = data[1][1][1]
     seconds = re.search(r"\'buildProgress\', (\d+),", html)
     if seconds:
         seconds = seconds.group(1)
         seconds = int(seconds) - data[0][1]["time"]
-        wait(seconds + 5)
+        await wait(seconds + 5)
 
 
-def planTrainings(session, city, trainings, trainTroops):
+async def planTrainings(session, city, trainings, trainTroops):
     """
     Parameters
     ----------
@@ -113,8 +122,8 @@ def planTrainings(session, city, trainings, trainTroops):
             # skip rounds that are already finished (pass 2+) or empty (units unavailable in a replicated city)
             if sum(unit["cantidad"] for unit in training) == 0:
                 continue
-            waitForTraining(session, city, trainTroops)
-            html = session.get(city_url + city["id"])
+            await waitForTraining(session, city, trainTroops)
+            html = await session.get(city_url + city["id"])
             city = getCity(html)
             city["pos"] = buildingPos
 
@@ -159,10 +168,10 @@ def planTrainings(session, city, trainings, trainTroops):
             total = sum([unit["train"] for unit in training])
             if total == 0:
                 msg = "It was not possible to finish the training in {} due to lack of resources.".format(city["name"])
-                sendToBot(session, msg)
+                await sendToBot(session, msg)
                 return False
 
-            train(session, city, training, trainTroops)
+            await train(session, city, training, trainTroops)
 
 
 def generateArmyData(units_info):
@@ -190,7 +199,7 @@ from ikabot.helpers.decorators import configurator, task
 TYPES = {"troops": "barracks", "ships": "shipyard"}
 
 
-def building_units(session, city, troops):
+async def building_units(session, city, troops):
     """The units the barracks (or shipyard) of ``city`` trains, with their costs
     Parameters
     ----------
@@ -203,13 +212,13 @@ def building_units(session, city, troops):
     -------
     units : list[dict]
     """
-    return generateArmyData(getBuildingInfo(session, city, troops)[2][1])
+    return generateArmyData((await getBuildingInfo(session, city, troops))[2][1])
 
 
-def city_with_building(session, city_id, troops):
+async def city_with_building(session, city_id, troops):
     """The city, with its barracks' (or shipyard's) position in ``pos``
     Raises ValueError when it does not have one"""
-    city = getCityById(session, city_id)
+    city = await getCityById(session, city_id)
     pos = findBuildingPosition(city, TYPES["troops" if troops else "ships"])
     if pos is None:
         raise ValueError("{} has no {}".format(city["name"], TYPES["troops" if troops else "ships"]))
@@ -254,7 +263,7 @@ def trainings_for(units, rounds):
     ]
 
 
-def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
+async def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
                       trainTroops=None, replicate=None, countRepeat=None, cityTrainings=None, units=None):
     """Checks the config of a trainArmy task started from the CLI
     Parameters
@@ -292,10 +301,10 @@ def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, r
     troops = type == "troops"
     if city_id is None:
         raise ValueError("city_id is needed: one of your cities with {}".format(TYPES[type]))
-    city_id = requireOwnCity(session, city_id, "city_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
     repeat = asInt(repeat if repeat is not None else 0, "repeat", minimum=0)
-    main = city_with_building(session, city_id, troops)
-    known = building_units(session, main, troops)
+    main = await city_with_building(session, city_id, troops)
+    known = await building_units(session, main, troops)
     if not isinstance(rounds, (list, tuple)) or not rounds:
         raise ValueError('rounds must be a list like [{{"{}": 10}}], got {!r}'.format(known[0]["identifier"] if known else "phalanx", rounds))
     checked = []
@@ -315,16 +324,16 @@ def prepare_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, r
         if not isinstance(replicate_to, (list, tuple)):
             raise ValueError("replicate_to must be a list of your city ids or null, got {!r}".format(replicate_to))
         for i, other in enumerate(replicate_to):
-            other = requireOwnCity(session, other, "replicate_to[{}]".format(i))
+            other = await requireOwnCity(session, other, "replicate_to[{}]".format(i))
             # the menu's "all cities" also lists the city itself
             if other != city_id and other not in others:
-                city_with_building(session, other, troops)
+                await city_with_building(session, other, troops)
                 others.append(other)
     return {"city_id": city_id, "type": type, "rounds": checked, "repeat": repeat, "replicate_to": others or None}
 
 
 @task("trainArmy", prepare=prepare_trainArmy)
-def do_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
+async def do_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replicate_to=None, city=None, tranings=None,
                  trainTroops=None, replicate=None, countRepeat=None, cityTrainings=None, units=None):
     """Trains the rounds one after another in city_id and in each city of replicate_to, and
     all of it ``repeat`` more times. Costs and units are read from the building each time
@@ -357,23 +366,23 @@ def do_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, replic
     for done in range(passes):
         for cid in cities:
             try:
-                city_now = city_with_building(session, cid, troops)
+                city_now = await city_with_building(session, cid, troops)
             except ValueError as e:
                 problems.append(str(e))
                 continue
             session.setStatus("Training {} in {} ({}/{})".format(type, city_now["name"], done + 1, passes))
-            trainings = trainings_for(building_units(session, city_now, troops), rounds)
-            if not planTrainings(session, city_now, trainings, troops):
+            trainings = trainings_for(await building_units(session, city_now, troops), rounds)
+            if not await planTrainings(session, city_now, trainings, troops):
                 problems.append("{}: not enough resources".format(city_now["name"]))
     msg = "Trained {} in {} @{}".format(type, ", ".join(cities), getDateTime())
     if problems:
         msg = "Trained {} @{}, with problems: {}".format(type, getDateTime(), "; ".join(dict.fromkeys(problems)))
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
     session.setStatus(msg)
 
 
 @configurator
-def trainArmy(session, event, stdin_fd, predetermined_input):
+async def trainArmy(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -382,19 +391,28 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
+    train_choice = await tui_select(
+        "Train Army",
+        [
+            ("troops", "Train Troops (Barracks)"),
+            ("ships", "Train Fleet (Shipyard)"),
+        ],
+        subtitle="Do you want to train troops or ships?",
+        allow_cancel=True,
+        cancel_label="Back",
+    )
+    if train_choice is None:
+        return None
+    trainTroops = train_choice == "troops"
+    kind_label = "Troops" if trainTroops else "Fleet"
 
-    print("Do you want to train troops (1) or ships (2)?")
-    rta = read(min=1, max=2)
-    trainTroops = rta == 1
-    banner()
-
-    if trainTroops:
-        print("In what city do you want to train the troops?")
-    else:
-        print("In what city do you want to train the fleet?")
-    city = chooseCity(session)
-    banner()
+    city = await chooseCity(
+        session,
+        title=f"Train {kind_label} — Select City",
+        allow_none=True,
+    )
+    if city is None:
+        return None
 
     lookfor = "barracks" if trainTroops else "shipyard"
     for i in range(len(city["position"])):
@@ -402,36 +420,52 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
             city["pos"] = str(i)
             break
     else:
-        if trainTroops:
-            print("Barracks not built.")
-        else:
-            print("Shipyard not built.")
-        enter()
+        await tui_message(
+            f"Train {kind_label}",
+            "Barracks not built." if trainTroops else "Shipyard not built.",
+            level="warning",
+        )
         return None
 
-    data = getBuildingInfo(session, city, trainTroops)
+    data = await getBuildingInfo(session, city, trainTroops)
 
     units_info = data[2][1]
     units = generateArmyData(units_info)
 
     if not units:
-        print("No units can be trained in this city right now.")
-        enter()
+        await tui_message(
+            f"Train {kind_label}",
+            "No units can be trained in this city right now.",
+            level="warning",
+        )
         return None
-    maxSize = max([len(unit["local_name"]) for unit in units])
 
     tranings = []
+    countRepeat = 0
     while True:
         units = generateArmyData(units_info)
-        print("Train:")
-        for unit in units:
-            pad = " " * (maxSize - len(unit["local_name"]))
-            amount = read(
-                msg="{}{}:".format(pad, unit["local_name"]), min=0, empty=True
+        fields = [
+            Field(
+                key=f"unit_{idx}",
+                label=unit["local_name"],
+                kind="int",
+                default=0,
+                min_val=0,
             )
-            if amount == "":
-                amount = 0
-            unit["cantidad"] = amount
+            for idx, unit in enumerate(units)
+        ]
+        form_vals = await tui_form(
+            f"Train {kind_label} — Round {len(tranings) + 1}",
+            fields,
+            subtitle=f"City: {city['name']} — Enter quantities to train (0 to skip)",
+            submit_label="Calculate Cost",
+        )
+        if form_vals is None:
+            return None
+
+        for idx, unit in enumerate(units):
+            val = form_vals.get(f"unit_{idx}")
+            unit["cantidad"] = int(val) if val is not None else 0
 
         # calculate costs
         cost = [0] * (len(materials_names_english) + 3)
@@ -454,101 +488,149 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
                     unit["costs"]["completiontime"] * unit["cantidad"]
                 )
 
-        print("\nTotal cost:")
+        summary_lines = []
+        chosen_units = [u for u in units if u["cantidad"] > 0]
+        if chosen_units:
+            summary_lines.append("Units:")
+            for u in chosen_units:
+                summary_lines.append(
+                    f"  {u['local_name']}: {addThousandSeparator(u['cantidad'])}"
+                )
+            summary_lines.append("")
+        summary_lines.append("Total cost:")
         for i in range(len(materials_names_english)):
             if cost[i] > 0:
-                print(
-                    "{}: {}".format(
+                summary_lines.append(
+                    "  {}: {}".format(
                         materials_names_english[i], addThousandSeparator(cost[i])
                     )
                 )
         if cost[len(materials_names_english) + 0] > 0:
-            print(
-                "Citizens: {}".format(
+            summary_lines.append(
+                "  Citizens: {}".format(
                     addThousandSeparator(cost[len(materials_names_english) + 0])
                 )
             )
         if cost[len(materials_names_english) + 1] > 0:
-            print(
-                "Maintenance: {}".format(
+            summary_lines.append(
+                "  Maintenance: {}".format(
                     addThousandSeparator(cost[len(materials_names_english) + 1])
                 )
             )
         if cost[len(materials_names_english) + 2] > 0:
-            print(
-                "Duration: {}".format(
+            summary_lines.append(
+                "  Duration: {}".format(
                     daysHoursMinutes(int(cost[len(materials_names_english) + 2]))
                 )
             )
+        summary_lines.append("\nProceed with this round?")
 
-        print("\nProceed? [Y/n]")
-        rta = read(values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "n":
+        proceed = await tui_confirm(
+            f"Train {kind_label} — Round {len(tranings) + 1} Cost",
+            "\n".join(summary_lines),
+            default=True,
+        )
+        if not proceed:
             return None
 
         tranings.append(units)
 
-        if trainTroops:
-            print("\nDo you want to train more troops when you finish? [y/N]")
-        else:
-            print("\nDo you want to train more fleets when you finish? [y/N]")
-        rta = read(values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "y":
-            banner()
-            if trainTroops:
-                print("Train new troops (1) or repeat (2)?")
-            else:
-                print("Train new fleets (1) or repeat (2)?")
-            rta = read(min=1, max=2)
-            if rta == 1:
-                continue
-            else:
-                print("\nRepeat how many times?")
-                countRepeat = read(min=1, default=0)
-                break
-        else:
-            countRepeat = 0
-            break
-
-    print("Do you want to replicate the training to other cities? (y/N)")
-    replicate = read(values=["y", "Y", "n", "N", ""])
-    cityTrainings = []
-    if replicate.lower() == "y":
-        ids, cities = getIdsOfCities(session)
-
-        print("(0) Back")
-        print("(1) All the wine cities")
-        print("(2) All the marble cities")
-        print("(3) All the cristal cities")
-        print("(4) All the sulfur cities")
-        print("(5) Choose City")
-        print("(6) All City")
-
-        selected = read(min=0, max=6, digit=True)
-        if selected == 0:
+        more_action = await tui_select(
+            f"Train {kind_label} — Additional Batches",
+            [
+                ("done", "Finish configuring batches"),
+                (
+                    "add_round",
+                    "Train another batch of troops" if trainTroops else "Train another batch of ships",
+                ),
+                ("repeat", "Repeat configured batches multiple times"),
+            ],
+            subtitle="Do you want to train more when this batch finishes?",
+            allow_cancel=True,
+            cancel_label="Cancel",
+        )
+        if more_action is None:
             return None
-        elif selected in [1, 2, 3, 4]:
+        if more_action == "add_round":
+            continue
+        if more_action == "repeat":
+            repeat_val = await tui_input(
+                f"Train {kind_label} — Repeat Count",
+                "Repeat how many additional times",
+                digit=True,
+                min_val=1,
+                default=1,
+            )
+            if repeat_val is None:
+                return None
+            countRepeat = int(repeat_val)
+            break
+        countRepeat = 0
+        break
+
+    replicate = await tui_confirm(
+        f"Train {kind_label} — Replicate",
+        "Do you want to replicate this training to other cities?",
+        default=False,
+    )
+    if replicate is None:
+        return None
+
+    cityTrainings = []
+    if replicate:
+        ids, cities = await getIdsOfCities(session)
+        selected = await tui_select(
+            f"Train {kind_label} — Replicate Mode",
+            [
+                (1, "All wine cities"),
+                (2, "All marble cities"),
+                (3, "All crystal cities"),
+                (4, "All sulfur cities"),
+                (5, "Select specific cities"),
+                (6, "All cities"),
+            ],
+            subtitle="Choose which cities should replicate this training",
+            allow_cancel=True,
+            cancel_label="Cancel",
+        )
+        if selected is None:
+            return None
+        if selected in (1, 2, 3, 4):
             cityTrainings = filterCitiesByResource(
                 cities, resourceMapping[selected], cityTrainings
             )
         elif selected == 5:
-            loop_city = []
-            while True:
-                loop_city = chooseCity(session)
-                if loop_city["id"] in cityTrainings:
-                    print("\nYou have already selected this city!")
+            other_choices = []
+            for cid in ids:
+                if str(cid) == str(city["id"]):
                     continue
-                cityTrainings.append(loop_city["id"])
-                print("\nDo you want to add another city? [y/N]")
-                rta = read(values=["y", "Y", "n", "N", ""])
-                if rta.lower() == "y":
-                    continue
+                cname = decodeUnicodeEscape(cities[cid]["name"])
+                tg = str(cities[cid].get("tradegood", ""))
+                if tg.isdigit() and 0 <= int(tg) < len(materials_names):
+                    lbl = f"{cname} ({materials_names[int(tg)]})"
                 else:
-                    break
+                    lbl = cname
+                other_choices.append((str(cid), lbl, False))
+            if not other_choices:
+                await tui_message(
+                    f"Train {kind_label}",
+                    "No other cities available to replicate to.",
+                    level="warning",
+                )
+            else:
+                picked = await tui_multi_select(
+                    f"Train {kind_label} — Select Cities",
+                    other_choices,
+                    subtitle="Select cities where this training will be replicated",
+                    allow_cancel=True,
+                    require_one=False,
+                    confirm_label="Confirm",
+                )
+                if picked is None:
+                    return None
+                cityTrainings = list(picked)
         elif selected == 6:
-            ids, cities = getIdsOfCities(session)
-            for cityId in ids:
-                cityTrainings.append(cityId)
+            cityTrainings = list(ids)
 
     # calculate if the city has enough resources
     resourcesAvailable = city["availableResources"].copy()
@@ -572,41 +654,71 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
     not_enough = [elem for elem in resourcesAvailable if elem < 0] != []
 
     if not_enough:
-        print("\nThere are not enough resources:")
+        short_lines = ["There are not enough resources in {}:".format(city["name"])]
         for i in range(len(materials_names_english)):
             if resourcesAvailable[i] < 0:
-                print(
-                    "{}:{}".format(
+                short_lines.append(
+                    "  {}: {}".format(
                         materials_names[i],
                         addThousandSeparator(resourcesAvailable[i] * -1),
                     )
                 )
 
         if resourcesAvailable[len(materials_names_english)] < 0:
-            print(
-                "Citizens:{}".format(
+            short_lines.append(
+                "  Citizens: {}".format(
                     addThousandSeparator(
                         resourcesAvailable[len(materials_names_english)] * -1
                     )
                 )
             )
+        short_lines.append("\nProceed anyway?")
 
-        print("\nProceed anyway? [Y/n]")
-        rta = read(values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "n":
+        proceed_anyway = await tui_confirm(
+            f"Train {kind_label} — Insufficient Resources",
+            "\n".join(short_lines),
+            default=True,
+        )
+        if not proceed_anyway:
             return None
-
-    if trainTroops:
-        print("\nThe selected troops will be trained.")
-    else:
-        print("\nThe selected fleet will be trained.")
-    enter()
 
     rounds = rounds_from_saved(tranings)
     if not rounds:
-        print("\nNo units selected.")
-        enter()
+        await tui_message(
+            f"Train {kind_label}",
+            "No units selected.",
+            level="warning",
+        )
         return None
+
+    # Filter replicate_to to cities that actually have the required building
+    # (barracks for troops, shipyard for ships), matching do_trainArmy's skip
+    # semantics so "Replicate -> All cities" never fails prepare_trainArmy.
+    replicate_to = []
+    skipped_msgs = []
+    for cid in dict.fromkeys(str(c) for c in cityTrainings):
+        if cid == str(city["id"]):
+            continue
+        try:
+            await city_with_building(session, cid, trainTroops)
+            replicate_to.append(cid)
+        except ValueError as e:
+            skipped_msgs.append("Skipping {}: {}".format(cid, e))
+
+    done_lines = [
+        "The selected troops will be trained."
+        if trainTroops
+        else "The selected fleet will be trained."
+    ]
+    if skipped_msgs:
+        done_lines.append("")
+        done_lines.extend(skipped_msgs)
+
+    await tui_message(
+        f"Train {kind_label}",
+        "\n".join(done_lines),
+        level="success",
+    )
 
     # the task reads the units and their costs from the building: the config keeps the
     # amounts the user chose
@@ -616,14 +728,14 @@ def trainArmy(session, event, stdin_fd, predetermined_input):
         "type": "troops" if trainTroops else "ships",
         "rounds": rounds,
         "repeat": countRepeat,
-        "replicate_to": [str(c) for c in cityTrainings if str(c) != str(city["id"])] or None,
+        "replicate_to": replicate_to or None,
     }
 
 
 def filterCitiesByResource(cities, resource_id, cityTrainings):
     for cityId, cityData in cities.items():
-        if str(cityData["tradegood"]) == str(resource_id):
-            cityTrainings.append(cityData["id"])
+        if str(cityData.get("tradegood")) == str(resource_id):
+            cityTrainings.append(cityData.get("id", cityId))
     return cityTrainings
 
 

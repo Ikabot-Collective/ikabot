@@ -8,10 +8,10 @@ import traceback
 import re
 
 from ikabot.config import *
-from ikabot.helpers.botComm import *
-from ikabot.helpers.gui import bcolors, enter
+from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
 from ikabot.helpers.signals import setInfoSignal
+from ikabot.helpers.tui import tui_confirm, tui_message, tui_multi_select
 from ikabot.helpers.varios import getDateTime, timeStringToSec, wait
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asBool, requireOwnCity
@@ -33,105 +33,105 @@ def is_collectable(row):
     return "textLineThrough" not in row and progress_left == progress_right
 
 
-def collect_resource_favour(session, table, wine_city, earliest_wakeup_time):
+async def collect_resource_favour(session, table, wine_city, earliest_wakeup_time):
     # literally just collect the first two tasks if they're done
     passive1 = table[0]
     passive2 = table[1]
 
     if is_collectable(passive1):
         taskId = re.search(r'taskId=([\S\s]*?)\\"', passive1).group(1)
-        session.post(
+        await session.post(
             f"action=CollectDailyTasksFavor&taskId={taskId}&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
         )
-        wait(1)
+        await wait(1)
 
     if is_collectable(passive2):
         taskId = re.search(r'taskId=([\S\s]*?)\\"', passive2).group(1)
-        session.post(
+        await session.post(
             f"action=CollectDailyTasksFavor&taskId={taskId}&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
         )
-        wait(1)
+        await wait(1)
     
     return earliest_wakeup_time
 
 
-def look(session, table, wine_city, earliest_wakeup_time):
+async def look(session, table, wine_city, earliest_wakeup_time):
     # collect if collectable, otherwise look at specified view then collect
     for r in table:
         if "textLineThrough" in r:  # already collected
             continue
         if "task_amount_28" in r:  # visit shop
             if is_collectable(r):
-                session.post(
+                await session.post(
                     f"action=CollectDailyTasksFavor&taskId=28&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
+                await wait(1)
             else:
-                session.post(
+                await session.post(
                     f"view=premium&linkType=2&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
-                session.post(
+                await wait(1)
+                await session.post(
                     f"action=CollectDailyTasksFavor&taskId=28&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
+                await wait(1)
 
         if "task_amount_27" in r:  # open inventory
             if is_collectable(r):
-                session.post(
+                await session.post(
                     f"action=CollectDailyTasksFavor&taskId=27&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
+                await wait(1)
             else:
-                session.post(
+                await session.post(
                     f"view=inventory&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
-                session.post(
+                await wait(1)
+                await session.post(
                     f"action=CollectDailyTasksFavor&taskId=27&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
+                await wait(1)
 
         if "task_amount_26" in r:  # look at highscore
             if is_collectable(r):
-                session.post(
+                await session.post(
                     f"action=CollectDailyTasksFavor&taskId=26&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
+                await wait(1)
             else:
-                session.post(
+                await session.post(
                     f"view=highscore&showMe=1&backgroundView=city&currentCityId={wine_city}&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
-                session.post(
+                await wait(1)
+                await session.post(
                     f"action=CollectDailyTasksFavor&taskId=26&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
+                await wait(1)
     
     return earliest_wakeup_time
 
 
-def capture_runs(session, table, wine_city, earliest_wakeup_time):
+async def capture_runs(session, table, wine_city, earliest_wakeup_time):
     # divide number of point by 115, take top integer, invoke autopirate for that many runs, collect bonus
     return earliest_wakeup_time
 
 
-def donate_wood(session, table, wine_city, earliest_wakeup_time):
+async def donate_wood(session, table, wine_city, earliest_wakeup_time):
     # find city with most wood and donate number of it to lux resource or wood production (randomly chosen), collect bonus
     return earliest_wakeup_time
 
 
-def stay_online_30_mins(session, table, wine_city, earliest_wakeup_time):
+async def stay_online_30_mins(session, table, wine_city, earliest_wakeup_time):
     # collect if possible, otherwise earliest wake time is 31 mins from now, then it will be collected in the next pass
     for r in table:
         if "textLineThrough" in r:  # already collected
             continue
         if "task_amount_23" in r:  # stay online for 30 mins
             if is_collectable(r):
-                session.post(
+                await session.post(
                     f"action=CollectDailyTasksFavor&taskId=23&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
                 )
-                wait(1)
+                await wait(1)
             else:
                 earliest_wakeup_time = (
                     31 * 60 if 31 * 60 < earliest_wakeup_time else earliest_wakeup_time
@@ -139,15 +139,15 @@ def stay_online_30_mins(session, table, wine_city, earliest_wakeup_time):
     return earliest_wakeup_time
 
 
-def complete_tasks(session, table, wine_city, earliest_wakeup_time):
+async def complete_tasks(session, table, wine_city, earliest_wakeup_time):
     # collect any still collectable tasks, this one should always run last
     for row in table:
         if is_collectable(row):
             taskId = re.search(r'taskId=([\S\s]*?)\\"', row).group(1)
-            session.post(
+            await session.post(
                 f"action=CollectDailyTasksFavor&taskId={taskId}&ajax=1&backgroundView=city&currentCityId={wine_city}&templateView=dailyTasks&actionRequest={actionRequest}&ajax=1"
             )
-            wait(1)
+            await wait(1)
     return earliest_wakeup_time
 
 
@@ -181,11 +181,11 @@ def cinema_seconds_left(html, feature, remaining_time_str):
     return timeStringToSec(remaining_time_str)
 
 
-def prepare_loginDaily(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=None, collect_ambrosia=False):
+async def prepare_loginDaily(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=None, collect_ambrosia=False):
     """Checks the config of a loginDaily task started from the CLI
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     wine_city : int or str
         id of the city that gets the daily login bonus wine and where the favour tasks are done
     wood_city : int or str
@@ -201,10 +201,10 @@ def prepare_loginDaily(session, wine_city, wood_city=None, luxury_city=None, fav
     config : dict
     """
 
-    def city_id(value, name):
+    async def city_id(value, name):
         if isinstance(value, dict):  # a city saved by an older version of the menu
             value = value.get("id")
-        return requireOwnCity(session, value, name)
+        return await requireOwnCity(session, value, name)
 
     if favour_tasks is None:
         favour_tasks = []
@@ -230,20 +230,20 @@ def prepare_loginDaily(session, wine_city, wood_city=None, luxury_city=None, fav
         tasks.append("complete")
 
     return {
-        "wine_city": city_id(wine_city, "wine_city"),
-        "wood_city": None if wood_city is None else city_id(wood_city, "wood_city"),
-        "luxury_city": None if luxury_city is None else city_id(luxury_city, "luxury_city"),
+        "wine_city": await city_id(wine_city, "wine_city"),
+        "wood_city": None if wood_city is None else await city_id(wood_city, "wood_city"),
+        "luxury_city": None if luxury_city is None else await city_id(luxury_city, "luxury_city"),
         "favour_tasks": tasks,
         "collect_ambrosia": asBool(collect_ambrosia, "collect_ambrosia"),
     }
 
 
 @task("loginDaily", prepare=prepare_loginDaily)
-def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=None, collect_ambrosia=False):
+async def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=None, collect_ambrosia=False):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     wine_city : str
         city id
     wood_city : str
@@ -262,15 +262,15 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
     
     while True:
         try:
-            (ids, cities) = getIdsOfCities(session)
+            (ids, cities) = await getIdsOfCities(session)
             # never sleep a full day, so the daily bonus streak is not lost
             earliest_wakeup_time = 12 * 60 * 60
             # collect daily bonus wine
-            html = session.post(city_url + str(wine_city))
+            html = await session.post(city_url + str(wine_city))
             url = "action=AvatarAction&function=giveDailyActivityBonus&dailyActivityBonusCitySelect={0}&startPageShown=1&detectedDevice=1&autoLogin=on&cityId={0}&activeTab=multiTab2&backgroundView=city&currentCityId={0}&actionRequest={1}&ajax=1".format(
                 wine_city, actionRequest
             )
-            session.post(url)
+            await session.post(url)
 
             def get_remaining_time_cinetheatre(features):
                 ewt = 999999999
@@ -291,8 +291,8 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
 
             # collect wood cultural bonus
             if wood_city:
-                html = session.post(city_url + str(wood_city))
-                html = session.post(
+                html = await session.post(city_url + str(wood_city))
+                html = await session.post(
                     f"view=cinema&visit=1&currentCityId={wood_city}&backgroundView=city&actionRequest={actionRequest}&ajax=1"
                 )
                 features = (
@@ -311,21 +311,21 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
                     )
                     assert videoId, "Could not find a match for videoId in html"
                     videoId = videoId.group(1)
-                    session.post(
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=requestBonus&bonusId=51&videoId={str(videoId)}&backgroundView=city&currentCityId={wood_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
                     session.setStatus("Waiting 55s to watch video for wood bonus")
-                    wait(55)
-                    session.post(
+                    await wait(55)
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=watchVideo&videoId={str(videoId)}&backgroundView=city&currentCityId={wood_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
 
-            wait(1)
+            await wait(1)
 
             # collect luxury good cultural bonus
             if luxury_city:
-                html = session.post(city_url + str(luxury_city))
-                html = session.post(
+                html = await session.post(city_url + str(luxury_city))
+                html = await session.post(
                     f"view=cinema&visit=1&currentCityId={luxury_city}&backgroundView=city&actionRequest={actionRequest}&ajax=1"
                 )
                 features = (
@@ -344,16 +344,16 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
                     )
                     assert videoId, "Could not find a match for videoId in html"
                     videoId = videoId.group(1)
-                    session.post(
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=requestBonus&bonusId=52&videoId={str(videoId)}&backgroundView=city&currentCityId={luxury_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
                     session.setStatus("Waiting 55s to watch video for luxury good bonus")
-                    wait(55)
-                    session.post(
+                    await wait(55)
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=watchVideo&videoId={str(videoId)}&backgroundView=city&currentCityId={luxury_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
 
-            wait(1)
+            await wait(1)
 
             # collect favour cultural bonus
             favour_cinetheater_city = None
@@ -362,8 +362,8 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
             if luxury_city:
                 favour_cinetheater_city = luxury_city
             if favour_cinetheater_city:
-                html = session.post(city_url + str(favour_cinetheater_city))
-                html = session.post(
+                html = await session.post(city_url + str(favour_cinetheater_city))
+                html = await session.post(
                     f"view=cinema&visit=1&currentCityId={favour_cinetheater_city}&backgroundView=city&actionRequest={actionRequest}&ajax=1"
                 )
                 features = (
@@ -382,21 +382,21 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
                     )
                     assert videoId, "Could not find a match for videoId in html"
                     videoId = videoId.group(1)
-                    session.post(
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=requestBonus&bonusId=53&videoId={str(videoId)}&backgroundView=city&currentCityId={favour_cinetheater_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
                     session.setStatus(
                         "Waiting 55s to watch video for favour cultural bonus"
                     )
-                    wait(55)
-                    session.post(
+                    await wait(55)
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=watchVideo&videoId={str(videoId)}&backgroundView=city&currentCityId={favour_cinetheater_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
 
             # collect Imaginación divina ambrosia video bonus
             if collect_ambrosia:
-                html = session.post(city_url + str(wine_city))
-                html = session.post(
+                html = await session.post(city_url + str(wine_city))
+                html = await session.post(
                     f"view=cinema&visit=1&currentCityId={wine_city}&backgroundView=city&actionRequest={actionRequest}&ajax=1"
                 )
                 features = (
@@ -419,22 +419,22 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
                     )
                     assert videoId, "Could not find a match for videoId in ambrosia html"
                     videoId = videoId.group(1)
-                    session.post(
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=requestBonus&bonusId=54&videoId={str(videoId)}&backgroundView=city&currentCityId={wine_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
                     session.setStatus("Waiting 55s to watch video for ambrosia bonus")
-                    wait(55)
-                    session.post(
+                    await wait(55)
+                    await session.post(
                         f"view=noViewChange&action=AdVideoRewardAction&function=watchVideo&videoId={str(videoId)}&backgroundView=city&currentCityId={wine_city}&templateView=cinema&actionRequest={actionRequest}&ajax=1"
                     )
 
             # get waiting times for all three cinetheatre features.
 
-            wait(1)
+            await wait(1)
 
             if wood_city or luxury_city or favour_cinetheater_city:
-                html = session.post(city_url + str(wine_city))
-                html = session.post(
+                html = await session.post(city_url + str(wine_city))
+                html = await session.post(
                     f"view=cinema&visit=1&currentCityId={wine_city}&backgroundView=city&actionRequest={actionRequest}&ajax=1"
                 )
                 features = (
@@ -447,14 +447,14 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
                     else earliest_wakeup_time
                 )
 
-            wait(1)
+            await wait(1)
 
             # do favour tasks in wine city
             for task_name in favour_tasks:
                 if task_name not in TASK_FUNCTIONS:
                     continue
-                html = session.post(city_url + str(wine_city))
-                html = session.post(
+                html = await session.post(city_url + str(wine_city))
+                html = await session.post(
                     f"view=dailyTasks&backgroundView=city&currentCityId={wine_city}&actionRequest={actionRequest}&ajax=1"
                 )
                 # check if favour is full
@@ -464,7 +464,7 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
                 if int(current_match.group(1)) >= int(limit_match.group(1)):
                     # send notification we are full on favour
                     if not message_sent:
-                        sendToBot(session, "Favour was not collected as you are full on it")
+                        await sendToBot(session, "Favour was not collected as you are full on it")
                         message_sent = (
                             True  # we don't want to spam the message, only once is enough
                         )
@@ -475,7 +475,7 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
                     for row in re.findall(r"<tr([\S\s]*?)tr>", html)
                     if "task_row_" in row
                 ]
-                earliest_wakeup_time = TASK_FUNCTIONS[task_name](session, rows, wine_city, earliest_wakeup_time)
+                earliest_wakeup_time = await TASK_FUNCTIONS[task_name](session, rows, wine_city, earliest_wakeup_time)
                 match = re.search(
                     r'"dailyTasksCountdown":{"countdown":{"enddate":(\d+),"currentdate":(\d+),"timeout_ajax',
                     html,
@@ -493,15 +493,15 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
 
             # find capital and get ambro bonus from fountain if it's active
             for id in ids:
-                html = session.post(city_url + str(id))
+                html = await session.post(city_url + str(id))
                 if 'class="fountain' in html:  # is capital
                     if 'class="fountain_active' in html:  # foutain is active
                         url = "action=AmbrosiaFountainActions&function=collect&backgroundView=city&currentCityId={0}&templateView=ambrosiaFountain&actionRequest={1}&ajax=1".format(
                             id, actionRequest
                         )
-                        session.post(url)
+                        await session.post(url)
                     break
-                wait(1)
+                await wait(1)
             earliest_wakeup_time = abs(
                 earliest_wakeup_time
             )  # safety net, a negative wait would make the loop run without pause
@@ -509,90 +509,114 @@ def do_it(session, wine_city, wood_city=None, luxury_city=None, favour_tasks=Non
             session.setStatus(
                 f"Last activity @{getDateTime()}, next activity @{getDateTime(time.time()+earliest_wakeup_time)}"
             )
-            wait(earliest_wakeup_time, 20)
+            await wait(earliest_wakeup_time, 20)
         except Exception as e:
+            if type(e).__name__ == "SessionExpiredError":
+                raise
             msg = "Error in:\n{}\nCause:\n{}".format(info, traceback.format_exc())
             if msg != last_error_msg:  # don't resend the same error on every retry
-                sendToBot(session, msg)
+                await sendToBot(session, msg)
                 last_error_msg = msg
             session.setStatus(f"Error @{getDateTime()}, retrying every 20 min (see the bot message)")
-            wait(20 * 60, 20) # wait 20 minutes before retrying if there's an error
+            await wait(20 * 60, 20)  # wait 20 minutes before retrying if there's an error
 
 
 @configurator
-def loginDaily(session, event, stdin_fd, predetermined_input):
+async def loginDaily(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     event : multiprocessing.Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
-    banner()
-    wine_city = None
     wood_city = None
     luxury_city = None
     favour_tasks = []
     collect_ambrosia = False
 
-    print("Choose the city where the daily login bonus wine will be sent:")
-    wine_city = chooseCity(session)
-    print("Do you want to automatically activate the cinetheatre bonus? (Y|N)")
-    choice = read(values=["y", "Y", "n", "N"])
-    if choice in ["y", "Y"]:
+    try:
+        wine_city = await chooseCity(
+            session,
+            title="Login Daily — Daily Bonus Wine City",
+            allow_none=True,
+        )
+        if wine_city is None:
+            return None
 
-        # choose city for wood
-        print("Choose the city where the wood bonus will be activated:")
-        wood_city = chooseCity(session)
-
-        # choose city for luxury resource
-        print("Choose the city where the luxury resource bonus will be activated:")
-        luxury_city = chooseCity(session)
-    print("Do you want to automatically collect the 'Divine Imagination' ambrosia bonus? (Y|N)")
-    choice = read(values=["y", "Y", "n", "N"])
-    if choice in ["y", "Y"]:
-        collect_ambrosia = True
-    print("Do you want to collect the favour automatically? (Y|N)")
-    choice = read(values=["y", "Y", "n", "N"])
-    if choice in ["y", "Y"]:
-        favour_tasks = list(TASK_FUNCTIONS.keys())
-
-        def modify_tasks():
-            banner()
-            print(
-                "Choose which daily tasks will be done/collected by Ikabot automatically."
+        use_cinetheatre = await tui_confirm(
+            "Login Daily",
+            "Do you want to automatically activate the cinetheatre bonus?",
+            default=False,
+        )
+        if use_cinetheatre is None:
+            return None
+        if use_cinetheatre:
+            wood_city = await chooseCity(
+                session,
+                title="Login Daily — Cinetheatre Wood Bonus City",
+                allow_none=True,
             )
-            print(
-                f"Tasks in {bcolors.BLUE}blue{bcolors.ENDC} WILL be done automatically, tasks in {bcolors.STONE}grey{bcolors.ENDC} WILL NOT be done."
-            )
-            print("Press [ENTER] or type in [Y] to confirm selection")
-            for i, task_name in enumerate(TASK_FUNCTIONS.keys()):
-                if task_name in favour_tasks:
-                    print(i + 1, ") ", bcolors.BLUE, TASK_NAMES[task_name], bcolors.ENDC)
-                else:
-                    print(i + 1, ") ", bcolors.STONE, TASK_NAMES[task_name], bcolors.ENDC)
-            choice = read(
-                min=1,
-                max=len(TASK_FUNCTIONS),
-                empty=True,
-                digit=True,
-                additionalValues=["y", "Y"],
-            )
-            if not choice or str(choice).lower() == "y":
-                return
-            choice = int(choice) - 1
-            task_key = list(TASK_FUNCTIONS.keys())[choice]
-            if task_key in favour_tasks:
-                favour_tasks.remove(task_key)
-            else:
-                favour_tasks.append(task_key)
-            return modify_tasks()
+            if wood_city is None:
+                return None
 
-        modify_tasks()
+            luxury_city = await chooseCity(
+                session,
+                title="Login Daily — Cinetheatre Luxury Resource Bonus City",
+                allow_none=True,
+            )
+            if luxury_city is None:
+                return None
 
-    print("I will do the thing.")
-    enter()
+        collect_ambrosia = await tui_confirm(
+            "Login Daily",
+            "Do you want to automatically collect the 'Divine Imagination' ambrosia bonus?",
+            default=False,
+        )
+        if collect_ambrosia is None:
+            return None
+
+        collect_favour = await tui_confirm(
+            "Login Daily",
+            "Do you want to collect the favour automatically?",
+            default=True,
+        )
+        if collect_favour is None:
+            return None
+        if collect_favour:
+            task_choices = [
+                (key, TASK_NAMES[key], True) for key in TASK_FUNCTIONS.keys()
+            ]
+            selected_tasks = await tui_multi_select(
+                "Login Daily — Favour Tasks",
+                task_choices,
+                subtitle="Choose which daily tasks will be done/collected by Ikabot automatically.",
+                allow_cancel=True,
+                require_one=False,
+                confirm_label="Confirm",
+            )
+            if selected_tasks is None:
+                return None
+            favour_tasks = list(selected_tasks)
+            if "complete" in favour_tasks:
+                favour_tasks.remove("complete")
+                favour_tasks.append("complete")
+
+        summary_lines = [
+            f"Daily bonus wine city: {wine_city.get('name', wine_city['id'])}",
+            f"Cinetheatre wood city: {wood_city.get('name', wood_city['id']) if wood_city else 'Disabled'}",
+            f"Cinetheatre luxury city: {luxury_city.get('name', luxury_city['id']) if luxury_city else 'Disabled'}",
+            f"Divine Imagination ambrosia: {'Enabled' if collect_ambrosia else 'Disabled'}",
+            f"Favour tasks: {', '.join(TASK_NAMES[k] for k in favour_tasks) if favour_tasks else 'Disabled'}",
+        ]
+        await tui_message(
+            "Login Daily",
+            "Daily login automation configured:\n\n" + "\n".join(summary_lines),
+            level="success",
+        )
+    except KeyboardInterrupt:
+        return None
 
     return {
         "session": session,
