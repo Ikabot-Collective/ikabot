@@ -9,10 +9,19 @@ import traceback
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities, ignoreCities
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_input,
+    tui_message,
+    tui_select,
+    tui_view,
+)
 from ikabot.helpers.varios import *
 
 SATISFACTION_BUFFER = 5
@@ -341,7 +350,13 @@ class TavernManager:
 
         return results
 
-    async def set_tavern_simple(self, city, percentage):
+    async def set_tavern_simple(self, city, percentage, report_lines=None):
+        def _emit(line):
+            if report_lines is not None:
+                report_lines.append(line)
+            else:
+                print(line)
+
         city_id = city['id']
 
         html = await self.session.get(city_url + str(city_id))
@@ -353,12 +368,12 @@ class TavernManager:
         )
 
         if not tavern:
-            print(f"  {city['name']}: No tavern")
+            _emit(f"  {city['name']}: No tavern")
             return False
 
         tavern_data = await self._get_tavern_data(city, tavern, force_refresh=True)
         if not tavern_data or not tavern_data['action_code']:
-            print(f"  {city['name']}: Could not load tavern data")
+            _emit(f"  {city['name']}: Could not load tavern data")
             return False
 
         consumption_values = tavern_data['consumption_values']
@@ -374,15 +389,15 @@ class TavernManager:
         new_wine = self._wine_at_level(consumption_values, target_level)
         
         if target_level == current_level:
-            print(f"  {city['name']}: already at L{current_level}({current_wine}/h)")
+            _emit(f"  {city['name']}: already at L{current_level}({current_wine}/h)")
             return True
             
         await self._apply_level(city, tavern, target_level, tavern_data)
-        print(f"  {city['name']}: L{current_level}({current_wine}/h) → L{target_level}({new_wine}/h) ({percentage}%)")
+        _emit(f"  {city['name']}: L{current_level}({current_wine}/h) → L{target_level}({new_wine}/h) ({percentage}%)")
         return True
 
 
-def _print_results_table(results):
+def _format_results_table(results):
     col_city = max((len(r['name']) for r in results), default=8)
     col_city = max(col_city, 8)
 
@@ -397,25 +412,24 @@ def _print_results_table(results):
     header = f"{'City':<{col_city}}  {'Status':<7}  {'Pop':<11}  {'Sat':>5}  Note"
     divider = "─" * (col_city + 7 + 11 + 5 + 4 * 4 + 30)
 
-    print()
-    print(header)
-    print(divider)
-
+    lines = [header, divider]
     for r in results:
         color = status_colors.get(r['status'], '')
         status_str = f"{color}{r['status']:<7}{bcolors.ENDC}" if color else f"{r['status']:<7}"
-        print(f"{r['name']:<{col_city}}  {status_str}  {r['pop']:<11}  {r['satisfaction']:>5}  {r['note']}")
+        lines.append(
+            f"{r['name']:<{col_city}}  {status_str}  {r['pop']:<11}  {r['satisfaction']:>5}  {r['note']}"
+        )
 
-    print(divider)
+    lines.append(divider)
     changed = sum(1 for r in results if r['status'] == 'CHANGED')
     ok      = sum(1 for r in results if r['status'] == 'OK')
     warned  = sum(1 for r in results if r['status'] in ('WARN', 'ERROR', 'SKIP'))
-    print(
+    lines.append(
         f"{bcolors.GREEN}{changed} changed{bcolors.ENDC}  "
         f"{ok} ok  "
         f"{bcolors.WARNING}{warned} skipped/warned{bcolors.ENDC}"
     )
-    print()
+    return "\n".join(lines)
 
 
 from ikabot.helpers.decorators import configurator, task
@@ -512,168 +526,174 @@ async def tavernManager(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-
-    print("=" * 60)
-    print("ADVANCED TAVERN WINE CONSUMPTION MANAGER")
-    print("=" * 60)
-    print()
-    print("Select operation mode:")
-    print()
-    print("1. Set tavern level (single city or all cities)")
-    print("2. Equilibrium mode (optimize wine usage)")
-    print()
-    print("(') Back to main menu")
-
-    mode = read(msg="Select mode (1 or 2): ", min=1, max=2, digit=True, additionalValues=["'"])
-
-    if mode == "'":
+    mode = await tui_select(
+        "Tavern Wine Consumption Manager",
+        [
+            ("set", "Set tavern level (single city or all cities)"),
+            (
+                "equilibrium",
+                f"Equilibrium mode (optimize wine, keep satisfaction >= +{SATISFACTION_BUFFER})",
+            ),
+        ],
+        subtitle="Select operation mode",
+        allow_cancel=True,
+        cancel_label="Back",
+    )
+    if mode is None:
         return None
 
-    print()
-
-    if mode == 1:
+    if mode == "set":
         await _run_set_mode(session)
         return None
-    else:
-        return await _run_equilibrium_mode(session)
+    return await _run_equilibrium_mode(session)
 
 
 async def _run_set_mode(session):
-    print("=" * 60)
-    print("SET TAVERN LEVELS")
-    print("=" * 60)
-    print()
-
-    print("Which cities?")
-    print("1. Single city")
-    print("2. All cities")
-    print()
-    print("(') Back to main menu")
-    city_choice = read(msg="Select (1 or 2): ", min=1, max=2, digit=True, additionalValues=["'"])
-
-    if city_choice == "'":
+    city_choice = await tui_select(
+        "Set Tavern Levels — Target Cities",
+        [
+            ("single", "Single city"),
+            ("all", "All cities"),
+        ],
+        allow_cancel=True,
+        cancel_label="Back",
+    )
+    if city_choice is None:
         return
 
-    print()
-
-    if city_choice == 1:
-        cities_to_process = [await chooseCity(session)]
+    if city_choice == "single":
+        city = await chooseCity(
+            session,
+            title="Set Tavern Level — Select City",
+            allow_none=True,
+        )
+        if city is None:
+            return
+        cities_to_process = [city]
     else:
         cities_ids, cities = await getIdsOfCities(session)
         cities_to_process = [cities[cid] for cid in cities_ids]
 
-    print("Enter the consumption percentage (0-100%):")
-    print("e.g., 100 for maximum, 0 for none, 50 for half.")
-    percentage = read(msg="Percentage: ", min=0, max=100, digit=True, default=100)
-    
-    print()
-    print(f"Will set {len(cities_to_process)} cities to {percentage}% consumption")
-    print()
-    print("Proceed? [Y/n]")
-    confirm = read(values=["y", "Y", "n", "N", ""])
-    if confirm.lower() == "n":
-        print("Cancelled.")
-        print()
-        enter()
+    percentage = await tui_input(
+        "Set Tavern Levels — Consumption Percentage",
+        "Consumption percentage (0-100%)",
+        subtitle="100 = maximum, 50 = half, 0 = none",
+        default=100,
+        digit=True,
+        min_val=0,
+        max_val=100,
+    )
+    if percentage is None:
         return
 
-    print()
-    print("Processing cities...")
-    print()
+    proceed = await tui_confirm(
+        "Set Tavern Levels — Confirm",
+        f"Set {len(cities_to_process)} city/cities to {percentage}% wine consumption?",
+        default=True,
+    )
+    if not proceed:
+        return
 
     mgr = TavernManager(session)
-    
+    report_lines = []
     success_count = 0
     for city in cities_to_process:
-        if await mgr.set_tavern_simple(city, percentage):
+        if await mgr.set_tavern_simple(city, percentage, report_lines=report_lines):
             success_count += 1
 
-    print()
-    print(f"{bcolors.GREEN}✓ Complete!{bcolors.ENDC}")
-    print(f"Successfully updated {success_count}/{len(cities_to_process)} cities")
-    print()
-    enter()
+    body = "\n".join(report_lines)
+    if body:
+        body += "\n\n"
+    body += f"Successfully updated {success_count}/{len(cities_to_process)} cities."
+    await tui_message(
+        "Tavern Levels Updated",
+        body,
+        level="success" if success_count == len(cities_to_process) else "warning",
+    )
 
 
 async def _run_equilibrium_mode(session):
-    print("=" * 60)
-    print("EQUILIBRIUM MODE")
-    print("=" * 60)
-    print()
-    print("This mode optimizes wine consumption when population is maxed.")
-    print(f"It maintains satisfaction above +{SATISFACTION_BUFFER}.")
-    print()
-
-    print("Telegram notifications:")
-    print("1. Notify on every change")
-    print("2. Notify only on errors")
-    print("3. No notifications")
-    print()
-    print("(') Back to main menu")
-    notification_mode = read(msg="Select (1-3): ", min=1, max=3, digit=True, additionalValues=["'"])
-
-    if notification_mode == "'":
+    form_data = await tui_form(
+        "Tavern Equilibrium Mode",
+        [
+            Field(
+                "notification_mode",
+                "Notifications",
+                kind="select",
+                default=2,
+                choices=[
+                    (1, "Notify on every change"),
+                    (2, "Notify only on errors"),
+                    (3, "No notifications"),
+                ],
+            ),
+            Field(
+                "city_scope",
+                "Cities",
+                kind="select",
+                default="all",
+                choices=[
+                    ("specific", "Select specific cities"),
+                    ("all", "All cities"),
+                ],
+            ),
+            Field(
+                "run_hours",
+                "Check interval (hours)",
+                kind="int",
+                default=0,
+                required=True,
+                min_val=0,
+                max_val=24,
+                help_text="0 = run once now and exit; 1-24 = run continuously every X hours",
+            ),
+        ],
+        subtitle=(
+            "Optimizes wine consumption when population is maxed "
+            f"(maintains satisfaction >= +{SATISFACTION_BUFFER})"
+        ),
+        submit_label="Continue",
+    )
+    if form_data is None:
         return None
 
-    print()
+    notification_mode = int(form_data["notification_mode"])
+    all_cities = form_data["city_scope"] != "specific"
+    run_hours = int(form_data["run_hours"])
 
-    print("Which cities?")
-    print("1. Select specific cities")
-    print("2. All cities")
-    print()
-    print("(') Back to main menu")
-    city_choice = read(msg="Select (1 or 2): ", min=1, max=2, digit=True, additionalValues=["'"])
-
-    if city_choice == "'":
-        return None
-
-    print()
-
-    all_cities = city_choice != 1
-    if city_choice == 1:
-        cities_ids, cities = await ignoreCities(session, msg="Select cities:")
+    if not all_cities:
+        res = await ignoreCities(
+            session,
+            msg="Toggle cities to IGNORE; remaining cities will be managed.",
+            title="Tavern Equilibrium — Select Cities",
+            allow_none=True,
+        )
+        if res is None:
+            return None
+        cities_ids, cities = res
         if not cities_ids:
-            print("No cities selected.")
-            enter()
+            await tui_message("Tavern Equilibrium", "No cities selected.", level="warning")
             return None
     else:
         cities_ids, cities = await getIdsOfCities(session)
 
-    print("Run mode:")
-    print("0. Run once and exit")
-    print("1-24. Run continuously, checking every X hours")
-    print()
-    print("(') Back to main menu")
-    run_hours = read(
-        msg="Enter hours (0 for once, 1-24 for continuous): ",
-        min=0, max=24, digit=True, additionalValues=["'"]
-    )
-
-    if run_hours == "'":
-        return None
-
-    print()
-
     mgr = TavernManager(session, notification_mode)
-
-    async def run_check():
-        results = await mgr.process_equilibrium(cities_ids, cities)
-        _print_results_table(results)
-        return results
+    results = await mgr.process_equilibrium(cities_ids, cities)
+    table_text = _format_results_table(results)
 
     if run_hours == 0:
-        print(f"Processing {len(cities_ids)} cities...")
-        print()
-        await run_check()
-        enter()
+        await tui_view(
+            "Tavern Equilibrium — Results",
+            table_text,
+            subtitle=f"Processed {len(cities_ids)} city/cities (one-time run)",
+        )
         return None
 
-    print(f"Will check {len(cities_ids)} cities every {run_hours} hour(s)")
-    print("Running first check...")
-    print()
-    await run_check()
-    enter()
+    await tui_view(
+        "Tavern Equilibrium — Initial Check Results",
+        table_text,
+        subtitle=f"Scheduled every {run_hours}h for {len(cities_ids)} city/cities",
+    )
 
     return {
         "session": session,

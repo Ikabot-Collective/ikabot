@@ -140,5 +140,104 @@ class TestAlertLowWineAsync(unittest.IsolatedAsyncioTestCase):
         session.setStatus.assert_called_once()
 
 
+class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_configurator_checks_telegram(self):
+        session = MagicMock()
+        with patch(
+            "ikabot.function.alertLowWine.checkTelegramData",
+            new_callable=AsyncMock,
+            return_value=False,
+        ):
+            self.assertIsNone(await alertLowWine(session, None, None, []))
+
+    async def test_configurator_cancel_at_each_step_returns_none(self):
+        session = MagicMock()
+        with (
+            patch(
+                "ikabot.function.alertLowWine.checkTelegramData",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch(
+                "ikabot.function.alertLowWine.tui_input",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch("ikabot.function.alertLowWine.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            self.assertIsNone(await alertLowWine(session, None, None, []))
+            mock_msg.assert_not_awaited()
+
+        with (
+            patch(
+                "ikabot.function.alertLowWine.checkTelegramData",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch("ikabot.function.alertLowWine.tui_input", new_callable=AsyncMock, return_value=6),
+            patch("ikabot.function.alertLowWine.tui_confirm", new_callable=AsyncMock, return_value=None),
+            patch("ikabot.function.alertLowWine.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            self.assertIsNone(await alertLowWine(session, None, None, []))
+            mock_msg.assert_not_awaited()
+
+        with (
+            patch(
+                "ikabot.function.alertLowWine.checkTelegramData",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch(
+                "ikabot.function.alertLowWine.tui_input",
+                new_callable=AsyncMock,
+                side_effect=[6, None],
+            ),
+            patch("ikabot.function.alertLowWine.tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch("ikabot.function.alertLowWine.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            self.assertIsNone(await alertLowWine(session, None, None, []))
+            mock_msg.assert_not_awaited()
+
+    async def test_configurator_alert_only_and_prepare_round_trip(self):
+        session = MagicMock()
+        with (
+            patch("ikabot.function.alertLowWine.checkTelegramData", new_callable=AsyncMock, return_value=True),
+            patch("ikabot.function.alertLowWine.tui_input", new_callable=AsyncMock, return_value=6),
+            patch("ikabot.function.alertLowWine.tui_confirm", new_callable=AsyncMock, return_value=False),
+            patch("ikabot.function.alertLowWine.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await alertLowWine(session, None, None, [])
+        self.assertEqual(
+            cfg,
+            {"session": session, "hours": 6, "auto_transfer": False, "transfer_amount": 0},
+        )
+        mock_msg.assert_awaited_once()
+        with patch("ikabot.function.alertLowWine.requireNotifications"):
+            prepared = await prepare_alertLowWine(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(prepared, {"hours": 6, "auto_transfer": False, "transfer_amount": 0})
+
+    async def test_configurator_auto_transfer_and_prepare_round_trip(self):
+        session = MagicMock()
+        with (
+            patch("ikabot.function.alertLowWine.checkTelegramData", new_callable=AsyncMock, return_value=True),
+            patch("ikabot.function.alertLowWine.tui_input", new_callable=AsyncMock, side_effect=[8, 2500]),
+            patch("ikabot.function.alertLowWine.tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch("ikabot.function.alertLowWine.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await alertLowWine(session, None, None, [])
+        self.assertEqual(
+            cfg,
+            {"session": session, "hours": 8, "auto_transfer": True, "transfer_amount": 2500},
+        )
+        mock_msg.assert_awaited_once()
+        with patch("ikabot.function.alertLowWine.requireNotifications"):
+            prepared = await prepare_alertLowWine(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(prepared, {"hours": 8, "auto_transfer": True, "transfer_amount": 2500})
+
+
 if __name__ == "__main__":
     unittest.main()

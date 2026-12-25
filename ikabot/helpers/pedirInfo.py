@@ -155,7 +155,7 @@ def read(
     return read_input
 
 
-async def chooseCity(session, foreign=False):
+async def chooseCity(session, foreign=False, *, title=None, allow_none=False):
     """Prompts the user to chose a city
     Parameters
     ----------
@@ -163,15 +163,63 @@ async def chooseCity(session, foreign=False):
         Session object
     foreign : bool
         lets the user choose a foreign city
+    title : str, optional
+        Custom TUI header title when running in interactive TTY mode.
+    allow_none : bool, optional
+        When ``True``, cancelling in TTY mode returns ``None`` instead of
+        raising ``KeyboardInterrupt``.
 
     Returns
     -------
-    city : City
+    city : City | None
         a city object representing the chosen city
     """
     global menu_cities
     ak = _account_cache_key(session)
     (ids, cities) = await getIdsOfCities(session)
+
+    from ikabot.helpers.tui.prompts import is_interactive_tty
+
+    if is_interactive_tty():
+        from ikabot.helpers.tui.components import tui_select
+
+        resources_abbreviations = {
+            "1": "(W)",
+            "2": "(M)",
+            "3": "(C)",
+            "4": "(S)",
+        }
+        decoded_names = {
+            city_id: decodeUnicodeEscape(cities[city_id]["name"]) for city_id in ids
+        }
+        longest_name = max((len(n) for n in decoded_names.values()), default=0)
+
+        choices = []
+        for city_id in ids:
+            cname = decoded_names[city_id]
+            tg = resources_abbreviations.get(str(cities[city_id].get("tradegood", "")), "")
+            coords = str(cities[city_id].get("coords", "") or "").strip()
+            pad = " " * (longest_name - len(cname) + 2)
+            label = f"{cname}{pad}{tg}" + (f"  {coords}" if coords else "")
+            choices.append((city_id, label))
+        if foreign:
+            choices.append(("__foreign__", "Foreign city (enter island coordinates)"))
+
+        picked = await tui_select(
+            title or "Select a City",
+            choices,
+            allow_cancel=True,
+            cancel_label="Cancel",
+        )
+        if picked is None:
+            if allow_none:
+                return None
+            raise KeyboardInterrupt
+        if picked == "__foreign__":
+            return await chooseForeignCity(session, title=title, allow_none=allow_none)
+        html = await session.get(city_url + picked)
+        return getCity(html)
+
     with _cache_lock:
         if not menu_cities:
             _menu_cities_by_account.pop(ak, None)
@@ -218,24 +266,105 @@ async def chooseCity(session, foreign=False):
     else:
         selected_city_index = read(min=1, max=len(ids))
     if selected_city_index == 0:
-        return await chooseForeignCity(session)
+        return await chooseForeignCity(session, title=title, allow_none=allow_none)
     else:
         html = await session.get(city_url + ids[selected_city_index - 1])
         return getCity(html)
 
 
-async def chooseForeignCity(session):
+async def chooseForeignCity(session, *, title=None, allow_none=False):
     """Prompts the user to select an island, and a city on that island (is only used in chooseCity)
     Parameters
     ----------
     session : ikabot.web.session.AsyncSession
         Session object
+    title : str, optional
+        Custom TUI header title when running in interactive TTY mode.
+    allow_none : bool, optional
+        When ``True``, cancelling in TTY mode returns ``None`` instead of
+        raising ``KeyboardInterrupt``.
 
     Returns
     -------
-    city : City
+    city : City | None
         a city object representing the city the user chose
     """
+    from ikabot.helpers.tui.prompts import is_interactive_tty
+
+    if is_interactive_tty():
+        from ikabot.helpers.tui.components import Field, tui_form, tui_message, tui_select
+
+        while True:
+            coords = await tui_form(
+                title or "Choose Foreign City",
+                [
+                    Field("x", "Coordinate X", kind="int", min_val=0, max_val=100, required=True),
+                    Field("y", "Coordinate Y", kind="int", min_val=0, max_val=100, required=True),
+                ],
+                subtitle="Enter target island coordinates [X:Y]",
+                submit_label="Find Island",
+            )
+            if coords is None:
+                if allow_none:
+                    return None
+                raise KeyboardInterrupt
+
+            x, y = coords["x"], coords["y"]
+            url = "view=worldmap_iso&islandX={}&islandY={}&oldBackgroundView=island&islandWorldviewScale=1".format(
+                x, y
+            )
+            html = await session.get(url)
+            try:
+                islands_json = re.search(r"jsonData = \'(.*?)\';", html).group(1)
+                islands_json = json.loads(islands_json, strict=False)
+                island_id = islands_json["data"][str(x)][str(y)][0]
+            except Exception:
+                await tui_message(
+                    title or "Choose Foreign City",
+                    f"Incorrect coordinates [{x}:{y}]. Please try again.",
+                    level="error",
+                )
+                continue
+
+            html = await session.get(island_url + str(island_id))
+            island = getIsland(html)
+            city_options = [
+                c
+                for c in island["cities"]
+                if c["type"] == "city"
+                and c["state"] == ""
+                and c["Name"] != session.username
+            ]
+            if not city_options:
+                await tui_message(
+                    title or "Choose Foreign City",
+                    f"There are no cities where to send resources on island [{x}:{y}].",
+                    level="warning",
+                )
+                continue
+
+            choices = [
+                (
+                    c,
+                    f"{decodeUnicodeEscape(c['name'])} ({decodeUnicodeEscape(c['Name'])})",
+                )
+                for c in city_options
+            ]
+            picked = await tui_select(
+                title or f"Select Foreign City on [{x}:{y}]",
+                choices,
+                allow_cancel=True,
+                cancel_label="Back",
+            )
+            if picked is None:
+                if allow_none:
+                    return None
+                raise KeyboardInterrupt
+            picked["islandId"] = island["id"]
+            picked["cityName"] = decodeUnicodeEscape(picked["name"])
+            picked["isOwnCity"] = False
+            return picked
+
     banner(session)
     x = read(msg="coordinate x:", digit=True)
     y = read(msg="coordinate y:", digit=True)
@@ -252,7 +381,7 @@ async def chooseForeignCity(session):
         print("Incorrect coordinates")
         enter()
         banner(session)
-        return await chooseCity(session, foreign=True)
+        return await chooseCity(session, foreign=True, title=title, allow_none=allow_none)
     html = await session.get(island_url + island_id)
     island = getIsland(html)
 
@@ -278,7 +407,7 @@ async def chooseForeignCity(session):
     if i == 0:
         print("There are no cities where to send resources on this island")
         enter()
-        return await chooseCity(session, foreign=True)
+        return await chooseCity(session, foreign=True, title=title, allow_none=allow_none)
     selected_city_index = read(min=1, max=i)
     city = city_options[selected_city_index - 1]
     city["islandId"] = island["id"]
@@ -434,19 +563,82 @@ async def getShipCapacity(session):
 
 
 
-async def ignoreCities(session, msg=None):
+async def ignoreCities(session, msg=None, *, title=None, allow_none=False):
     """Prompts the user to select cities which should be ignored
     Parameters
     ----------
     session : ikabot.web.session.AsyncSession
         Session object
+    msg : str, optional
+        Optional prompt/subtitle displayed above the city list.
+    title : str, optional
+        Custom TUI header title when running in interactive TTY mode.
+    allow_none : bool, optional
+        When ``True``, cancelling in TTY mode returns ``None`` instead of
+        raising ``KeyboardInterrupt``.
 
     Returns
     -------
-    (cities_ids) : list
-        a list containing IDs of cities that were not ignored
+    (cities_ids, cities) : tuple | None
+        A tuple containing IDs and dict of cities that were NOT ignored.
     """
     (cities_ids, cities) = await getIdsOfCities(session)
+
+    from ikabot.helpers.tui.prompts import is_interactive_tty
+
+    if is_interactive_tty():
+        from ikabot.helpers.tui.components import tui_multi_select
+
+        resources_abbreviations = {
+            "1": "(W)",
+            "2": "(M)",
+            "3": "(C)",
+            "4": "(S)",
+        }
+        decoded_names = {
+            cid: decodeUnicodeEscape(cities[cid]["name"]) for cid in cities_ids
+        }
+        longest_name = max((len(n) for n in decoded_names.values()), default=0)
+
+        choices = []
+        for cid in cities_ids:
+            city_data = cities[cid]
+            cname = decoded_names[cid]
+            tg_str = str(city_data.get("tradegood", ""))
+            tg_abbr = resources_abbreviations.get(tg_str, "")
+            tg_name = (
+                materials_names[int(tg_str)]
+                if tg_str.isdigit() and 0 <= int(tg_str) < len(materials_names)
+                else ""
+            )
+            coords = str(city_data.get("coords", "") or "").strip()
+            pad = " " * (longest_name - len(cname) + 2)
+            tag_parts = [p for p in (tg_abbr, tg_name, coords) if p]
+            label = f"{cname}{pad}{' '.join(tag_parts)}".rstrip()
+            choices.append((str(cid), label, False))
+
+        ignored = await tui_multi_select(
+            title or "Select Cities to Ignore",
+            choices,
+            subtitle=msg or "Toggle cities to IGNORE with [Space], then press [Enter] to continue",
+            allow_cancel=True,
+            require_one=False,
+            confirm_label="Continue",
+        )
+        if ignored is None:
+            if allow_none:
+                return None
+            raise KeyboardInterrupt
+
+        ignored_set = {str(cid) for cid in ignored}
+        remaining_ids = [cid for cid in cities_ids if str(cid) not in ignored_set]
+        remaining_cities = {
+            cid: city_data
+            for cid, city_data in cities.items()
+            if str(cid) not in ignored_set
+        }
+        return remaining_ids, remaining_cities
+
     choice = None
     ignored_cities = []
     while True:

@@ -135,5 +135,134 @@ class TestLoginDailyAsync(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ewt2, 31 * 60)
 
 
+class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_configurator_cancel_at_each_step_returns_none(self):
+        session = MagicMock()
+        wine = {"id": "111", "name": "Alpha"}
+        wood = {"id": "222", "name": "Beta"}
+
+        # Cancel at wine city
+        with patch("ikabot.function.loginDaily.chooseCity", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await loginDaily(session, None, None, []))
+
+        # Cancel at cinetheatre confirm
+        with (
+            patch("ikabot.function.loginDaily.chooseCity", new_callable=AsyncMock, return_value=wine),
+            patch("ikabot.function.loginDaily.tui_confirm", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await loginDaily(session, None, None, []))
+
+        # Cancel at luxury city after choosing wood city
+        with (
+            patch("ikabot.function.loginDaily.chooseCity", new_callable=AsyncMock, side_effect=[wine, wood, None]),
+            patch("ikabot.function.loginDaily.tui_confirm", new_callable=AsyncMock, return_value=True),
+        ):
+            self.assertIsNone(await loginDaily(session, None, None, []))
+
+        # Cancel at favour multi-select
+        with (
+            patch("ikabot.function.loginDaily.chooseCity", new_callable=AsyncMock, return_value=wine),
+            patch(
+                "ikabot.function.loginDaily.tui_confirm",
+                new_callable=AsyncMock,
+                side_effect=[False, False, True],
+            ),
+            patch("ikabot.function.loginDaily.tui_multi_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await loginDaily(session, None, None, []))
+
+    async def test_configurator_full_options_round_trips_through_prepare(self):
+        session = MagicMock()
+        wine = {"id": "111", "name": "Alpha"}
+        wood = {"id": "222", "name": "Beta"}
+        lux = {"id": "222", "name": "Beta"}
+
+        with (
+            patch(
+                "ikabot.function.loginDaily.chooseCity",
+                new_callable=AsyncMock,
+                side_effect=[wine, wood, lux],
+            ) as mock_choose,
+            patch(
+                "ikabot.function.loginDaily.tui_confirm",
+                new_callable=AsyncMock,
+                side_effect=[True, True, True],
+            ),
+            patch(
+                "ikabot.function.loginDaily.tui_multi_select",
+                new_callable=AsyncMock,
+                return_value=["complete", "resource", "look"],
+            ),
+            patch("ikabot.function.loginDaily.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await loginDaily(session, None, None, [])
+
+        self.assertEqual(
+            cfg,
+            {
+                "session": session,
+                "wine_city": "111",
+                "wood_city": "222",
+                "luxury_city": "222",
+                "favour_tasks": ["resource", "look", "complete"],
+                "collect_ambrosia": True,
+            },
+        )
+        mock_msg.assert_awaited_once()
+        for call in mock_choose.await_args_list:
+            self.assertTrue(call.kwargs.get("allow_none"))
+            self.assertTrue(call.kwargs.get("title"))
+
+        with patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES):
+            prepared = await prepare_loginDaily(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(
+            prepared,
+            {
+                "wine_city": "111",
+                "wood_city": "222",
+                "luxury_city": "222",
+                "favour_tasks": ["resource", "look", "complete"],
+                "collect_ambrosia": True,
+            },
+        )
+
+    async def test_configurator_minimal_options_round_trips_through_prepare(self):
+        session = MagicMock()
+        wine = {"id": "111", "name": "Alpha"}
+        with (
+            patch("ikabot.function.loginDaily.chooseCity", new_callable=AsyncMock, return_value=wine),
+            patch("ikabot.function.loginDaily.tui_confirm", new_callable=AsyncMock, side_effect=[False, False, False]),
+            patch("ikabot.function.loginDaily.tui_message", new_callable=AsyncMock),
+        ):
+            cfg = await loginDaily(session, None, None, [])
+        self.assertEqual(
+            cfg,
+            {
+                "session": session,
+                "wine_city": "111",
+                "wood_city": None,
+                "luxury_city": None,
+                "favour_tasks": [],
+                "collect_ambrosia": False,
+            },
+        )
+        with patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES):
+            prepared = await prepare_loginDaily(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(
+            prepared,
+            {
+                "wine_city": "111",
+                "wood_city": None,
+                "luxury_city": None,
+                "favour_tasks": [],
+                "collect_ambrosia": False,
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

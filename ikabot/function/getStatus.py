@@ -25,11 +25,12 @@ from decimal import *
 from ikabot.config import *
 from ikabot.function.autoPirate import getPirateFortressPoints
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
+from ikabot.helpers.gui import bcolors
 from ikabot.helpers.market import getGold
 from ikabot.helpers.naval import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.resources import *
+from ikabot.helpers.tui import tui_message, tui_select, tui_view
 from ikabot.helpers.varios import *
 
 getcontext().prec = 30
@@ -113,23 +114,13 @@ def formatBuildingLevel(level, isBusy):
     return lvl
 
 
-def displayBuildingTable(city_names, ids, city_buildings):
-    """Render the building levels as a table with one column per city.
+def formatBuildingTable(city_names, ids, city_buildings):
+    """Build the building-levels table as a formatted multi-line string.
 
     Duplicated buildings (e.g. warehouses) are folded into a single row whose
     cell lists the level of every instance (``40,37,43``). Columns are packed
-    according to the terminal width and split into pages: when there are more
-    cities than fit on screen the user presses Enter between pages. Everything
-    is read from the already collected data, so no request is performed here.
-
-    Parameters
-    ----------
-    city_names : dict
-        City id -> city display name.
-    ids : list
-        The own city ids to include.
-    city_buildings : dict
-        City id -> list of ``(name, level, isBusy, position)`` tuples.
+    according to the terminal width and stacked into sections for smooth
+    scrolling inside ``tui_view``.
     """
     by_name = {}
     for cid in ids:
@@ -137,8 +128,7 @@ def displayBuildingTable(city_names, ids, city_buildings):
             by_name.setdefault(name, {}).setdefault(cid, []).append((level, isBusy, pos))
     building_names = sorted(by_name)
     if not building_names:
-        print("No buildings found.")
-        return
+        return "No buildings found."
 
     cells = {}
     for name in building_names:
@@ -168,7 +158,7 @@ def displayBuildingTable(city_names, ids, city_buildings):
         term_width = 120
 
     label_fixed = 26
-    available = term_width - label_fixed
+    available = max(20, term_width - label_fixed)
     chunks = []
     chunk = []
     used = 0
@@ -183,63 +173,68 @@ def displayBuildingTable(city_names, ids, city_buildings):
     if chunk:
         chunks.append(chunk)
 
+    lines = []
     for idx, page in enumerate(chunks, 1):
+        if len(chunks) > 1:
+            lines.append("Page {}/{}".format(idx, len(chunks)))
         col_width = max(widths[cid] for cid in page)
         header = "{:<25}".format("Building")
         for cid in page:
             header += "|{:>{}}".format(city_names[cid], col_width)
-        print(header)
-        print("-" * len(header))
+        lines.append(header)
+        lines.append("-" * len(header))
 
         for name in building_names:
             row = "{:<25}".format(decodeUnicodeEscape(name)[:25])
             for cid in page:
                 row += "|{:>{}}".format(cells[name][cid], col_width)
-            print(row)
+            lines.append(row)
 
-        print("-" * len(header))
-
+        lines.append("-" * len(header))
         if idx < len(chunks):
-            print(
-                "\n({}/{}) Building levels - press Enter to continue".format(
-                    idx, len(chunks)
-                )
-            )
-            enter()
+            lines.append("")
+
+    return "\n".join(lines)
 
 
-def displayBuildingList(city_names, ids, city_buildings, city_tradegoods):
-    """List every city's buildings in board order, tagged with their slot position.
+def displayBuildingTable(city_names, ids, city_buildings):
+    """Print the building-levels table."""
+    print(formatBuildingTable(city_names, ids, city_buildings))
 
-    Each instance keeps its own line (``Depósito: Lv43 (pos 4)``), so duplicated
-    buildings stay distinguishable. Served from the already collected data, with
-    no additional requests.
-    """
-    any_data = False
+
+def formatBuildingList(city_names, ids, city_buildings, city_tradegoods):
+    """Format every city's buildings in board order, tagged with slot position."""
+    lines = []
     for cid in ids:
         buildings = city_buildings[cid]
         if not buildings:
             continue
-        any_data = True
         abbr = resources_abbr.get(str(city_tradegoods[cid]), "")
-        print("{} {}:".format(city_names[cid], abbr))
+        lines.append("{} {}:".format(city_names[cid], abbr))
         for (name, level, isBusy, pos) in buildings:
-            print(
+            lines.append(
                 "  {}: Lv{} (pos {})".format(
                     decodeUnicodeEscape(name),
                     formatBuildingLevel(level, isBusy).strip(),
                     pos + 1,
                 )
             )
-        print()
+        lines.append("")
 
-    if not any_data:
-        print("No buildings found.")
+    if not lines:
+        return "No buildings found."
+    return "\n".join(lines).rstrip()
 
 
-def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
-    banner()
-    print(
+def displayBuildingList(city_names, ids, city_buildings, city_tradegoods):
+    """Print every city's buildings in board order."""
+    print(formatBuildingList(city_names, ids, city_buildings, city_tradegoods))
+
+
+def formatCityDetail(city, city_header, wood_prod, good_prod, color_arr):
+    """Build the ANSI-colored city detail string for ``tui_view``."""
+    lines = []
+    lines.append(
         "\033[1m{}{}{}".format(
             color_arr[int(city_header["producedTradegood"])],
             city["cityName"],
@@ -259,8 +254,8 @@ def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
         else:
             color_resources.append(bcolors.ENDC)
 
-    print("Population:")
-    print(
+    lines.append("Population:")
+    lines.append(
         "{}: {} {}: {}".format(
             "Housing space",
             addThousandSeparator(housing_space),
@@ -268,23 +263,23 @@ def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
             addThousandSeparator(citizens),
         )
     )
-    print("Storage: {}".format(addThousandSeparator(storageCapacity)))
-    print("Resources:")
+    lines.append("Storage: {}".format(addThousandSeparator(storageCapacity)))
+    lines.append("Resources:")
+    res_parts = []
     for i in range(len(materials_names)):
-        print(
-            "{} {}{}{} ".format(
+        res_parts.append(
+            "{} {}{}{}".format(
                 materials_names[i],
                 color_resources[i],
                 addThousandSeparator(resources[i]),
                 bcolors.ENDC,
-            ),
-            end="",
+            )
         )
-    print("")
+    lines.append(" ".join(res_parts))
 
     typeGood = int(city_header["producedTradegood"])
-    print("Production:")
-    print(
+    lines.append("Production:")
+    lines.append(
         "{}: {} {}: {}".format(
             materials_names[0],
             addThousandSeparator(wood_prod),
@@ -297,7 +292,7 @@ def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
     if hasTavern:
         consumption_per_hour = city["wineConsumptionPerHour"]
         if consumption_per_hour == 0:
-            print(
+            lines.append(
                 "{}{}Does not consume wine!{}".format(
                     bcolors.RED, bcolors.BOLD, bcolors.ENDC
                 )
@@ -311,8 +306,9 @@ def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
                     consumption_per_second
                 )
                 elapsed_time_run_out = daysHoursMinutes(remaining_resources_to_consume)
-            print("There is wine for: {}".format(elapsed_time_run_out))
+            lines.append("There is wine for: {}".format(elapsed_time_run_out))
 
+    lines.append("")
     for building in city["position"]:
         if building["name"] in ("", "empty"):
             continue
@@ -323,7 +319,7 @@ def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
         else:
             color = bcolors.RED
 
-        print(
+        lines.append(
             "lv:{}\t{}{}{}".format(
                 formatBuildingLevel(building["level"], building["isBusy"]),
                 color,
@@ -332,50 +328,59 @@ def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
             )
         )
 
+    return "\n".join(lines)
 
-def displayAccountSummary(data):
-    """Render the first screen (account summary) from the cached/fresh data dict.
 
-    A blank line separates the resource table from the population/gold lines and
-    another one separates the wine consumption line from the main menu.
-    """
-    print(
+def showCityDetail(city, city_header, wood_prod, good_prod, color_arr):
+    print(formatCityDetail(city, city_header, wood_prod, good_prod, color_arr))
+
+
+def formatAccountSummary(data):
+    """Build the empire summary string from the cached/fresh data dict."""
+    lines = []
+    lines.append(
         "Ships {:d}/{:d}".format(int(data["available_ships"]), int(data["total_ships"]))
     )
     pirate_points = data.get("pirate_points")
     if pirate_points is not None:
-        print(pirate_points)
-    print("\nTotal:")
-    print("{:>10}".format(" "), end="|")
-    for i in range(len(materials_names)):
-        print("{:>12}".format(materials_names_english[i]), end="|")
-    print()
-    print("{:>10}".format("Available"), end="|")
-    for i in range(len(materials_names)):
-        print("{:>12}".format(addThousandSeparator(data["total_resources"][i])), end="|")
-    print()
-    print("{:>10}".format("Production"), end="|")
-    for i in range(len(materials_names)):
-        print("{:>12}".format(addThousandSeparator(data["total_production"][i])), end="|")
-    print()
-    print()
-    print(
+        lines.append(str(pirate_points))
+    lines.append("")
+    lines.append("Total:")
+    hdr = "{:>10}|".format(" ") + "|".join(
+        "{:>12}".format(materials_names_english[i]) for i in range(len(materials_names))
+    ) + "|"
+    avail = "{:>10}|".format("Available") + "|".join(
+        "{:>12}".format(addThousandSeparator(data["total_resources"][i]))
+        for i in range(len(materials_names))
+    ) + "|"
+    prod = "{:>10}|".format("Production") + "|".join(
+        "{:>12}".format(addThousandSeparator(data["total_production"][i]))
+        for i in range(len(materials_names))
+    ) + "|"
+    lines.extend([hdr, avail, prod, ""])
+    lines.append(
         "Housing Space: {}, Citizens: {}".format(
             addThousandSeparator(data["total_housing_space"]),
             addThousandSeparator(data["total_citizens"]),
         )
     )
-    print(
+    lines.append(
         "Gold: {}, Gold production: {}".format(
             addThousandSeparator(data["total_gold"]),
             addThousandSeparator(data["total_gold_production"]),
         )
     )
-    print(
+    lines.append(
         "Wine consumption: {}".format(
             addThousandSeparator(data["total_wine_consumption"])
         )
     )
+    return "\n".join(lines)
+
+
+def displayAccountSummary(data):
+    """Print the account summary."""
+    print(formatAccountSummary(data))
 
 
 def saveCache(session, data):
@@ -540,10 +545,9 @@ async def getStatus(session, event, stdin_fd, predetermined_input):
     The account is scanned once (or loaded from the disk cache when present),
     and both the building-levels and the city-detail menus are then served
     entirely from that in-memory data without any further requests. Selecting
-    (3) re-scans the account on demand and refreshes the cache.
+    refresh re-scans the account on demand and refreshes the cache.
     """
     try:
-        banner()
         color_arr = [
             bcolors.ENDC,
             bcolors.HEADER,
@@ -556,6 +560,7 @@ async def getStatus(session, event, stdin_fd, predetermined_input):
         if data is None:
             data = await collectData(session)
             saveCache(session, data)
+            cache_subtitle = "Freshly scanned empire status"
         else:
             saved_at = data.get("saved_at")
             if saved_at is None:
@@ -564,82 +569,75 @@ async def getStatus(session, event, stdin_fd, predetermined_input):
                 stamp = " (from {})".format(
                     time.strftime("%Y-%m-%d %H:%M", time.localtime(saved_at))
                 )
-            print("Using cached data{} - select (3) to refresh data".format(stamp))
-            print()
+            cache_subtitle = "Using cached data{} — select Refresh data to re-scan".format(stamp)
 
         own_ids = data["own_ids"]
         if not own_ids:
+            await tui_message("Empire Status", "No own cities found.", level="warning")
             event.set()
-            return
+            return None
 
         while True:
-            banner()
-            displayAccountSummary(data)
-            print()
-            print("(1) Building levels")
-            print("(2) City details")
-            print("(3) Refresh data")
-            print("(0) Exit")
-            print()
-            selected = read(min=0, max=3, digit=True)
+            summary_text = formatAccountSummary(data)
+            selected = await tui_select(
+                "Empire Status",
+                [
+                    ("summary", "View full empire summary"),
+                    ("buildings_table", "Building levels (Table)"),
+                    ("buildings_list", "Building levels (List)"),
+                    ("city_detail", "City details"),
+                    ("refresh", "Refresh data (re-scan account)"),
+                ],
+                subtitle=cache_subtitle,
+                info=summary_text,
+                allow_cancel=True,
+                cancel_label="Exit",
+            )
 
-            if selected == 0:
+            if selected is None:
                 event.set()
-                return
+                return None
 
-            if selected == 3:
-                # Re-scan the account on demand and refresh the cache.
-                banner()
-                print("Refreshing data...")
+            if selected == "summary":
+                await tui_view("Empire Status", summary_text, subtitle=cache_subtitle)
+            elif selected == "refresh":
                 data = await collectData(session)
                 saveCache(session, data)
                 own_ids = data["own_ids"]
-                continue
-
-            if selected == 1:
-                table_format = True
+                cache_subtitle = "Freshly refreshed empire status"
+            elif selected == "buildings_table":
+                table_text = formatBuildingTable(
+                    data["city_names"], own_ids, data["city_buildings"]
+                )
+                await tui_view("Building Levels (Table)", table_text)
+            elif selected == "buildings_list":
+                list_text = formatBuildingList(
+                    data["city_names"],
+                    own_ids,
+                    data["city_buildings"],
+                    data["city_tradegoods"],
+                )
+                await tui_view("Building Levels (List)", list_text)
+            elif selected == "city_detail":
                 while True:
-                    banner()
-                    print("Building levels\n")
-                    if table_format:
-                        displayBuildingTable(
-                            data["city_names"], own_ids, data["city_buildings"]
-                        )
-                    else:
-                        displayBuildingList(
-                            data["city_names"],
-                            own_ids,
-                            data["city_buildings"],
-                            data["city_tradegoods"],
-                        )
-                    print()
-                    print("(0) Back")
-                    print("(1) View as table")
-                    print("(2) View as list")
-                    print()
-                    sub = read(min=0, max=2, digit=True)
-                    if sub == 0:
-                        break
-                    table_format = sub == 1
-
-            else:
-                while True:
-                    banner()
-                    print("City details\n")
-                    print("(0) Back")
-                    for i, cid in enumerate(own_ids):
-                        print(
-                            "({}) {} {}".format(
-                                i + 1,
+                    city_choices = [
+                        (
+                            cid,
+                            "{} {}".format(
                                 data["city_names"][cid],
                                 resources_abbr.get(str(data["city_tradegoods"][cid]), ""),
-                            )
+                            ).strip(),
                         )
-                    print()
-                    city_sel = read(min=0, max=len(own_ids), digit=True)
-                    if city_sel == 0:
+                        for cid in own_ids
+                    ]
+                    cid = await tui_select(
+                        "City Details",
+                        city_choices,
+                        allow_cancel=True,
+                        cancel_label="Back",
+                    )
+                    if cid is None:
                         break
-                    cid = own_ids[city_sel - 1]
                     wood_prod, good_prod = data["city_productions"][cid]
                     if wood_prod is None or good_prod is None:
                         wood_prod = int(
@@ -648,16 +646,18 @@ async def getStatus(session, event, stdin_fd, predetermined_input):
                         good_prod = int(
                             Decimal(data["city_headers"][cid]["tradegoodProduction"]) * 3600
                         )
-                    showCityDetail(
+                    detail_text = formatCityDetail(
                         data["city_info"][cid],
                         data["city_headers"][cid],
                         wood_prod,
                         good_prod,
                         color_arr,
                     )
-                    enter()
-                    print("")
+                    await tui_view(
+                        f"City Details — {data['city_names'][cid]}",
+                        detail_text,
+                    )
 
     except KeyboardInterrupt:
         event.set()
-        return
+        return None

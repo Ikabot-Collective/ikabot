@@ -16,6 +16,7 @@ import os
 import signal
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from ikabot import config
@@ -35,6 +36,11 @@ from ikabot.function.checkForUpdate import checkForUpdate
 from ikabot.helpers import gui
 from ikabot.helpers.gui import bcolors, clear
 from ikabot.helpers.logging import getLogger
+from ikabot.helpers.tui.components import (
+    TUI_STYLE,
+    _format_header_bar,
+    tui_message,
+)
 from ikabot.helpers.tui.prompts import (
     enter_async,
     is_interactive_tty,
@@ -1270,9 +1276,11 @@ class IkabotTUI:
         Returns True if an account is active (or user stays in TUI), False if user
         cancels out of startup with no accounts attached.
         """
+        prev_banner_sess = gui.get_active_session()
         try:
             while True:
                 await self.refresh()
+                self._sync_active_banner_session()
                 sessions = list(self.state.sessions.items())
                 if startup and not sessions:
                     attached = await self.add_account_wizard()
@@ -1360,6 +1368,8 @@ class IkabotTUI:
         except KeyboardInterrupt:
             self.state.notice = "Cancelled."
             return not startup or self.state.active_account_key is not None
+        finally:
+            gui.set_active_session(prev_banner_sess)
 
     # --- ProxySession & Configurator Host ---
 
@@ -1462,9 +1472,14 @@ class IkabotTUI:
             except Exception:
                 paused_events = False
         try:
-            if is_interactive_tty():
-                clear()
             is_cfg = bool(getattr(fn, "_is_configurator", False))
+            is_native_tui = bool(getattr(fn, "_tui_native", False)) or (
+                is_async_fn
+                and is_cfg
+                and getattr(fn, "__name__", "") != "loadCustomModule"
+            )
+            if is_interactive_tty() and not is_native_tui:
+                clear()
 
             async def _invoke_cfg():
                 if is_cfg:
@@ -1488,8 +1503,11 @@ class IkabotTUI:
             return None
         except RPCError as exc:
             self.state.notice = f"Executor error: {exc}"
-            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
-            await enter_async()
+            if is_interactive_tty():
+                await tui_message("Executor Error", str(exc), level="error")
+            else:
+                print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+                await enter_async()
             return None
         except Exception as exc:
             logger.error(
@@ -1498,8 +1516,15 @@ class IkabotTUI:
                 exc_info=True,
             )
             self.state.notice = f"Error in {getattr(fn, '__name__', 'action')}: {exc}"
-            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
-            await enter_async()
+            if is_interactive_tty():
+                await tui_message(
+                    f"Error in {getattr(fn, '__name__', 'action')}",
+                    str(exc),
+                    level="error",
+                )
+            else:
+                print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+                await enter_async()
             return None
         finally:
             gui.set_active_session(prev_banner_sess)
@@ -1532,8 +1557,13 @@ class IkabotTUI:
             )
         except RPCError as exc:
             self.state.notice = f"Failed to start {task_name}: {exc}"
-            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} Failed to start {task_name}: {exc}")
-            await enter_async()
+            if is_interactive_tty():
+                await tui_message(
+                    f"Failed to start {task_name}", str(exc), level="error"
+                )
+            else:
+                print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} Failed to start {task_name}: {exc}")
+                await enter_async()
             return None
 
         self.state.notice = f"Started task #{started['task_id']} ({started['task']})"
@@ -1644,6 +1674,11 @@ class IkabotTUI:
 
             outcome_holder = {"result": None}
 
+            def _render_header():
+                rec = self.state.tasks.get(tid) or {}
+                task_label = action or rec.get("action", "")
+                return [("class:status", _format_header_bar(f"Task #{tid}: {task_label}"))]
+
             def _render():
                 rec = self.state.tasks.get(tid) or {}
                 elapsed = int(time.monotonic() - started_at)
@@ -1651,6 +1686,7 @@ class IkabotTUI:
                 state = rec.get("state", "running")
                 err = rec.get("error")
                 lines = [
+                    ("", "\n"),
                     ("class:title", f" Running blocking task #{tid}: {action or rec.get('action', '')}\n\n"),
                     ("", f"   State:   {state}\n"),
                     ("", f"   Status:  {status}\n"),
@@ -1658,9 +1694,15 @@ class IkabotTUI:
                 ]
                 if err:
                     lines.append(("class:error", f"   Error:   {err}\n"))
-                lines.append(("", "\n"))
-                lines.append(("class:footer", " [d] Detach (keep running in Executor) | [Ctrl+C] Cancel task "))
                 return lines
+
+            def _render_footer():
+                return [
+                    (
+                        "class:footer",
+                        " [d] Detach (keep running in Executor) | [Ctrl+C] Cancel task ",
+                    )
+                ]
 
             kb = KeyBindings()
 
@@ -1674,17 +1716,19 @@ class IkabotTUI:
                 outcome_holder["result"] = "cancel_requested"
                 event.app.exit(result="cancel_requested")
 
-            style = Style.from_dict(
-                {
-                    "title": "bold fg:ansicyan",
-                    "error": "bold fg:ansired",
-                    "footer": "fg:ansiyellow",
-                }
-            )
             progress_app = Application(
-                layout=Layout(HSplit([Window(FormattedTextControl(_render), always_hide_cursor=True)])),
+                layout=Layout(
+                    HSplit(
+                        [
+                            Window(FormattedTextControl(_render_header), height=1, style="class:status"),
+                            Window(height=1, char="-", style="class:divider"),
+                            Window(FormattedTextControl(_render), always_hide_cursor=True),
+                            Window(FormattedTextControl(_render_footer), height=1, style="class:footer"),
+                        ]
+                    )
+                ),
                 key_bindings=kb,
-                style=style,
+                style=Style.from_dict(TUI_STYLE),
                 full_screen=True,
                 input=input,
                 output=output,
@@ -1916,17 +1960,7 @@ class IkabotTUI:
             )
         )
 
-        style = Style.from_dict(
-            {
-                "status": "bg:#004466 fg:#ffffff bold",
-                "expired": "bg:#aa0000 fg:#ffff66 bold",
-                "notice": "fg:#00aa88 bold",
-                "section": "bold fg:ansicyan",
-                "selected": "reverse bold",
-                "divider": "fg:ansibrightblack",
-                "footer": "bg:#222222 fg:#cccccc",
-            }
-        )
+        style = Style.from_dict(TUI_STYLE)
 
         return Application(
             layout=layout,
@@ -2014,13 +2048,34 @@ class IkabotTUI:
         except RPCError as exc:
             self.state.notice = f"Failed to stop task #{picked}: {exc}"
 
+    def _sync_active_banner_session(self) -> None:
+        """Bind a lightweight summary of the active account onto ``gui`` so
+        submenus and Account Manager dialogs display the active account in their
+        shared top header bar.
+        """
+        active = self.state.active_session()
+        if active is None:
+            gui.set_active_session(None)
+            return
+        gui.set_active_session(
+            SimpleNamespace(
+                username=active.get("username") or "",
+                mundo=active.get("mundo"),
+                servidor=active.get("servidor") or "",
+                word=active.get("word") or "",
+                _proxy_info=active.get("proxy"),
+            )
+        )
+
     async def run(self) -> None:
         """Run the interactive multi-account TUI loop."""
+        prev_banner_sess = gui.get_active_session()
         await self.connect()
         try:
             # Startup: if >1 active accounts or 0 active accounts, show Account Manager;
             # if exactly 1 active account is already attached, attach immediately with zero re-login!
             if len(self.state.sessions) != 1:
+                self._sync_active_banner_session()
                 ok = await self.account_manager_flow(startup=True)
                 if not ok:
                     return
@@ -2032,10 +2087,12 @@ class IkabotTUI:
                 if self.state.executor_stopping:
                     break
                 if self.state.active_account_key is None and not self.state.sessions:
+                    self._sync_active_banner_session()
                     ok = await self.account_manager_flow(startup=True)
                     if not ok:
                         break
 
+                self._sync_active_banner_session()
                 app = self.build_dashboard_app()
                 self._active_app = app
                 try:
@@ -2074,6 +2131,7 @@ class IkabotTUI:
                 except KeyboardInterrupt:
                     self.state.notice = "Action cancelled."
         finally:
+            gui.set_active_session(prev_banner_sess)
             running_count = self.state.running_task_count()
             exec_pid = self.state.executor_pid
             await self.close()

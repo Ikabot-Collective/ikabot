@@ -12,14 +12,21 @@ import pytest
 
 from ikabot import config
 from ikabot.function import checkForUpdate as cfu_mod
+from ikabot.function import decaptchaConf as dec_mod
 from ikabot.function import developer as dev_mod
 from ikabot.function import getStatus as gs_mod
 from ikabot.function import loadCustomModule as lcm_mod
 from ikabot.function import logs as logs_mod
+from ikabot.function import proxyConf as proxy_mod
+from ikabot.function import shipMovements as sm_mod
+from ikabot.function import testDiscordBot as td_mod
+from ikabot.function import testTelegramBot as tt_mod
+from ikabot.function import update as upd_mod
+from ikabot.function import vacationMode as vm_mod
 
 
 # ---------------------------------------------------------------------------
-# getStatus.getCacheFile
+# getStatus.getCacheFile & TUI configurator
 # ---------------------------------------------------------------------------
 
 def test_getStatus_cache_file_isolates_multi_world_and_token_only_accounts(monkeypatch):
@@ -35,10 +42,8 @@ def test_getStatus_cache_file_isolates_multi_world_and_token_only_accounts(monke
     pt_a = gs_mod.getCacheFile(s_token_a)
     pt_b = gs_mod.getCacheFile(s_token_b)
 
-    # All distinct accounts/worlds produce unique cache paths
     assert len({p1, p2, p3, pt_a, pt_b}) == 5
 
-    # Email casing is canonicalized
     s_world1_lower = SimpleNamespace(mail="player@example.com", username="Hero", mundo="1", servidor="en")
     assert gs_mod.getCacheFile(s_world1_lower) == p1
 
@@ -51,6 +56,71 @@ def test_getStatus_cache_file_windows_fallback_when_temp_env_missing(monkeypatch
     path = gs_mod.getCacheFile(sess)
     assert path.startswith(tempfile.gettempdir())
     assert os.path.basename(path).startswith("getstatus_")
+
+
+def test_getStatus_tui_views_and_cancel():
+    cached = {
+        "own_ids": ["101"],
+        "city_info": {
+            "101": {
+                "cityName": "Athens",
+                "availableResources": [100, 200, 300, 400, 500],
+                "storageCapacity": 1000,
+                "freeCitizens": 50,
+                "wineConsumptionPerHour": 0,
+                "position": [
+                    {"building": "townHall", "name": "Town Hall", "level": 10, "isBusy": False, "isMaxLevel": False, "canUpgrade": True, "position": 0}
+                ],
+            }
+        },
+        "city_headers": {
+            "101": {
+                "producedTradegood": "1",
+                "currentResources": {"population": 120},
+                "resourceProduction": "0.1",
+                "tradegoodProduction": "0.05",
+            }
+        },
+        "city_names": {"101": "Athens"},
+        "city_tradegoods": {"101": "1"},
+        "city_productions": {"101": (360, 180)},
+        "city_buildings": {"101": [("Town Hall", 10, False, 0)]},
+        "total_resources": [100, 200, 300, 400, 500],
+        "total_production": [360, 180, 0, 0, 0],
+        "total_wine_consumption": 0,
+        "total_housing_space": 120,
+        "total_citizens": 50,
+        "available_ships": 5,
+        "total_ships": 10,
+        "total_gold": 5000,
+        "total_gold_production": 100,
+        "pirate_points": None,
+        "saved_at": 1700000000.0,
+    }
+    sess = SimpleNamespace(mail="a@b.com", username="Hero", mundo="1", servidor="en")
+    picks = iter(["summary", "buildings_table", "buildings_list", "city_detail", "101", None, None])
+    viewed = []
+
+    async def _fake_view(title, content, **_kw):
+        viewed.append((title, content))
+
+    with (
+        patch.object(gs_mod, "loadCache", return_value=cached),
+        patch.object(gs_mod, "tui_select", new_callable=AsyncMock, side_effect=lambda *a, **k: next(picks)),
+        patch.object(gs_mod, "tui_view", side_effect=_fake_view),
+    ):
+        res = asyncio.run(gs_mod.getStatus(sess, None, None, []))
+
+    assert res is None
+    assert [t for t, _ in viewed] == [
+        "Empire Status",
+        "Building Levels (Table)",
+        "Building Levels (List)",
+        "City Details — Athens",
+    ]
+    assert "Ships 5/10" in viewed[0][1]
+    assert "Town Hall" in viewed[1][1]
+    assert "Athens" in viewed[3][1]
 
 
 # ---------------------------------------------------------------------------
@@ -92,10 +162,10 @@ def test_checkForUpdate_compares_parsed_version_tuples(monkeypatch, current, lat
 
 
 # ---------------------------------------------------------------------------
-# logs.py — displays Executor log_level instead of local client root logger
+# logs.py — displays Executor log_level in TUI subtitle instead of local root logger
 # ---------------------------------------------------------------------------
 
-def test_logs_displays_executor_log_level_from_ping_and_get_logs(capsys):
+def test_logs_displays_executor_log_level_from_ping_and_get_logs():
     root_logger = logging.getLogger()
     prev_level = root_logger.level
     root_logger.setLevel(logging.ERROR)  # Local client is ERROR; Executor is DEBUG!
@@ -106,20 +176,24 @@ def test_logs_displays_executor_log_level_from_ping_and_get_logs(capsys):
         async_client.set_log_level = AsyncMock(return_value={"level": "INFO"})
         proxy_session = SimpleNamespace(_executor_client=async_client)
 
-        # Menu: 1 (Set log level) -> 1 (INFO) -> 0 (Back)
-        reads = iter([1, 1, 0])
+        picks = iter(["level", 1, None])
+        seen_subtitles = []
+
+        async def _fake_select(title, choices, **kw):
+            seen_subtitles.append(kw.get("subtitle", ""))
+            return next(picks)
+
         ev = MagicMock()
         with (
-            patch.object(logs_mod, "banner"),
-            patch.object(logs_mod, "enter"),
-            patch.object(logs_mod, "read", side_effect=lambda *a, **k: next(reads)),
+            patch.object(logs_mod, "tui_select", side_effect=_fake_select),
+            patch.object(logs_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             asyncio.run(logs_mod.logs(proxy_session, ev, None, []))
 
-        out = capsys.readouterr().out
-        assert "The current log level is: DEBUG" in out
-        assert "The current log level is: ERROR" not in out
+        assert any("DEBUG" in s for s in seen_subtitles)
+        assert not any("ERROR" in s for s in seen_subtitles)
         async_client.set_log_level.assert_awaited_once_with("INFO")
+        mock_msg.assert_awaited_once()
 
         # Fallback to get_logs when ping lacks log_level
         sync_client = MagicMock()
@@ -127,24 +201,28 @@ def test_logs_displays_executor_log_level_from_ping_and_get_logs(capsys):
         sync_client.get_logs = MagicMock(return_value={"records": [], "log_level": "INFO"})
         sync_client.set_log_level = MagicMock(return_value={"level": "WARNING"})
         sync_proxy = SimpleNamespace(_executor_client=sync_client)
-        reads2 = iter([1, 2, 0])
+        picks2 = iter(["level", 2, None])
+        seen_subtitles2 = []
+
+        async def _fake_select2(title, choices, **kw):
+            seen_subtitles2.append(kw.get("subtitle", ""))
+            return next(picks2)
+
         with (
-            patch.object(logs_mod, "banner"),
-            patch.object(logs_mod, "enter"),
-            patch.object(logs_mod, "read", side_effect=lambda *a, **k: next(reads2)),
+            patch.object(logs_mod, "tui_select", side_effect=_fake_select2),
+            patch.object(logs_mod, "tui_message", new_callable=AsyncMock),
         ):
             asyncio.run(logs_mod.logs(sync_proxy, ev, None, []))
-        out2 = capsys.readouterr().out
-        assert "The current log level is: INFO" in out2
+        assert any("INFO" in s for s in seen_subtitles2)
     finally:
         root_logger.setLevel(prev_level)
 
 
 # ---------------------------------------------------------------------------
-# developer.py — uses enter() instead of raw input()
+# developer.py — uses tui_view instead of raw input() / enter()
 # ---------------------------------------------------------------------------
 
-def test_developer_uses_enter_instead_of_raw_input():
+def test_developer_uses_tui_view_instead_of_raw_input():
     session = SimpleNamespace(
         host="s1-en.ikariam.gameforge.com",
         urlBase="https://s1-en.ikariam.gameforge.com/index.php?",
@@ -152,16 +230,20 @@ def test_developer_uses_enter_instead_of_raw_input():
     )
     with (
         patch.object(dev_mod, "getAddress", return_value="https://api.example"),
-        patch.object(dev_mod, "enter") as mock_enter,
+        patch.object(dev_mod, "tui_view", new_callable=AsyncMock) as mock_view,
         patch("builtins.input", side_effect=AssertionError("developer.py must not call raw input()")),
     ):
         res = asyncio.run(dev_mod.developer(session, None, None, []))
     assert res is None
-    mock_enter.assert_called_once()
+    mock_view.assert_awaited_once()
+    title, body = mock_view.await_args.args
+    assert title == "Developer Data"
+    assert "s1-en.ikariam.gameforge.com" in body
+    assert "https://api.example" in body
 
 
 # ---------------------------------------------------------------------------
-# loadCustomModule.py — importlib.util, SyncProxySession async path, enter(), CancelledError
+# loadCustomModule.py — importlib.util, SyncProxySession async path, tui_message, CancelledError
 # ---------------------------------------------------------------------------
 
 def test_loadCustomModule_standalone_uses_importlib_util(tmp_path):
@@ -177,9 +259,8 @@ def test_loadCustomModule_standalone_uses_importlib_util(tmp_path):
         setSessionData=MagicMock(),
         updateProcessEntry=MagicMock(),
     )
-    with (
-        patch.object(lcm_mod, "banner"),
-        patch.object(lcm_mod, "read", return_value=3),
+    with patch.object(
+        lcm_mod, "tui_select", new_callable=AsyncMock, return_value=("run", str(mod_file))
     ):
         res = asyncio.run(lcm_mod.loadCustomModule(session, None, None, []))
 
@@ -220,9 +301,10 @@ def test_loadCustomModule_sync_proxy_session_runs_async_configurator_without_asy
 
     try:
         with (
-            patch.object(lcm_mod, "banner"),
-            patch.object(lcm_mod, "read", return_value=3),
-            patch.object(lcm_mod, "enter") as mock_enter,
+            patch.object(
+                lcm_mod, "tui_select", new_callable=AsyncMock, return_value=("run", str(mod_file))
+            ),
+            patch.object(lcm_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             res = asyncio.run(lcm_mod.loadCustomModule(proxy_session, None, None, []))
     finally:
@@ -231,8 +313,8 @@ def test_loadCustomModule_sync_proxy_session_runs_async_configurator_without_asy
     assert res is None
     sync_client.start_task.assert_called_once()
     assert sync_client.start_task.call_args.kwargs["config"] == {"val": 42}
-    # Non-blocking start must call enter() so TUI doesn't wipe the message
-    mock_enter.assert_called_once()
+    mock_msg.assert_awaited_once()
+    assert "task_id=77" in mock_msg.await_args.args[1]
 
 
 def test_loadCustomModule_blocking_wait_catches_cancelled_error_and_stops_task(tmp_path):
@@ -250,8 +332,9 @@ def test_loadCustomModule_blocking_wait_catches_cancelled_error_and_stops_task(t
     )
 
     with (
-        patch.object(lcm_mod, "banner"),
-        patch.object(lcm_mod, "read", return_value=3),
+        patch.object(
+            lcm_mod, "tui_select", new_callable=AsyncMock, return_value=("run", str(mod_file))
+        ),
         patch.object(
             lcm_mod,
             "run_custom_module_async",
@@ -264,3 +347,128 @@ def test_loadCustomModule_blocking_wait_catches_cancelled_error_and_stops_task(t
 
     assert res is None
     fake_client.stop_task.assert_awaited_once_with(task_id=99)
+
+
+# ---------------------------------------------------------------------------
+# Remaining Shard B5 TUI configurators (shipMovements, proxyConf, decaptchaConf,
+# vacationMode, testTelegramBot, testDiscordBot, update)
+# ---------------------------------------------------------------------------
+
+def test_shipMovements_renders_via_tui_view_and_empty_message():
+    sess = MagicMock()
+    empty_resp = '[[0, {"time": 1000}], [0, [0, 0, {"viewScriptParams": {"militaryAndFleetMovements": []}}]]]'
+    sess.post = AsyncMock(return_value=empty_resp)
+    with (
+        patch.object(sm_mod, "getAvailableShips", new_callable=AsyncMock, return_value=8),
+        patch.object(sm_mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
+        patch.object(sm_mod, "getCurrentCityId", new_callable=AsyncMock, return_value="101"),
+        patch.object(sm_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
+    ):
+        assert asyncio.run(sm_mod.shipMovements(sess, None, None, [])) is None
+    mock_msg.assert_awaited_once()
+    assert "no movements" in mock_msg.await_args.args[1].lower()
+
+    active_resp = (
+        '[[0, {"time": 1000}], [0, [0, 0, {"viewScriptParams": {"militaryAndFleetMovements": ['
+        '{"isHostile": true, "isOwnArmyOrFleet": false, "isSameAlliance": false, '
+        '"origin": {"name": "Troy", "avatarName": "Rival"}, '
+        '"target": {"name": "Athens", "avatarName": "Hero"}, '
+        '"event": {"isFleetReturning": false, "missionText": "Pillage"}, '
+        '"eventTime": 1600, "army": {"amount": 50}, "fleet": {"amount": 3, "ships": []}}'
+        ']}}]]]'
+    )
+    sess.post = AsyncMock(return_value=active_resp)
+    with (
+        patch.object(sm_mod, "getAvailableShips", new_callable=AsyncMock, return_value=8),
+        patch.object(sm_mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
+        patch.object(sm_mod, "getCurrentCityId", new_callable=AsyncMock, return_value="101"),
+        patch.object(sm_mod, "tui_view", new_callable=AsyncMock) as mock_view,
+    ):
+        assert asyncio.run(sm_mod.shipMovements(sess, None, None, [])) is None
+    mock_view.assert_awaited_once()
+    assert "Troy" in mock_view.await_args.args[1]
+    assert "Pillage" in mock_view.await_args.args[1]
+
+
+def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
+    # proxyConf cancel & remove
+    saved = {}
+    sess = SimpleNamespace(
+        urlBase="https://s1-en.ikariam.gameforge.com/",
+        getSessionData=AsyncMock(return_value={"proxy": {"set": True, "conf": {"https": "http://1.2.3.4:8080"}}}),
+        setSessionData=AsyncMock(side_effect=lambda d: saved.update(d)),
+    )
+    with patch.object(proxy_mod, "tui_select", new_callable=AsyncMock, return_value=None):
+        assert asyncio.run(proxy_mod.proxyConf(sess, None, None, [])) is None
+        assert saved == {}
+
+    with (
+        patch.object(proxy_mod, "tui_select", new_callable=AsyncMock, return_value="remove"),
+        patch.object(proxy_mod, "tui_message", new_callable=AsyncMock),
+    ):
+        assert asyncio.run(proxy_mod.proxyConf(sess, None, None, [])) is None
+        assert saved["proxy"]["set"] is False
+
+    # decaptchaConf default & cancel
+    dec_saved = {}
+    dec_sess = SimpleNamespace(
+        getSessionData=AsyncMock(return_value={"decaptcha": {"name": "custom", "endpoint": "http://x", "relevant_data": {}}}),
+        setSessionData=AsyncMock(side_effect=lambda d: dec_saved.update(d)),
+    )
+    with patch.object(dec_mod, "tui_select", new_callable=AsyncMock, return_value=None):
+        assert asyncio.run(dec_mod.decaptchaConf(dec_sess, None, None, [])) is None
+        assert dec_saved == {}
+
+    with (
+        patch.object(dec_mod, "tui_select", new_callable=AsyncMock, return_value="default"),
+        patch.object(dec_mod, "tui_message", new_callable=AsyncMock),
+    ):
+        assert asyncio.run(dec_mod.decaptchaConf(dec_sess, None, None, [])) is None
+        assert dec_saved["decaptcha"]["name"] == "default"
+
+    # vacationMode cancel vs confirm
+    with (
+        patch.object(vm_mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
+        patch.object(vm_mod, "activateVacationMode", new_callable=AsyncMock) as mock_act,
+    ):
+        assert asyncio.run(vm_mod.vacationMode(sess, None, None, [])) is None
+        mock_act.assert_not_awaited()
+
+    with (
+        patch.object(vm_mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+        patch.object(vm_mod, "activateVacationMode", new_callable=AsyncMock, return_value=True),
+        patch.object(vm_mod, "tui_message", new_callable=AsyncMock) as mock_vm_msg,
+    ):
+        assert asyncio.run(vm_mod.vacationMode(sess, None, None, [])) is None
+        assert mock_vm_msg.await_args.kwargs["level"] == "success"
+
+    # testTelegramBot & testDiscordBot & update
+    with (
+        patch.object(tt_mod, "tui_input", new_callable=AsyncMock, return_value=None),
+        patch.object(tt_mod, "sendToBot", new_callable=AsyncMock) as mock_tg_send,
+    ):
+        assert asyncio.run(tt_mod.testTelegramBot(sess, None, None, [])) is None
+        mock_tg_send.assert_not_awaited()
+
+    with (
+        patch.object(tt_mod, "tui_input", new_callable=AsyncMock, return_value="ping"),
+        patch.object(tt_mod, "sendToBot", new_callable=AsyncMock) as mock_tg_send,
+        patch.object(tt_mod, "tui_message", new_callable=AsyncMock),
+    ):
+        assert asyncio.run(tt_mod.testTelegramBot(sess, None, None, [])) is None
+        mock_tg_send.assert_awaited_once_with(sess, "Test message: ping")
+
+    disc_sess = SimpleNamespace(
+        getSessionData=AsyncMock(return_value={"shared": {"discord": {"webhookUrl": "https://d/hook"}}})
+    )
+    with (
+        patch.object(td_mod, "tui_input", new_callable=AsyncMock, return_value="hello"),
+        patch.object(td_mod, "sendToBot", new_callable=AsyncMock) as mock_dc_send,
+        patch.object(td_mod, "tui_message", new_callable=AsyncMock),
+    ):
+        assert asyncio.run(td_mod.testDiscordBot(disc_sess, None, None, [])) is None
+        mock_dc_send.assert_awaited_once_with(disc_sess, "Test message: hello")
+
+    with patch.object(upd_mod, "tui_message", new_callable=AsyncMock) as mock_upd:
+        assert asyncio.run(upd_mod.update(sess, None, None, [])) is None
+        assert "pip install --user --upgrade ikabot" in mock_upd.await_args.args[1]

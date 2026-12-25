@@ -163,6 +163,14 @@ async def wait_for_upgrade_start(session, city_id, position, tab):
 
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asId, asInt, getCityById, requireOwnCity
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_message,
+    tui_multi_select,
+    tui_select,
+)
 
 TABS = ("tabUnits", "tabShips")
 MAX_UPGRADE_LEVEL = 25
@@ -402,49 +410,39 @@ async def UpgradeUnits(session, event, stdin_fd, predetermined_input):
         city_data = getCity(html)
         for building in city_data.get("position", []):
             if building.get("building") == "workshop":
+                raw_name = cities_info.get(city_id, cities_info.get(str(city_id), {})).get("name", str(city_id))
                 workshops.append({
                     "city_id": city_id,
                     "position": building.get("position"),
-                    "level": building.get("level", 0),
+                    "level": int(building.get("level") or 0),
                     "action_request": action_request,
-                    "name": cities_info.get(city_id, cities_info.get(str(city_id), {})).get("name", str(city_id)),
+                    "name": decodeUnicodeEscape(raw_name),
                 })
                 break
 
     if not workshops:
-        print("\nNo workshop found in any city.")
-        enter()
+        await tui_message("Upgrade Units", "No workshop found in any city.", level="warning")
         return None
 
     selected_workshops = workshops
     if len(workshops) > 1:
-        print("\nCities with a workshop:")
-        for idx, w in enumerate(workshops, start=1):
-            lvl = w.get("level", 0)
-            print(f"[{idx}] {w['name']}, workshop level {lvl}")
-        print("\nEnter numbers separated by space or comma (e.g. 1 3) or 'all' to pick every city:")
-        sel = read().strip().lower().replace(",", " ").split()
-        if "all" in sel:
-            selected_workshops = workshops
-        else:
-            selected_workshops = []
-            seen_city_ids = set()
-            for token in sel:
-                if token.isdigit():
-                    i = int(token)
-                    if 0 < i <= len(workshops):
-                        w = workshops[i - 1]
-                        if w["city_id"] not in seen_city_ids:
-                            seen_city_ids.add(w["city_id"])
-                            selected_workshops.append(w)
-
+        workshop_choices = [
+            (w, f"{w['name']} (Workshop Lv.{w.get('level', 0)})", False)
+            for w in workshops
+        ]
+        selected_workshops = await tui_multi_select(
+            "Upgrade Units — Select Cities",
+            workshop_choices,
+            subtitle="Select one or more cities with a workshop",
+            allow_cancel=True,
+            require_one=True,
+            confirm_label="Continue",
+        )
         if not selected_workshops:
-            enter()
             return None
 
     jobs = []
     for w in selected_workshops:
-        print(f"\n=== City {w['name']} (id {w['city_id']}) ===")
         job = await run_workshop_upgrade_interface(
             session,
             w["city_id"],
@@ -459,6 +457,13 @@ async def UpgradeUnits(session, event, stdin_fd, predetermined_input):
     if not jobs:
         return None
 
+    plural = "city" if len(jobs) == 1 else "cities"
+    await tui_message(
+        "Upgrade Units",
+        f"Queued workshop upgrades for {len(jobs)} {plural}.",
+        level="success",
+    )
+
     return {
         "session": session,
         "jobs": jobs
@@ -466,41 +471,60 @@ async def UpgradeUnits(session, event, stdin_fd, predetermined_input):
 
 
 async def run_workshop_upgrade_interface(session, city_id, city_name, position, action_request, workshop_level=0):
-    print("\nWhat would you like to upgrade?")
-    print("[1] Units")
-    print("[2] Ships")
-
-    while True:
-        choice_input = read(msg="Choose option (1 or 2): ").strip()
-        if choice_input in ["1", "2"]:
-            break
-        print("Invalid option. Please choose 1 or 2.")
-
-    choice = int(choice_input)
-    filter_type = "tabUnits" if choice == 1 else "tabShips"
-    label = "units" if choice == 1 else "ships"
-
-    print(f"Workshop level: {workshop_level}")
+    workshop_level = int(workshop_level or 0)
+    filter_type = await tui_select(
+        f"Workshop — {city_name} (Lv.{workshop_level})",
+        [
+            ("tabUnits", "Units (Ground Army)"),
+            ("tabShips", "Ships (Fleet)"),
+        ],
+        subtitle="What would you like to upgrade?",
+        allow_cancel=True,
+        cancel_label="Skip / Back",
+    )
+    if filter_type is None:
+        return None
 
     response = await getWorkshopTab(session, city_id, position, action_request, filter_type)
 
     try:
         data = json.loads(response, strict=False)
-    except Exception as e:
-        enter()
+    except Exception:
+        await tui_message(
+            f"Workshop — {city_name}",
+            "Could not parse workshop data from the game.",
+            level="error",
+        )
         return None
 
     template_data = next((b[1] for b in data if isinstance(b, list) and b[0] == "updateTemplateData"), None)
     if not template_data:
-        enter()
+        await tui_message(
+            f"Workshop — {city_name}",
+            "Workshop data unavailable.",
+            level="error",
+        )
         return None
 
-    complete_data = template_data.get("completeData", {})
-    unit_details = template_data.get("unitDetails", {})
+    complete_data = template_data.get("completeData")
+    if not isinstance(complete_data, dict):
+        complete_data = {}
+    unit_details = template_data.get("unitDetails")
+    if not isinstance(unit_details, dict):
+        unit_details = {}
+
+    max_target_level = min(MAX_UPGRADE_LEVEL, workshop_level)
     tasks = []
 
     for unit_id, upgrades in complete_data.items():
-        unit_name = unit_details.get(str(unit_id), {}).get("unitName", f"Unit {unit_id}")
+        if not isinstance(upgrades, dict):
+            continue
+        unit_info = unit_details.get(str(unit_id))
+        unit_name = (
+            unit_info.get("unitName", f"Unit {unit_id}")
+            if isinstance(unit_info, dict)
+            else f"Unit {unit_id}"
+        )
 
         for upgrade_type, upgrade in upgrades.items():
             if not isinstance(upgrade, dict):
@@ -509,64 +533,89 @@ async def run_workshop_upgrade_interface(session, city_id, city_name, position, 
             cur = upgrade.get("currentLevel", {})
             nxt = upgrade.get("nextLevel", {})
             current_level = int(cur.get("upgradeLevel", 0))
-            if workshop_level <= current_level:
+            if max_target_level <= current_level:
                 continue
 
             tasks.append({
                 "unit": unit_name,
-                "type": upgrade.get("upgradeTypeDesc", ""),
+                "type": upgrade.get("upgradeTypeDesc", upgrade_type),
                 "from": current_level,
                 "to": int(nxt.get("upgradeLevel", 0)),
                 "effect_from": int(cur.get("upgradeEffect", 0)),
                 "effect_to": int(nxt.get("upgradeEffect", 0)),
-                "gold": nxt.get("goldCosts", "0"),
-                "crystal": nxt.get("crystalCosts", "0"),
+                "gold": str(nxt.get("goldCosts", "0")),
+                "crystal": str(nxt.get("crystalCosts", "0")),
                 "duration": nxt.get("duration", "?"),
                 "unitId": unit_id,
                 "upgradeType": upgrade_type
             })
 
     if not tasks:
-        print("\nNo upgrade options available in this city (workshop level may be too low).")
-        enter()
+        await tui_message(
+            f"Workshop — {city_name}",
+            "No upgrade options available in this city (workshop level may be too low or upgrades maxed).",
+            level="warning",
+        )
         return None
 
-    for idx, task in enumerate(tasks, start=1):
-        print(f"[{idx}] {task['unit']} ({task['type']}): Level {task['from']}")
+    task_choices = [
+        (
+            idx,
+            f"{t['unit']} ({t['type']}) — Lv.{t['from']} (max Lv.{max_target_level})",
+            False,
+        )
+        for idx, t in enumerate(tasks)
+    ]
+    selected_indices = await tui_multi_select(
+        f"Workshop — {city_name} (Lv.{workshop_level})",
+        task_choices,
+        subtitle="Select the unit/ship upgrades to queue",
+        allow_cancel=True,
+        require_one=True,
+        confirm_label="Set Targets",
+    )
+    if not selected_indices:
+        return None
 
-    print("\nEnter numbers separated by space (e.g., 1 3 5):")
-    selected_indexes = list(set(read().split()))  # deduplicate to avoid multiple selections of the same upgrade
-    selected_tasks = [tasks[int(i)-1] for i in selected_indexes if i.isdigit() and 0 < int(i) <= len(tasks)]
+    selected_tasks = [tasks[idx] for idx in selected_indices]
 
-    if not selected_tasks:
-        enter()
+    target_fields = []
+    for idx, t in enumerate(selected_tasks):
+        current_level = int(t["from"])
+        target_fields.append(
+            Field(
+                key=f"target_{idx}",
+                label=f"{t['unit']} ({t['type']}) [Lv.{current_level}]",
+                kind="int",
+                default=min(current_level + 1, max_target_level),
+                min_val=0,
+                max_val=max_target_level,
+                help_text=f"Target level ({current_level + 1}..{max_target_level}), or 0 to skip",
+                validator=(
+                    lambda v, cur=current_level, mx=max_target_level: (
+                        None
+                        if v == 0 or (cur < v <= mx)
+                        else f"Enter a level between {cur + 1} and {mx}, or 0 to skip."
+                    )
+                ),
+            )
+        )
+
+    targets_form = await tui_form(
+        f"Workshop — {city_name} Target Levels",
+        target_fields,
+        subtitle=f"Workshop Lv.{workshop_level} — Choose desired target level for each upgrade (0 to skip)",
+        submit_label="Review Plan",
+    )
+    if targets_form is None:
         return None
 
     upgrade_levels = {}
-    print("\nFor each selected unit, enter the desired target level.")
-    for idx, task in enumerate(selected_tasks):
-        current_level = int(task['from'])
-        max_target_level = min(25, workshop_level)
-        max_levels = max_target_level - current_level
-        if max_levels <= 0:
-
-            print(f"Cannot upgrade {task['unit']} ({task['type']}) - workshop too low or already max level ({current_level}).")
-            continue
-
-        while True:
-            target_input = read(msg=f"{idx + 1}. {task['unit']} ({task['type']}) - current level {current_level}, target level (max {max_target_level}), 0 to skip: ").strip()
-            try:
-                target_level = int(target_input)
-                if target_level == 0:
-                    break
-                if current_level < target_level <= max_target_level:
-                    levels = target_level - current_level
-                    upgrade_levels[idx] = levels
-                    break
-
-                print(f"Please enter a level between {current_level + 1} and {max_target_level}, or 0 to skip.")
-            except ValueError:
-                print("Invalid input. Please enter a number.")
+    for idx, t in enumerate(selected_tasks):
+        current_level = int(t["from"])
+        target_level = int(targets_form.get(f"target_{idx}") or 0)
+        if current_level < target_level <= max_target_level:
+            upgrade_levels[idx] = target_level - current_level
 
     queued_tasks = []
     total_gold = 0
@@ -575,7 +624,6 @@ async def run_workshop_upgrade_interface(session, city_id, city_name, position, 
     for idx, base_task in enumerate(selected_tasks):
         levels = upgrade_levels.get(idx, 0)
         if levels <= 0:
-
             continue
 
         try:
@@ -604,30 +652,46 @@ async def run_workshop_upgrade_interface(session, city_id, city_name, position, 
     selected_tasks = queued_tasks
 
     if not selected_tasks:
-        print("\nNo upgrades selected after target evaluation. Nothing to do.")
-        enter()
+        await tui_message(
+            f"Workshop — {city_name}",
+            "No upgrades selected after target evaluation. Nothing to do.",
+            level="info",
+        )
         return None
 
-    print("\nThe following individual upgrades will be queued:")
+    summary_lines = ["The following individual upgrades will be queued:"]
     for i, t in enumerate(selected_tasks, start=1):
-        print(f" [{i}] {t['unit']} ({t['type']}): Level {t.get('from','?')} -> {t.get('to','?')}")
+        summary_lines.append(
+            f"  [{i}] {t['unit']} ({t['type']}): Level {t.get('from', '?')} -> {t.get('to', '?')}"
+        )
+    summary_lines.extend([
+        "",
+        "Total estimated cost for all requested upgrades:",
+        f"  Gold:    {total_gold:,}",
+        f"  Crystal: {total_crystal:,}",
+        "",
+        "Proceed with these upgrades?",
+    ])
 
-    print("\nTotal estimated cost for all requested upgrades:")
-    print(f" - Gold: {total_gold:,} gold")
-    print(f" - Crystal: {total_crystal:,} crystal")
-
-    confirm = read(msg="\nProceed with these upgrades? (y/n): ").strip().lower()
-    if confirm != 'y':
-        print("Operation cancelled by user.")
-        enter()
+    confirmed = await tui_confirm(
+        f"Workshop — {city_name} Confirmation",
+        "\n".join(summary_lines),
+        default=True,
+    )
+    if not confirmed:
+        await tui_message(
+            f"Workshop — {city_name}",
+            "Operation cancelled by user.",
+            level="info",
+        )
         return None
 
     # the task reads the workshop and the current levels again: the config only holds the targets
     return {
         "city_id": city_id,
         "upgrades": [
-            {"unitId": str(task["unitId"]), "upgradeType": task["upgradeType"], "target": int(task["from"]) + upgrade_levels[idx]}
-            for idx, task in enumerate(base_tasks)
+            {"unitId": str(t["unitId"]), "upgradeType": t["upgradeType"], "target": int(t["from"]) + upgrade_levels[idx]}
+            for idx, t in enumerate(base_tasks)
             if upgrade_levels.get(idx, 0) > 0
         ],
     }

@@ -149,10 +149,8 @@ class TestIPCCompat(unittest.TestCase):
         session._task_manager = None
         return session
 
-    @patch("ikabot.function.killTasks.banner")
-    @patch("ikabot.function.killTasks.enter")
     @patch("ikabot.function.killTasks.updateProcessList")
-    def test_kill_tasks_save_one_and_all(self, mock_update_plist, _mock_enter, _mock_banner):
+    def test_kill_tasks_save_one_and_all(self, mock_update_plist):
         mock_update_plist.return_value = [
             {"pid": 1, "action": "alertAttacks", "date": 1700000000, "status": "running", "config": {"minutes": 20}},
             {"pid": 2, "action": "webServer", "date": 1700000000, "status": "running",
@@ -164,8 +162,9 @@ class TestIPCCompat(unittest.TestCase):
         one_path = os.path.join(tasks_dir, "PlayerOne_s74-es_webServer.json")
         all_path = os.path.join(tasks_dir, "PlayerOne_s74-es_all.json")
         with patch("sys.stdout", io.StringIO()):
-            # save the webServer config, then save all, then exit
-            asyncio.run(killTasks(session, threading.Event(), None, ["c", 2, "s", "a", 0]))
+            # Menu items: 1-3 stop tasks, 4 = view/save config, 5 = save all, 0 = exit
+            # Pick 4 (view/save), 2 (webServer), 'y' (confirm save), 5 (save all), 0 (exit)
+            asyncio.run(killTasks(session, threading.Event(), None, [4, 2, "y", 5, 0]))
 
         # a single task is saved as a plain --config file
         self.assertEqual(

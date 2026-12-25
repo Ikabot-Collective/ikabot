@@ -1,93 +1,132 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import json
+import re
 import time
 import traceback
 
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity, getInventoryItem
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.resources import getAvailableResources, getProductionPerHour
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asId, asInt, requireOwnCity
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_input,
+    tui_message,
+    tui_multi_select,
+    tui_select,
+)
 from ikabot.helpers.varios import wait, getDateTime
 
 
-def _get_donation_config(cities, donate_method, cityId):
+async def _get_donation_config(cities, donate_method, cityId, *, all_cities=False):
     """
-    Get donation configuration for a city.
+    Get donation configuration for a city (or shared across all selected cities).
 
     Parameters
     ----------
     cities : dict
     donate_method : int
-    cityId : int
+    cityId : str | int
+    all_cities : bool
 
     Returns
     -------
-    tuple[str|None, int|None]
-        (donation_type, percentage)
+    tuple[str|None, int|None] | None
+        (donation_type, percentage), or None if cancelled.
     """
-    initials = [material_name[0] for material_name in materials_names]
-    tradegood = cities[cityId]["tradegood"]
-    initial = initials[int(tradegood)]
-
-    print(
-        "In {} ({}), Do you wish to donate to the forest, to the trading good, to both or none? [f/t/b/n]".format(
-            cities[cityId]["name"], initial
-        )
-    )
-
-    f = "f"
-    t = "t"
-    b = "b"
-    n = "n"
-
-    rta = read(values=[f, f.upper(), t, t.upper(), b, b.upper(), n, n.upper()])
-    if rta.lower() == f:
-        donation_type = "resource"
-    elif rta.lower() == t:
-        donation_type = "tradegood"
-    elif rta.lower() == b:
-        donation_type = "both"
+    if all_cities:
+        subtitle = "Settings applied to all selected cities"
     else:
-        donation_type = None
-        percentage = None
-        return donation_type, percentage
-
-    if donate_method == 1:
-        print(
-            "What is the maximum percentage of your storage capacity that you wish to keep occupied? (the resources that exceed it, will be donated) (default: 80%)"
+        raw_tg = cities[cityId].get("tradegood", "")
+        tg_name = (
+            materials_names[int(raw_tg)]
+            if str(raw_tg).isdigit() and 0 <= int(raw_tg) < len(materials_names)
+            else ""
         )
-        percentage = read(min=0, max=100, empty=True)
+        subtitle = (
+            "{} ({})".format(cities[cityId]["name"], tg_name)
+            if tg_name
+            else cities[cityId]["name"]
+        )
+
+    target = await tui_select(
+        "Donation Bot — Target",
+        [
+            ("resource", "Forest (Saw mill)"),
+            ("tradegood", "Luxury mine (Tradegood)"),
+            ("both", "Both (split 50/50)"),
+            ("none", "None (disable donation)"),
+        ],
+        subtitle=subtitle,
+    )
+    if target is None:
+        return None
+    if target == "none":
+        return (None, None)
+
+    donation_type = target
+    if donate_method == 1:
+        percentage = await tui_input(
+            "Donation Bot — Storage Threshold",
+            "Max storage % to keep occupied (100 disables)",
+            subtitle=subtitle,
+            info="Wood exceeding this percentage of storage capacity will be donated.",
+            default=80,
+            digit=True,
+            min_val=0,
+            max_val=100,
+            allow_empty=True,
+        )
+        if percentage is None:
+            return None
         if percentage == "":
             percentage = 80
         elif percentage == 100:
             # if the user is ok with the storage being totally full, don't donate at all
-            donation_type = None
+            return (None, None)
     elif donate_method == 2:
-        print(
-            "What is the percentage of your production that you wish to donate? (enter 0 to disable donation for the town) (default: 50%)"
+        percentage = await tui_input(
+            "Donation Bot — Production Percentage",
+            "Percentage of wood production to donate (0 disables)",
+            subtitle=subtitle,
+            default=50,
+            digit=True,
+            min_val=0,
+            max_val=100,
+            allow_empty=True,
         )
-        percentage = read(min=0, max=100, empty=True)
+        if percentage is None:
+            return None
         if percentage == "":
             percentage = 50
         elif percentage == 0:
-            donation_type = None
-    elif donate_method == 3:
-        print(
-            "What is the amount would you like to donate? (enter 0 to disable donation for the town) (default: 10000)"
+            return (None, None)
+    else:
+        percentage = await tui_input(
+            "Donation Bot — Fixed Amount",
+            "Fixed wood amount to donate (0 disables)",
+            subtitle=subtitle,
+            default=10000,
+            digit=True,
+            min_val=0,
+            allow_empty=True,
         )
-        percentage = read(min=0, empty=True)
+        if percentage is None:
+            return None
         if percentage == "":
             percentage = 10000
         elif percentage == 0:
-            donation_type = None
+            return (None, None)
 
-    return donation_type, percentage
+    return (donation_type, int(percentage))
 
 
 DONATION_TYPES = {
@@ -310,112 +349,166 @@ async def donationBot(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    (cities_ids, cities) = await getIdsOfCities(session)
-    cities_dict = {}
-    initials = [material_name[0] for material_name in materials_names]
-    print(
-        "Enter how often you want to donate in minutes. (min = 1, default = 1 day)"
-    )
-    waiting_time = read(min=1, digit=True, default=1 * 24 * 60)
-    print(
-        """Which donation method would you like to use to donate automatically? (default = 1)
-(1) Donate exceeding percentage of your storage capacity
-(2) Donate a percentage of production
-(3) Donate specific amount
-    """
-    )
-    donate_method = read(min=1, max=3, digit=True, default=1)
-
-    print(
-        """Do you wish to apply the same donation configuration to all cities? (default = 1)
-(1) Apply same configuration to all cities
-(2) Define configuration separately for each city
-    """
-    )
-    apply_to_all = read(min=1, max=2, digit=True, default=1) == 1
-
-    # Get donation configuration
-    if apply_to_all:
-        # Ask for configuration once
-        donation_type, percentage = _get_donation_config(cities, donate_method, cities_ids[0])
-        # Apply to all cities
-        for cityId in cities_ids:
-            cities_dict[cityId] = {
-                "donation_type": donation_type,
-                "percentage": percentage,
-            }
-    else:
-        # Ask for each city separately
-        for cityId in cities_ids:
-            tradegood = cities[cityId]["tradegood"]
-            initial = initials[int(tradegood)]
-            print(
-
-                "In {} ({}), Do you wish to donate to the forest, to the trading good, to both or none? [f/t/b/n]".format(cities[cityId]["name"], initial)
+    try:
+        cities_ids, cities = await getIdsOfCities(session)
+        if not cities_ids:
+            await tui_message(
+                "Donation Bot",
+                "No cities found for this account.",
+                level="warning",
             )
-            f = "f"
-            t = "t"
-            b = "b"
-            n = "n"
+            return None
 
-            rta = read(values=[f, f.upper(), t, t.upper(), b, b.upper(), n, n.upper()])
-            if rta.lower() == f:
-                donation_type = "resource"
-            elif rta.lower() == t:
-                donation_type = "tradegood"
-            elif rta.lower() == b:
-                donation_type = "both"
+        settings = await tui_form(
+            "Donation Bot — Settings",
+            [
+                Field(
+                    key="waiting_time",
+                    label="Interval (minutes)",
+                    kind="int",
+                    default=24 * 60,
+                    min_val=1,
+                    required=True,
+                    help_text="How often to donate in minutes (default: 1440 = 1 day)",
+                ),
+                Field(
+                    key="donate_method",
+                    label="Donation method",
+                    kind="select",
+                    default=1,
+                    required=True,
+                    choices=[
+                        (1, "Exceeding % of storage capacity"),
+                        (2, "Percentage of wood production"),
+                        (3, "Fixed wood amount"),
+                    ],
+                ),
+                Field(
+                    key="apply_to_all",
+                    label="City configuration",
+                    kind="select",
+                    default=True,
+                    required=True,
+                    choices=[
+                        (True, "Apply same configuration to selected cities"),
+                        (False, "Configure each city separately"),
+                    ],
+                ),
+            ],
+            submit_label="Continue",
+        )
+        if settings is None:
+            return None
+
+        waiting_time = int(settings["waiting_time"])
+        donate_method = int(settings["donate_method"])
+        apply_to_all = bool(settings["apply_to_all"])
+        cities_dict = {}
+
+        if apply_to_all:
+            city_choices = []
+            for cid in cities_ids:
+                raw_tg = cities[cid].get("tradegood", "")
+                tg_name = (
+                    materials_names[int(raw_tg)]
+                    if str(raw_tg).isdigit() and 0 <= int(raw_tg) < len(materials_names)
+                    else ""
+                )
+                label = (
+                    "{} ({})".format(cities[cid]["name"], tg_name)
+                    if tg_name
+                    else cities[cid]["name"]
+                )
+                city_choices.append((cid, label, True))
+            selected_ids = await tui_multi_select(
+                "Donation Bot — Select Cities",
+                city_choices,
+                subtitle="Toggle cities to participate in automatic donations",
+                require_one=False,
+                confirm_label="Continue",
+            )
+            if selected_ids is None:
+                return None
+            if not selected_ids:
+                await tui_message(
+                    "Donation Bot",
+                    "No cities selected.",
+                    level="warning",
+                )
+                return None
+
+            cfg = await _get_donation_config(
+                cities, donate_method, selected_ids[0], all_cities=True
+            )
+            if cfg is None:
+                return None
+            donation_type, percentage = cfg
+            selected_set = set(selected_ids)
+            for cityId in cities_ids:
+                if cityId in selected_set:
+                    cities_dict[cityId] = {
+                        "donation_type": donation_type,
+                        "percentage": percentage,
+                    }
+                else:
+                    cities_dict[cityId] = {
+                        "donation_type": None,
+                        "percentage": None,
+                    }
+        else:
+            for cityId in cities_ids:
+                cfg = await _get_donation_config(cities, donate_method, cityId)
+                if cfg is None:
+                    return None
+                donation_type, percentage = cfg
+                cities_dict[cityId] = {
+                    "donation_type": donation_type,
+                    "percentage": percentage,
+                }
+
+        method_labels = {
+            1: "Exceeding storage %",
+            2: "% of production",
+            3: "Fixed wood amount",
+        }
+        summary_lines = [
+            "Interval: Every {} minute(s)".format(waiting_time),
+            "Method:   {}".format(method_labels[donate_method]),
+            "",
+            "Cities:",
+        ]
+        for cityId in cities_ids:
+            entry = cities_dict[cityId]
+            if entry["donation_type"] is None:
+                desc = "Disabled"
             else:
-                donation_type = None
-                percentage = None
+                unit = "%" if donate_method in (1, 2) else " wood"
+                desc = "{} ({}{})".format(entry["donation_type"], entry["percentage"], unit)
+            summary_lines.append("  {}: {}".format(cities[cityId]["name"], desc))
 
-            if donation_type is not None and donate_method == 1:
-                print(
+        proceed = await tui_confirm(
+            "Confirm Donation Bot",
+            "\n".join(summary_lines),
+            default=True,
+            yes_label="Start Donation Bot",
+            no_label="Cancel",
+        )
+        if not proceed:
+            return None
 
-                    "What is the maximum percentage of your storage capacity that you wish to keep occupied? (the resources that exceed it, will be donated) (default: 80%)"
+        await tui_message(
+            "Donation Bot Scheduled",
+            "Will donate every {} minute(s).".format(waiting_time),
+            level="success",
+        )
+    except KeyboardInterrupt:
+        return None
 
-                )
-                percentage = read(min=0, max=100, empty=True)
-                if percentage == "":
-                    percentage = 80
-                elif (
-                    percentage == 100
-                ):  # if the user is ok with the storage beeing totally full, don't donate at all
-                    donation_type = None
-            elif donation_type is not None and donate_method == 2:
-                print(
-
-                    "What is the percentage of your production that you wish to donate? (enter 0 to disable donation for the town) (default: 50%)"
-
-                )
-                percentage = read(
-                    min=0, max=100, empty=True
-                )
-                if percentage == "":
-                    percentage = 50
-                elif percentage == 0:
-                    donation_type = None
-            elif donation_type is not None and donate_method == 3:
-                print(
-
-                    "What is the amount would you like to donate? (enter 0 to disable donation for the town) (default: 10000)"
-
-                )
-                percentage = read(
-                    min=0, empty=True
-                )  # no point changing the variable's name everywhere just for this
-                if percentage == "":
-                    percentage = 10000
-                elif percentage == 0:
-                    donation_type = None
-
-            cities_dict[cityId] = {
-                "donation_type": donation_type,
-                "percentage": percentage,
-            }
-
-    print("I will donate every {} minutes.".format(waiting_time))
-    enter()
-    return {"session": session, "cities_ids": cities_ids, "cities_dict": cities_dict, "waiting_time": waiting_time, "donate_method": donate_method}
+    return {
+        "session": session,
+        "cities_ids": cities_ids,
+        "cities_dict": cities_dict,
+        "waiting_time": waiting_time,
+        "donate_method": donate_method,
+    }
 

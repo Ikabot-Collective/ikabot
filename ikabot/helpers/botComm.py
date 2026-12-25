@@ -152,6 +152,51 @@ async def updateDiscordData(session, event=None, stdin_fd=None, predetermined_in
     if event is not None and stdin_fd is not None:
         sys.stdin = os.fdopen(stdin_fd, closefd=False)
     config.predetermined_input = predetermined_input
+
+    from ikabot.helpers.tui.prompts import is_interactive_tty
+
+    if is_interactive_tty():
+        from ikabot.helpers.tui.components import tui_input, tui_message
+
+        info_text = (
+            "To create a Discord webhook:\n"
+            "1. Open your Discord server settings > Integrations > Webhooks\n"
+            "2. Click 'New Webhook', choose a channel, and copy the webhook URL"
+        )
+        raw_url = await tui_input(
+            "Configure Discord Webhook",
+            "Webhook URL",
+            info=info_text,
+            allow_empty=True,
+        )
+        webhook_url = (str(raw_url).strip() if raw_url is not None else "")
+        if not webhook_url:
+            if event is not None:
+                event.set()
+            return False
+        discord_data = {"discord": {"webhookUrl": webhook_url}}
+        await _set_session_data_async(session, discord_data, shared=True)
+        try:
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                await client.post(
+                    webhook_url,
+                    json={"content": "Discord notifications successfully configured for ikabot."},
+                )
+            await tui_message(
+                "Discord Configured",
+                "A test message was sent to your Discord channel.",
+                level="success",
+            )
+        except Exception:
+            await tui_message(
+                "Discord Webhook Saved",
+                "Webhook URL saved, but the test message could not be sent. Please verify the URL.",
+                level="warning",
+            )
+        if event is not None:
+            event.set()
+        return True
+
     banner()
     print("To create a Discord webhook:")
     print("1. Open your Discord server settings > Integrations > Webhooks")
@@ -176,6 +221,9 @@ async def updateDiscordData(session, event=None, stdin_fd=None, predetermined_in
     if event is not None:
         event.set()
     return True
+
+
+updateDiscordData._tui_native = True
 
 
 async def sendToBotDebug(session, msg, debugON):
@@ -350,6 +398,24 @@ async def checkTelegramData(session):
     else:
         if not getattr(session, "padre", False):  # stop asking people if process is detached
             return False
+
+        from ikabot.helpers.tui.prompts import is_interactive_tty
+
+        if is_interactive_tty():
+            from ikabot.helpers.tui.components import tui_confirm
+
+            want = await tui_confirm(
+                "Telegram Credentials Required",
+                "You must provide valid credentials to communicate by Telegram.\n"
+                "You require the token of the bot you are going to use.\n\n"
+                "Will you provide the credentials now?",
+                default=False,
+                info="Guide: https://github.com/Ikabot-Collective/ikabot",
+            )
+            if not want:
+                return False
+            return await updateTelegramData(session)
+
         banner()
         print("You must provide valid credentials to communicate by telegram.")
         print("You require the token of the bot you are going to use.")
@@ -375,6 +441,156 @@ async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_i
     if event is not None and stdin_fd is not None:
         sys.stdin = os.fdopen(stdin_fd, closefd=False)  # give process access to terminal
     config.predetermined_input = predetermined_input
+
+    from ikabot.helpers.tui.prompts import is_interactive_tty
+
+    if is_interactive_tty():
+        from ikabot.helpers.tui.components import tui_confirm, tui_input, tui_message
+
+        info_text = (
+            "To create your own Telegram bot:\n"
+            "https://core.telegram.org/bots#3-how-do-i-create-a-bot\n\n"
+            "1. Talk to @BotFather in Telegram, send /newbot and choose the bot's name.\n"
+            "2. Obtain your new bot's token.\n"
+            "3. Remember to keep the token secret!"
+        )
+        raw_token = await tui_input(
+            "Configure Telegram Bot",
+            "Bot's token",
+            info=info_text,
+            allow_empty=True,
+        )
+        if raw_token is None:
+            if event is not None:
+                event.set()
+            return False
+        botToken = str(raw_token).replace(" ", "").strip()
+        if not botToken:
+            await tui_message(
+                "Invalid Telegram Bot",
+                "Invalid Telegram bot, try again.",
+                level="error",
+            )
+            if event is not None:
+                event.set()
+            return False
+
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            try:
+                updates = (
+                    await client.get(
+                        "https://api.telegram.org/bot{}/getUpdates".format(botToken)
+                    )
+                ).json()
+                me = (
+                    await client.get("https://api.telegram.org/bot{}/getMe".format(botToken))
+                ).json()
+            except Exception as exc:
+                err_msg = str(exc).replace(botToken, "<botToken>")
+                await tui_message(
+                    "Telegram API Error",
+                    f"Could not validate Telegram bot token: {err_msg}",
+                    level="error",
+                )
+                if event is not None:
+                    event.set()
+                return False
+
+            if "ok" not in updates or updates["ok"] is False or not me.get("ok", True):
+                await tui_message(
+                    "Invalid Telegram Bot",
+                    "Invalid Telegram bot, try again.",
+                    level="error",
+                )
+                if event is not None:
+                    event.set()
+                return False
+
+            rand = str(random.randint(0, 9999)).zfill(4)
+            bot_username = (me.get("result") or {}).get("username", "")
+            user_id = None
+            first_prompt = True
+
+            while user_id is None:
+                if first_prompt:
+                    first_prompt = False
+                    prompt_title = "Verify Telegram Bot"
+                    prompt_msg = (
+                        f"{bcolors.GREEN}SUCCESS!{bcolors.ENDC} Telegram token is good!\n\n"
+                        f"4. Send your bot the command {bcolors.BLUE}/ikabot {rand}{bcolors.ENDC} on Telegram.\n"
+                        f"Your bot's username is @{bot_username}\n\n"
+                        "Select 'Check Now' after sending the command."
+                    )
+                    yes_lbl = "Check Now"
+                else:
+                    prompt_title = "Waiting for Telegram Command"
+                    prompt_msg = (
+                        f"Did not find command {bcolors.BLUE}/ikabot {rand}{bcolors.ENDC} "
+                        f"from @{bot_username} yet.\n\n"
+                        "Send the command on Telegram and select 'Check Again'."
+                    )
+                    yes_lbl = "Check Again"
+
+                proceed = await tui_confirm(
+                    prompt_title,
+                    prompt_msg,
+                    default=True,
+                    yes_label=yes_lbl,
+                    no_label="Cancel",
+                )
+                if not proceed:
+                    await tui_message(
+                        "Telegram Verification Failed",
+                        f"Did not verify command /ikabot {rand}.",
+                        level="warning",
+                    )
+                    if event is not None:
+                        event.set()
+                    return False
+
+                try:
+                    updates = (
+                        await client.get(
+                            "https://api.telegram.org/bot{}/getUpdates".format(botToken)
+                        )
+                    ).json()
+                except Exception as exc:
+                    err_msg = str(exc).replace(botToken, "<botToken>")
+                    await tui_message(
+                        "Telegram API Error",
+                        f"Could not fetch updates from Telegram: {err_msg}",
+                        level="error",
+                    )
+                    if event is not None:
+                        event.set()
+                    return False
+
+                for update in updates.get("result") or []:
+                    if "message" in update and "text" in update["message"]:
+                        if update["message"]["text"].strip() == f"/ikabot {rand}":
+                            user_id = update["message"]["chat"]["id"]
+                            break
+
+        telegram_data = {
+            "telegram": {
+                "botToken": botToken,
+                "chatId": str(user_id),
+            }
+        }
+        await _set_session_data_async(session, telegram_data, shared=True)
+        await sendToBot(
+            session, "You have successfully set up Telegram with ikabot.", Token=True
+        )
+        await tui_message(
+            "Telegram Configured",
+            "A message was sent to you on Telegram informing you about the successful setup of the Telegram bot.\n\n"
+            "If you did not receive any message on Telegram then something has gone wrong and you will need to set up the Telegram data again!",
+            level="success",
+        )
+        if event is not None:
+            event.set()
+        return True
+
     banner()
     print(
         "To create your own Telegram bot, read this: https://core.telegram.org/bots#3-how-do-i-create-a-bot"
@@ -464,3 +680,6 @@ async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_i
     if event is not None:
         event.set()  # give main process control before exiting
     return True
+
+
+updateTelegramData._tui_native = True

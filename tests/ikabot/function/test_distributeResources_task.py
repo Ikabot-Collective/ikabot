@@ -1,7 +1,12 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from ikabot.function.distributeResources import do_it, plan_routes, prepare_distributeResources
+from ikabot.function.distributeResources import (
+    distributeResources,
+    do_it,
+    plan_routes,
+    prepare_distributeResources,
+)
 
 # Alpha and Gamma produce wine, Beta crystal
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha", "tradegood": 1}, "222": {"name": "Beta", "tradegood": 3},
@@ -90,6 +95,51 @@ class TestDistributeResourcesTask(unittest.IsolatedAsyncioTestCase):
         await do_it.__wrapped__(MagicMock(), resource=1, routes=ROUTES, useFreighters=False)
         mock_plan.assert_not_called()
         self.assertEqual(mock_execute.call_args.args[1:], (ROUTES, False))
+
+
+@patch("ikabot.function.distributeResources.plan_routes", new_callable=AsyncMock, return_value=ROUTES)
+@patch("ikabot.function.distributeResources.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestDistributeResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_at_any_step_returns_none(self, *_mocks):
+        session = MagicMock()
+        # Cancel on ship type
+        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await distributeResources(session, None, None, []))
+        # Cancel on ignoreCities
+        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[False, 0]), \
+                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await distributeResources(session, None, None, []))
+        # Cancel on final confirm
+        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[False, 0]), \
+                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})), \
+                patch("ikabot.function.distributeResources.tui_confirm", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await distributeResources(session, None, None, []))
+
+    async def test_nothing_to_distribute_shows_message_and_returns_none(self, _ids, _own, mock_plan):
+        mock_plan.side_effect = ValueError("there is nothing to distribute")
+        session = MagicMock()
+        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[False, 1, "producers"]), \
+                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})), \
+                patch("ikabot.function.distributeResources.tui_message", new_callable=AsyncMock) as mock_msg:
+            cfg = await distributeResources(session, None, None, [])
+        self.assertIsNone(cfg)
+        mock_msg.assert_awaited_once()
+
+    async def test_valid_config_round_trips_through_prepare(self, *_mocks):
+        session = MagicMock()
+        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[True, 1, "producers"]), \
+                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})), \
+                patch("ikabot.function.distributeResources.tui_confirm", new_callable=AsyncMock, return_value=True):
+            cfg = await distributeResources(session, None, None, [])
+        self.assertIsNotNone(cfg)
+        self.assertIs(cfg["session"], session)
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_distributeResources(session, **clean)
+        self.assertEqual(
+            prepared,
+            {"resource": "wine", "mode": "producers", "cities_ids": ["111", "222"], "useFreighters": True},
+        )
 
 
 if __name__ == "__main__":

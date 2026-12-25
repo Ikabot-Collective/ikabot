@@ -72,17 +72,87 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
             "resource": {"name": "Saw mill", "level": 10, "donated": 0, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
             "tradegood": {"name": "Quarry", "level": 10, "donated": 0, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
         }
-        # Pick donation_type=1 (resource), amount="half" -> 1 // 2 == 0 -> returns None cleanly
-        reads = iter([1, "half"])
+        # Pick donation_type="resource", amount="half" -> 1 // 2 == 0 -> returns None cleanly
         session = MagicMock()
         with (
-            patch.object(mod, "banner"),
             patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city_one_wood),
             patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info),
-            patch.object(mod, "read", side_effect=lambda *a, **k: next(reads)),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="resource"),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value="half"),
         ):
             cfg = await donate(session, None, None, [])
         self.assertIsNone(cfg)
+
+    async def test_configurator_cancel_and_both_upgrading_return_none(self):
+        from ikabot.function import donate as mod
+
+        city = {"id": "111", "name": "Alpha", "availableResources": [5000, 0, 0, 0, 0]}
+        full_info = {
+            "islandId": "77",
+            "woodOnInventory": 100,
+            "resource": {"name": "Saw mill", "level": 10, "donated": 500, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
+            "tradegood": {"name": "Quarry", "level": 10, "donated": 200, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
+        }
+        session = MagicMock()
+        # Cancel on chooseCity
+        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await donate(session, None, None, []))
+        # Cancel on target select
+        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
+                patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info), \
+                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await donate(session, None, None, []))
+        # Cancel on amount input
+        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
+                patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info), \
+                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="resource"), \
+                patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await donate(session, None, None, []))
+        # Both upgrading shows tui_message and returns None
+        upgrading_info = {
+            "islandId": "77",
+            "woodOnInventory": 0,
+            "resource": {"name": "Saw mill", "level": 10, "donated": 0, "needed": 1000, "upgrading": True, "endUpgradeTime": 3600},
+            "tradegood": {"name": "Quarry", "level": 10, "donated": 0, "needed": 1000, "upgrading": True, "endUpgradeTime": 7200},
+        }
+        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
+                patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=upgrading_info), \
+                patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg:
+            self.assertIsNone(await donate(session, None, None, []))
+        mock_msg.assert_awaited_once()
+
+    async def test_configurator_valid_config_round_trips_through_prepare(self):
+        from ikabot.function import donate as mod
+
+        city = {"id": "111", "name": "Alpha", "availableResources": [5000, 0, 0, 0, 0]}
+        full_info = {
+            "islandId": "77",
+            "woodOnInventory": 250,
+            "resource": {"name": "Saw mill", "level": 10, "donated": 500, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
+            "tradegood": {"name": "Quarry", "level": 10, "donated": 200, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
+        }
+        session = MagicMock()
+        with (
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="tradegood"),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value="all") as mock_input,
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch("ikabot.function.donate.getCityById", new_callable=AsyncMock, return_value=city),
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+        ):
+            cfg = await donate(session, None, None, [])
+            self.assertIsNotNone(cfg)
+            self.assertIs(cfg["session"], session)
+            self.assertTrue(cfg["show_results"])
+            # Verify available wood appears in tui_input info and additional_values supports all/half
+            self.assertIn("5.000", mock_input.await_args.kwargs["info"])
+            self.assertIn("all", mock_input.await_args.kwargs["additional_values"])
+            self.assertIn("half", mock_input.await_args.kwargs["additional_values"])
+
+            clean = {k: v for k, v in cfg.items() if k != "session"}
+            prepared = await prepare_donate(session, **clean)
+        self.assertEqual(prepared, {"city_id": "111", "type": "tradegood", "amount": 5000})
 
 
 if __name__ == "__main__":

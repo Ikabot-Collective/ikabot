@@ -1,7 +1,13 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from ikabot.function.activateMiracle import do_it, prepare_activateMiracle, wonder_type
+from ikabot.function.activateMiracle import (
+    activateMiracle,
+    chooseIsland,
+    do_it,
+    prepare_activateMiracle,
+    wonder_type,
+)
 
 
 def wonder(number, name, level, city_id="111", available=True):
@@ -88,6 +94,116 @@ class TestActivateMiracleTask(unittest.IsolatedAsyncioTestCase):
         mock_activate.assert_not_called()
         mock_wait.assert_not_called()
         mock_bot.assert_called_once()
+
+
+class TestActivateMiracleConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_no_miracles_available_shows_warning_and_returns_none(self):
+        session = MagicMock()
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[]),
+            patch("ikabot.function.activateMiracle.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            self.assertIsNone(await activateMiracle(session, None, None, []))
+        mock_msg.assert_awaited_once()
+        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "warning")
+
+    async def test_cancel_at_selection_or_confirm_returns_none(self):
+        session = MagicMock()
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[HERMES, FORGE]),
+            patch("ikabot.function.activateMiracle.tui_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await activateMiracle(session, None, None, []))
+
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[HERMES]),
+            patch("ikabot.function.activateMiracle.tui_select", new_callable=AsyncMock, return_value=HERMES),
+            patch("ikabot.function.activateMiracle.tui_confirm", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await activateMiracle(session, None, None, []))
+
+    async def test_available_miracle_activates_and_schedules_round_trip(self):
+        session = MagicMock()
+        activation_resp = [
+            None,
+            [None, ["ok"]],
+            [None, {"cd": {"countdown": {"enddate": "2000", "currentdate": "1000"}}}],
+        ]
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[HERMES, FORGE]),
+            patch("ikabot.function.activateMiracle.tui_select", new_callable=AsyncMock, return_value=HERMES),
+            patch(
+                "ikabot.function.activateMiracle.tui_confirm",
+                new_callable=AsyncMock,
+                side_effect=[True, True, True],  # activate now, reactivate again, confirm duration
+            ),
+            patch("ikabot.function.activateMiracle.activateMiracleHttpCall", new_callable=AsyncMock, return_value=activation_resp) as mock_act,
+            patch("ikabot.function.activateMiracle.tui_input", new_callable=AsyncMock, return_value=2),
+            patch("ikabot.function.activateMiracle.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await activateMiracle(session, None, None, [])
+
+        mock_act.assert_awaited_once_with(session, HERMES)
+        self.assertEqual(mock_msg.await_count, 2)
+        self.assertEqual(cfg, {"session": session, "wonder": "5", "iterations": 2})
+
+        with patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[HERMES, FORGE]):
+            prepared = await prepare_activateMiracle(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(prepared, {"wonder": "5", "iterations": 2})
+
+    async def test_available_miracle_one_shot_returns_none(self):
+        session = MagicMock()
+        activation_resp = [None, [None, ["ok"]], [None, {}]]
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[HERMES]),
+            patch("ikabot.function.activateMiracle.tui_select", new_callable=AsyncMock, return_value=HERMES),
+            patch("ikabot.function.activateMiracle.tui_confirm", new_callable=AsyncMock, side_effect=[True, False]),
+            patch("ikabot.function.activateMiracle.activateMiracleHttpCall", new_callable=AsyncMock, return_value=activation_resp),
+            patch("ikabot.function.activateMiracle.tui_message", new_callable=AsyncMock),
+        ):
+            self.assertIsNone(await activateMiracle(session, None, None, []))
+
+    async def test_cooldown_miracle_schedules_and_round_trips_through_prepare(self):
+        session = MagicMock()
+        cooldown_hermes = wonder("5", "Temple of Hermes", 3, available=False)
+
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[cooldown_hermes]),
+            patch("ikabot.function.activateMiracle.tui_select", new_callable=AsyncMock, return_value=cooldown_hermes),
+            patch("ikabot.function.activateMiracle.tui_confirm", new_callable=AsyncMock, side_effect=[True, True, True]),
+            patch("ikabot.function.activateMiracle.tui_input", new_callable=AsyncMock, return_value=2),
+            patch("ikabot.function.activateMiracle.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await activateMiracle(session, None, None, [])
+
+        self.assertEqual(cfg, {"session": session, "wonder": "5", "iterations": 3})
+        mock_msg.assert_awaited_once()
+
+        with patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[cooldown_hermes]):
+            prepared = await prepare_activateMiracle(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(prepared, {"wonder": "5", "iterations": 3})
+
+        # Single-shot on cooldown (reactivate=False) -> iterations=1
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[cooldown_hermes]),
+            patch("ikabot.function.activateMiracle.tui_select", new_callable=AsyncMock, return_value=cooldown_hermes),
+            patch("ikabot.function.activateMiracle.tui_confirm", new_callable=AsyncMock, side_effect=[True, False]),
+            patch("ikabot.function.activateMiracle.tui_message", new_callable=AsyncMock),
+        ):
+            cfg_once = await activateMiracle(session, None, None, [])
+        self.assertEqual(cfg_once, {"session": session, "wonder": "5", "iterations": 1})
+
+        # Cancel on reactivate prompt -> None
+        with (
+            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[cooldown_hermes]),
+            patch("ikabot.function.activateMiracle.tui_select", new_callable=AsyncMock, return_value=cooldown_hermes),
+            patch("ikabot.function.activateMiracle.tui_confirm", new_callable=AsyncMock, side_effect=[True, None]),
+        ):
+            self.assertIsNone(await activateMiracle(session, None, None, []))
 
 
 if __name__ == "__main__":

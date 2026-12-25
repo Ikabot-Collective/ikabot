@@ -8,10 +8,10 @@ import traceback
 import re
 
 from ikabot.config import *
-from ikabot.helpers.botComm import *
-from ikabot.helpers.gui import bcolors, enter
+from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
 from ikabot.helpers.signals import setInfoSignal
+from ikabot.helpers.tui import tui_confirm, tui_message, tui_multi_select
 from ikabot.helpers.varios import getDateTime, timeStringToSec, wait
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asBool, requireOwnCity
@@ -531,70 +531,92 @@ async def loginDaily(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    banner()
-    wine_city = None
     wood_city = None
     luxury_city = None
     favour_tasks = []
     collect_ambrosia = False
 
-    print("Choose the city where the daily login bonus wine will be sent:")
-    wine_city = await chooseCity(session)
-    print("Do you want to automatically activate the cinetheatre bonus? (Y|N)")
-    choice = read(values=["y", "Y", "n", "N"])
-    if choice in ["y", "Y"]:
+    try:
+        wine_city = await chooseCity(
+            session,
+            title="Login Daily — Daily Bonus Wine City",
+            allow_none=True,
+        )
+        if wine_city is None:
+            return None
 
-        # choose city for wood
-        print("Choose the city where the wood bonus will be activated:")
-        wood_city = await chooseCity(session)
-
-        # choose city for luxury resource
-        print("Choose the city where the luxury resource bonus will be activated:")
-        luxury_city = await chooseCity(session)
-    print("Do you want to automatically collect the 'Divine Imagination' ambrosia bonus? (Y|N)")
-    choice = read(values=["y", "Y", "n", "N"])
-    if choice in ["y", "Y"]:
-        collect_ambrosia = True
-    print("Do you want to collect the favour automatically? (Y|N)")
-    choice = read(values=["y", "Y", "n", "N"])
-    if choice in ["y", "Y"]:
-        favour_tasks = list(TASK_FUNCTIONS.keys())
-
-        def modify_tasks():
-            banner()
-            print(
-                "Choose which daily tasks will be done/collected by Ikabot automatically."
+        use_cinetheatre = await tui_confirm(
+            "Login Daily",
+            "Do you want to automatically activate the cinetheatre bonus?",
+            default=False,
+        )
+        if use_cinetheatre is None:
+            return None
+        if use_cinetheatre:
+            wood_city = await chooseCity(
+                session,
+                title="Login Daily — Cinetheatre Wood Bonus City",
+                allow_none=True,
             )
-            print(
-                f"Tasks in {bcolors.BLUE}blue{bcolors.ENDC} WILL be done automatically, tasks in {bcolors.STONE}grey{bcolors.ENDC} WILL NOT be done."
-            )
-            print("Press [ENTER] or type in [Y] to confirm selection")
-            for i, task_name in enumerate(TASK_FUNCTIONS.keys()):
-                if task_name in favour_tasks:
-                    print(i + 1, ") ", bcolors.BLUE, TASK_NAMES[task_name], bcolors.ENDC)
-                else:
-                    print(i + 1, ") ", bcolors.STONE, TASK_NAMES[task_name], bcolors.ENDC)
-            choice = read(
-                min=1,
-                max=len(TASK_FUNCTIONS),
-                empty=True,
-                digit=True,
-                additionalValues=["y", "Y"],
-            )
-            if not choice or str(choice).lower() == "y":
-                return
-            choice = int(choice) - 1
-            task_key = list(TASK_FUNCTIONS.keys())[choice]
-            if task_key in favour_tasks:
-                favour_tasks.remove(task_key)
-            else:
-                favour_tasks.append(task_key)
-            return modify_tasks()
+            if wood_city is None:
+                return None
 
-        modify_tasks()
+            luxury_city = await chooseCity(
+                session,
+                title="Login Daily — Cinetheatre Luxury Resource Bonus City",
+                allow_none=True,
+            )
+            if luxury_city is None:
+                return None
 
-    print("I will do the thing.")
-    enter()
+        collect_ambrosia = await tui_confirm(
+            "Login Daily",
+            "Do you want to automatically collect the 'Divine Imagination' ambrosia bonus?",
+            default=False,
+        )
+        if collect_ambrosia is None:
+            return None
+
+        collect_favour = await tui_confirm(
+            "Login Daily",
+            "Do you want to collect the favour automatically?",
+            default=True,
+        )
+        if collect_favour is None:
+            return None
+        if collect_favour:
+            task_choices = [
+                (key, TASK_NAMES[key], True) for key in TASK_FUNCTIONS.keys()
+            ]
+            selected_tasks = await tui_multi_select(
+                "Login Daily — Favour Tasks",
+                task_choices,
+                subtitle="Choose which daily tasks will be done/collected by Ikabot automatically.",
+                allow_cancel=True,
+                require_one=False,
+                confirm_label="Confirm",
+            )
+            if selected_tasks is None:
+                return None
+            favour_tasks = list(selected_tasks)
+            if "complete" in favour_tasks:
+                favour_tasks.remove("complete")
+                favour_tasks.append("complete")
+
+        summary_lines = [
+            f"Daily bonus wine city: {wine_city.get('name', wine_city['id'])}",
+            f"Cinetheatre wood city: {wood_city.get('name', wood_city['id']) if wood_city else 'Disabled'}",
+            f"Cinetheatre luxury city: {luxury_city.get('name', luxury_city['id']) if luxury_city else 'Disabled'}",
+            f"Divine Imagination ambrosia: {'Enabled' if collect_ambrosia else 'Disabled'}",
+            f"Favour tasks: {', '.join(TASK_NAMES[k] for k in favour_tasks) if favour_tasks else 'Disabled'}",
+        ]
+        await tui_message(
+            "Login Daily",
+            "Daily login automation configured:\n\n" + "\n".join(summary_lines),
+            level="success",
+        )
+    except KeyboardInterrupt:
+        return None
 
     return {
         "session": session,

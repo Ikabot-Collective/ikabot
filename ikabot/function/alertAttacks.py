@@ -7,13 +7,14 @@ import re
 import time
 import traceback
 
+from ikabot.config import actionRequest
 from ikabot.executor.context import get_current_task_id
 from ikabot.function.vacationMode import activateVacationMode
-from ikabot.helpers.botComm import *
-from ikabot.helpers.gui import enter
+from ikabot.helpers.botComm import checkTelegramData, getUserResponse, sendToBot
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asInt, requireNotifications
+from ikabot.helpers.tui import tui_input, tui_message
 from ikabot.helpers.varios import daysHoursMinutes
 
 
@@ -188,16 +189,22 @@ async def alertAttacks(session, event, stdin_fd, predetermined_input):
     if await checkTelegramData(session) is False:
         return None
 
-    banner()
     default = 20
-    minutes = read(
-        msg=
-            "How often should I search for attacks?(min:3, default: {:d}): ".format(default),
-        min=3,
+    minutes = await tui_input(
+        "Alert Attacks",
+        "Check interval (minutes)",
+        subtitle="How often should Ikabot check for incoming hostile movements?",
         default=default,
+        digit=True,
+        min_val=3,
     )
-    # min_units = read(msg=_('Attacks with less than how many units should be ignored? (default: 0): '), digit=True, default=0)
-    print("I will check for attacks every {:d} minutes".format(minutes))
-    enter()
+    if minutes is None:
+        return None
+
+    await tui_message(
+        "Alert Attacks",
+        "I will check for attacks every {:d} minutes.".format(minutes),
+        level="success",
+    )
     return {"session": session, "minutes": minutes}
 

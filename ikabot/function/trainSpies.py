@@ -16,6 +16,14 @@ from ikabot.helpers.market import getGold
 from ikabot.helpers.pedirInfo import *
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, asInt, requireOwnCity
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_message,
+    tui_select,
+    tui_view,
+)
 from ikabot.helpers.varios import *
 
 CRYSTAL = 3  # index of crystal in the 5 resource list
@@ -447,7 +455,7 @@ class SpyTrainer:
         await sendToBot(self.session, msg)
 
 
-def _print_results_table(results):
+def _format_results_table(results):
     status_colors = {
         "OK": bcolors.GREEN,
         "TRAINED": bcolors.BLUE,
@@ -457,16 +465,23 @@ def _print_results_table(results):
         "ERROR": bcolors.RED,
     }
     col_city = max([8] + [len(r["name"]) for r in results])
-    print()
-    print("{:<{w}}  {:<7}  Note".format("City", "Status", w=col_city))
-    print("─" * (col_city + 50))
+    lines = [
+        "{:<{w}}  {:<7}  Note".format("City", "Status", w=col_city),
+        "─" * (col_city + 50),
+    ]
     for r in results:
         color = status_colors.get(r["status"], "")
-        print(
+        lines.append(
             "{:<{w}}  {}{:<7}{}  {}".format(
                 r["name"], color, r["status"], bcolors.ENDC, r["note"], w=col_city
             )
         )
+    return "\n".join(lines)
+
+
+def _print_results_table(results):
+    print()
+    print(_format_results_table(results))
     print()
 
 
@@ -599,90 +614,172 @@ async def trainSpies(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    print("Trains spies in your safehouses, once or every few hours.")
-    print(
-        "Each spy costs gold (from the account) and crystal (from the city that trains it).\n"
+    scope = await tui_select(
+        "Train Spies",
+        [
+            ("select", "Select specific cities (pick cities to leave out)"),
+            ("all", "All cities"),
+        ],
+        subtitle="Trains spies in your safehouses (150 gold + 40 crystal per spy)",
+        allow_cancel=True,
+        cancel_label="Back",
     )
-
-    print("Which cities?")
-    print("1. Select specific cities (next screen: pick the cities to leave out)")
-    print("2. All cities")
-    print("(') Back to main menu")
-    choice = read(min=1, max=2, digit=True, additionalValues=["'"])
-    if choice == "'":
+    if scope is None:
         return None
-    all_cities = int(choice) == 2
+
+    all_cities = scope == "all"
     if all_cities:
         cities_ids, cities = await getIdsOfCities(session)
     else:
-        cities_ids, cities = await ignoreCities(session, msg="Select cities:")
+        ignored_result = await ignoreCities(
+            session,
+            msg="Select cities to leave out:",
+            title="Train Spies — Exclude Cities",
+            allow_none=True,
+        )
+        if ignored_result is None:
+            return None
+        cities_ids, cities = ignored_result
         if not cities_ids:
-            print("No cities selected.")
-            enter()
+            await tui_message("Train Spies", "No cities selected.", level="warning")
             return None
 
-    print("\nHow many spies should each city have?")
-    print("  0 = fill the safehouse")
-    print(
-        "  N = keep N spies per city (spies at home, on missions and in training count)"
-    )
-    print("  e.g. 10 in a city that has 4 trains 6 more. Default 0:")
-    target = read(min=0, digit=True, default=0)
-
-    print("\nGold the bot must never spend (a spy costs 150 gold).")
-    print("  e.g. 200000 with 210000 in the account spends only 10000 (66 spies).")
-    print("  0 = it may spend all the gold. Default 0:")
-    gold_floor = read(min=0, digit=True, default=0)
-
-    print("\nCrystal the bot must never spend in each city (a spy costs 40 crystal,")
-    print("taken from the city that trains it).")
-    print("  e.g. 5000 in a city with 5200 crystal trains only 5 spies.")
-    print("  0 = it may spend all the crystal of the city. Default 0:")
-    crystal_floor = read(min=0, digit=True, default=0)
-
-    print("\nMost spies ordered at a time, all cities together.")
-    print("  Spreads the spending over several runs; the cities with more empty")
-    print("  slots are served first. e.g. 50.")
-    print("  0 = no limit, every city is filled in this run. Default 100:")
-    max_per_pass = read(min=0, digit=True, default=100)
-
-    print("\nTelegram/Discord notifications:")
-    print("1. Every time spies are trained")
-    print("2. Only on errors")
-    print("3. Never")
-    notification_mode = int(read(min=1, max=3, digit=True, default=3))
-
-    print("\nHow often?")
-    print("  0    = run once now and stop")
-    print("  1-24 = run now and then every X hours in the background,")
-    print("         refilling the slots that become free (e.g. spies lost on missions)")
-    run_hours = read(min=0, max=24, digit=True)
-
-    settings = {
-        "target": int(target),
-        "goldFloor": int(gold_floor),
-        "crystalFloor": int(crystal_floor),
-        "maxPerPass": int(max_per_pass),
-    }
-
-    print(
-        "\nTraining spies in {:d} {}...".format(
+    fields = [
+        Field(
+            "target",
+            "Target spies per city",
+            kind="int",
+            default=0,
+            min_val=0,
+            help_text="0 = fill safehouse, N = keep N spies per city",
+        ),
+        Field(
+            "goldFloor",
+            "Gold floor (keep)",
+            kind="int",
+            default=0,
+            min_val=0,
+            help_text="Gold never to spend (150 gold/spy; 0 = no limit)",
+        ),
+        Field(
+            "crystalFloor",
+            "Crystal floor per city",
+            kind="int",
+            default=0,
+            min_val=0,
+            help_text="Crystal never to spend in each city (40 crystal/spy; 0 = no limit)",
+        ),
+        Field(
+            "maxPerPass",
+            "Max spies per pass",
+            kind="int",
+            default=100,
+            min_val=0,
+            help_text="Max spies across all cities per run (0 = no limit)",
+        ),
+        Field(
+            "notification_mode",
+            "Notifications",
+            kind="select",
+            default=3,
+            choices=[
+                (1, "Every time spies are trained"),
+                (2, "Only on errors"),
+                (3, "Never"),
+            ],
+            help_text="Telegram/Discord notifications",
+        ),
+        Field(
+            "run_hours",
+            "Repeat every (hours)",
+            kind="int",
+            default=0,
+            min_val=0,
+            max_val=24,
+            help_text="0 = run once now & stop, 1-24 = repeat in background",
+        ),
+    ]
+    city_summary = (
+        "All cities ({:d})".format(len(cities_ids))
+        if all_cities
+        else "{:d} selected {}".format(
             len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
         )
+    )
+    form_data = await tui_form(
+        "Train Spies — Settings",
+        fields,
+        subtitle=f"Scope: {city_summary}",
+        submit_label="Continue",
+    )
+    if form_data is None:
+        return None
+
+    target = int(form_data["target"])
+    gold_floor = int(form_data["goldFloor"])
+    crystal_floor = int(form_data["crystalFloor"])
+    max_per_pass = int(form_data["maxPerPass"])
+    notification_mode = int(form_data["notification_mode"])
+    run_hours = int(form_data["run_hours"])
+
+    notif_labels = {1: "Every training", 2: "Errors only", 3: "Never"}
+    confirm_body = "\n".join(
+        [
+            f"Cities:        {city_summary}",
+            f"Target/city:   {'Fill safehouse' if target == 0 else target}",
+            f"Gold floor:    {addThousandSeparator(gold_floor)}",
+            f"Crystal floor: {addThousandSeparator(crystal_floor)}",
+            f"Max per pass:  {'No limit' if max_per_pass == 0 else max_per_pass}",
+            f"Notifications: {notif_labels.get(notification_mode, notification_mode)}",
+            f"Schedule:      {'Run once now' if run_hours == 0 else f'Run now & every {run_hours}h'}",
+            "\nRun immediate spy training pass now?",
+        ]
+    )
+    confirmed = await tui_confirm("Train Spies — Confirm", confirm_body, default=True)
+    if not confirmed:
+        return None
+
+    settings = {
+        "target": target,
+        "goldFloor": gold_floor,
+        "crystalFloor": crystal_floor,
+        "maxPerPass": max_per_pass,
+    }
+
+    await tui_message(
+        "Train Spies",
+        "Training spies in {:d} {}...".format(
+            len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
+        ),
+        level="info",
+        wait_enter=False,
     )
     results = await SpyTrainer(session, settings, notification_mode).run_pass(
         cities_ids, cities
     )
-    _print_results_table(results)
-    enter()
+    table_text = (
+        _format_results_table(results) if results else "No cities processed."
+    )
+    await tui_view(
+        "Train Spies — Pass Results",
+        table_text,
+        subtitle="Checked {:d} {}".format(
+            len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
+        ),
+    )
 
-    if int(run_hours) == 0:
+    if run_hours == 0:
         return None
+
+    await tui_message(
+        "Train Spies",
+        "Background spy training scheduled every {:d}h.".format(run_hours),
+        level="success",
+    )
 
     return {
         "session": session,
-        "run_hours": int(run_hours),
+        "run_hours": run_hours,
         "cities_ids": None if all_cities else cities_ids,
         "settings": settings,
         "notification_mode": notification_mode,

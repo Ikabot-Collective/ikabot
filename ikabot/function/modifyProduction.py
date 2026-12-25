@@ -2,12 +2,21 @@
 # -*- coding: utf-8 -*-
 
 import inspect
+import json
 
 from ikabot.config import *
 from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.decorators import configurator, task
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.getJson import getCity, getIsland
+from ikabot.helpers.pedirInfo import getIdsOfCities, ignoreCities
 from ikabot.helpers.taskConfig import asBool, asInt, findBuildingPosition, getCityById, requireOwnCity
+from ikabot.helpers.tui import (
+    tui_confirm,
+    tui_enter,
+    tui_input,
+    tui_message,
+    tui_select,
+)
 from ikabot.helpers.varios import getDateTime, wait
 
 RESOURCES = {"wood": ["resource"], "tradegood": ["tradegood"], "both": ["resource", "tradegood"]}
@@ -74,7 +83,7 @@ async def finish(session, show_results, done, skipped, what, menu_text):
     await _set_status(session, msg)
     if show_results:
         print(menu_text)
-        enter()
+        await tui_enter()
     elif skipped:
         await sendToBot(session, msg)
 
@@ -130,8 +139,6 @@ async def do_modifyProduction(session, cities_ids=None, resources="both", percen
             cities_to_process[city['islandId']] = {'island': getIsland(await session.get(island_url + city['islandId'])), 'cities': []}
         cities_to_process[city['islandId']]['cities'].append(city)
 
-    if show_results:
-        banner()
     done = []
     # loop through each selected city
     current_city_id_for_request = getCity(await session.get())['id']
@@ -198,29 +205,62 @@ async def modifyProduction(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    mod_msg = "In which cities do you want to modify production?"
-    city_ids, _ = await ignoreCities(session, msg=mod_msg)
+    selected_res = await ignoreCities(
+        session,
+        msg="Toggle cities to IGNORE; remaining cities will have their production updated.",
+        title="Modify Production — Select Cities",
+        allow_none=True,
+    )
+    if selected_res is None:
+        return None
+    city_ids, _ = selected_res
+    if not city_ids:
+        await tui_message("Modify Production", "No cities selected.", level="warning")
+        return None
 
-    print("You want to modify the number of workers in Wood (1), Tradegood (2) or Both (3)?")
-    res_choice = read(min=1, max=3)
+    res_choice = await tui_select(
+        "Modify Production — Resource Type",
+        [
+            ("wood", "Wood (Sawmill)"),
+            ("tradegood", "Tradegood (Luxury Mine)"),
+            ("both", "Both (Sawmill & Luxury Mine)"),
+        ],
+        subtitle=f"{len(city_ids)} city/cities selected",
+        allow_cancel=True,
+        cancel_label="Cancel",
+    )
+    if res_choice is None:
+        return None
 
-    print("What % of production do you want to use? (Default 100%)")
-    percentageWorkers = read(min=0, max=100, default=100)
+    percentageWorkers = await tui_input(
+        "Modify Production — Worker Percentage",
+        "Percentage of workers (0-100)",
+        subtitle=f"Resource: {res_choice} | Cities: {len(city_ids)}",
+        default=100,
+        digit=True,
+        min_val=0,
+        max_val=100,
+    )
+    if percentageWorkers is None:
+        return None
+
     if percentageWorkers == 100:
-        print("Would you like to use overcharge? (y/N)")
-        overcharge = read(values=["y", "Y", "n", "N", ""])
-        use_overcharge = overcharge.lower() == "y"
+        overcharge_ans = await tui_confirm(
+            "Modify Production — Overcharge",
+            "Would you like to fill overcharge workers as well?",
+            default=False,
+        )
+        if overcharge_ans is None:
+            return None
+        use_overcharge = bool(overcharge_ans)
     else:
         use_overcharge = False
 
-    if not city_ids:
-        return None
     # the task sets the workers while the menu waits and shows each city
     return {
         "session": session,
         "cities_ids": await cities_from_menu(session, city_ids),
-        "resources": RESOURCE_CHOICES[res_choice],
+        "resources": res_choice,
         "percentage": percentageWorkers,
         "overcharge": use_overcharge,
         "show_results": True,
@@ -245,13 +285,14 @@ async def building_workers(session, cities_ids, building, show_results):
 async def _filter_cities_with_building(session, city_ids, building):
     """Filter a subset of city ids down to those that actually have ``building``."""
     kept = []
+    skipped = []
     for city_id in city_ids:
         city = await getCityById(session, city_id)
         if findBuildingPosition(city, building) is not None:
             kept.append(str(city_id))
         else:
-            print(f"No {building} in {city['name']}, skipping.")
-    return kept
+            skipped.append(city["name"])
+    return kept, skipped
 
 
 async def require_building(session, cities_ids, building):
@@ -299,8 +340,6 @@ async def do_modifyAcademyWorkers(session, cities_ids=None, percentage=100, show
     percentage : int
     show_results : bool
     """
-    if show_results:
-        banner()
     found, skipped = await building_workers(session, cities_ids, "academy", show_results)
     done = []
     for city, position in found:
@@ -336,21 +375,48 @@ async def modifyAcademyWorkers(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    city_ids, _ = await ignoreCities(session, msg="In which cities do you want to set academy workers?")
-
-    print("What % of scientists do you want to use? (Default 100%)")
-    percentageWorkers = read(min=0, max=100, default=100)
-
-    if not city_ids:
+    selected_res = await ignoreCities(
+        session,
+        msg="Toggle cities to IGNORE; remaining cities with an academy will be updated.",
+        title="Modify Academy Workers — Select Cities",
+        allow_none=True,
+    )
+    if selected_res is None:
         return None
+    city_ids, _ = selected_res
+    if not city_ids:
+        await tui_message("Modify Academy Workers", "No cities selected.", level="warning")
+        return None
+
+    percentageWorkers = await tui_input(
+        "Modify Academy Workers — Scientist Percentage",
+        "Percentage of scientists (0-100)",
+        subtitle=f"{len(city_ids)} city/cities selected",
+        default=100,
+        digit=True,
+        min_val=0,
+        max_val=100,
+    )
+    if percentageWorkers is None:
+        return None
+
     selected = await cities_from_menu(session, city_ids)
     if selected is not None:
-        selected = await _filter_cities_with_building(session, selected, "academy")
+        selected, skipped_names = await _filter_cities_with_building(session, selected, "academy")
         if not selected:
-            print("None of the selected cities has an academy.")
-            enter()
+            await tui_message(
+                "Modify Academy Workers",
+                "None of the selected cities has an academy.",
+                level="warning",
+            )
             return None
+        if skipped_names:
+            await tui_message(
+                "Modify Academy Workers",
+                "Skipping cities without an academy: " + ", ".join(skipped_names),
+                level="info",
+                wait_enter=False,
+            )
     # the task sets the scientists while the menu waits and shows each city
     return {
         "session": session,
@@ -392,8 +458,6 @@ async def do_modifyTempleWorkers(session, cities_ids=None, percentage=100, show_
     percentage : int
     show_results : bool
     """
-    if show_results:
-        banner()
     found, skipped = await building_workers(session, cities_ids, "temple", show_results)
     done = []
     for city, position in found:
@@ -429,21 +493,48 @@ async def modifyTempleWorkers(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    city_ids, _ = await ignoreCities(session, msg="In which cities do you want to set priests?")
-
-    print("What % of priests do you want to use? (Default 100%)")
-    percentageWorkers = read(min=0, max=100, default=100)
-
-    if not city_ids:
+    selected_res = await ignoreCities(
+        session,
+        msg="Toggle cities to IGNORE; remaining cities with a temple will be updated.",
+        title="Modify Temple Workers — Select Cities",
+        allow_none=True,
+    )
+    if selected_res is None:
         return None
+    city_ids, _ = selected_res
+    if not city_ids:
+        await tui_message("Modify Temple Workers", "No cities selected.", level="warning")
+        return None
+
+    percentageWorkers = await tui_input(
+        "Modify Temple Workers — Priest Percentage",
+        "Percentage of priests (0-100)",
+        subtitle=f"{len(city_ids)} city/cities selected",
+        default=100,
+        digit=True,
+        min_val=0,
+        max_val=100,
+    )
+    if percentageWorkers is None:
+        return None
+
     selected = await cities_from_menu(session, city_ids)
     if selected is not None:
-        selected = await _filter_cities_with_building(session, selected, "temple")
+        selected, skipped_names = await _filter_cities_with_building(session, selected, "temple")
         if not selected:
-            print("None of the selected cities has a temple.")
-            enter()
+            await tui_message(
+                "Modify Temple Workers",
+                "None of the selected cities has a temple.",
+                level="warning",
+            )
             return None
+        if skipped_names:
+            await tui_message(
+                "Modify Temple Workers",
+                "Skipping cities without a temple: " + ", ".join(skipped_names),
+                level="info",
+                wait_enter=False,
+            )
     # the task sets the priests while the menu waits and shows each city
     return {
         "session": session,

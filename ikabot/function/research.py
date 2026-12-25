@@ -10,11 +10,16 @@ import traceback
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asInt, findBuildingPosition, getCityById, requireOwnCity
+from ikabot.helpers.tui import (
+    tui_input,
+    tui_message,
+    tui_multi_select,
+    tui_select,
+)
 from ikabot.helpers.varios import *
 
 
@@ -343,19 +348,21 @@ async def do_it(session, cities_ids=None, qty=None, mode=None, experiments=None,
 @configurator
 async def research(session, event, stdin_fd, predetermined_input):
     while True:
-        banner()
-
-        print("\nSelect an option:")
-        print("0) Back")
-        print("1) Study")
-        print("2) Conduct experiment")
-        print("3) Conduct automatically")
-        option = read(min=0, max=3)
-
-        if option == 0:
+        option = await tui_select(
+            "Research & Experiments",
+            [
+                ("study", "Study a research field"),
+                ("experiment", "Conduct experiment (single city)"),
+                ("auto", "Conduct experiments automatically (multi-city)"),
+            ],
+            subtitle="Select an action",
+            allow_cancel=True,
+            cancel_label="Back",
+        )
+        if option is None:
             return None
 
-        if option == 1:
+        if option == "study":
             studies = await get_studies(session)
             keys = list(studies.keys())
             num_studies = len(
@@ -371,106 +378,150 @@ async def research(session, event, stdin_fd, predetermined_input):
                 if "js_researchAdvisorProgressTxt{}".format(num_study) in studies:
                     available.append(num_study)
 
-            if len(available) == 0:
-                print("There are no available studies.")
-                enter()
-                continue
-
-            print("Which one do you wish to study?")
-            print("0) None")
-            for index, num_study in enumerate(available):
-                print(
-                    "{:d}) {}".format(
-                        index + 1,
-                        studies[
-                            "js_researchAdvisorNextResearchName{}".format(num_study)
-                        ],
-                    )
+            if not available:
+                await tui_message(
+                    "Research — Study",
+                    "There are no available studies right now.",
+                    level="warning",
                 )
-            choice = read(min=0, max=len(available))
-
-            if choice == 0:
                 continue
 
-            await study(session, studies, available[choice - 1])
-            print("Done.")
-            enter()
-        else:
-            if option == 3:
-                banner()
-                academy_cities = await find_academy_cities(session)
+            study_choices = [
+                (
+                    num_study,
+                    str(studies["js_researchAdvisorNextResearchName{}".format(num_study)]),
+                )
+                for num_study in available
+            ]
+            picked_study = await tui_select(
+                "Research — Select Study",
+                study_choices,
+                subtitle="Choose a field to study",
+                allow_cancel=True,
+                cancel_label="Back",
+            )
+            if picked_study is None:
+                continue
 
-                if not academy_cities:
-                    print("No academy found in any city.")
-                    enter()
+            await study(session, studies, picked_study)
+            study_name = studies.get(
+                "js_researchAdvisorNextResearchName{}".format(picked_study), "Study"
+            )
+            await tui_message(
+                "Research Completed",
+                f"Completed study: {study_name}",
+                level="success",
+            )
+        elif option == "auto":
+            academy_cities = await find_academy_cities(session)
+
+            if not academy_cities:
+                await tui_message(
+                    "Automatic Experiments",
+                    "No academy found in any city.",
+                    level="warning",
+                )
+                continue
+
+            if len(academy_cities) == 1:
+                selected_cities = academy_cities
+            else:
+                city_choices = [(ac, ac["cityName"], True) for ac in academy_cities]
+                selected_cities = await tui_multi_select(
+                    "Automatic Experiments — Select Cities",
+                    city_choices,
+                    subtitle="Toggle cities with an academy using [Space], then press [Enter]",
+                    allow_cancel=True,
+                    require_one=True,
+                    confirm_label="Start",
+                )
+                if not selected_cities:
                     continue
 
-                if len(academy_cities) == 1:
-                    selected_cities = academy_cities
-                else:
-                    print("\nCities with an academy:")
-                    for idx, ac in enumerate(academy_cities, start=1):
-                        print(f"[{idx}] {ac['cityName']}")
-                    print("\nEnter numbers separated by space or comma (e.g. 1 3) or 'all':")
-                    sel = read().strip().lower().replace(",", " ").split()
-                    if "all" in sel:
-                        selected_cities = academy_cities
-                    else:
-                        selected_cities = []
-                        for token in sel:
-                            if token.isdigit():
-                                i = int(token)
-                                if 0 < i <= len(academy_cities):
-                                    selected_cities.append(academy_cities[i - 1])
-
-                    if not selected_cities:
-                        continue
-
-                city_names = ", ".join(c["cityName"] for c in selected_cities)
-                info = f"Process: Experiments (automatic)\n\nCities: {city_names}\nWill execute every 4h per city"
-                await sendToBot(session, info)
-                return {
-                    "session": session,
-                    "cities_ids": [c["cityID"] for c in selected_cities],
-                    "qty": None,
-                }
-            else:
-                found_academy = -1
-
-                while True:
-                    banner()
-                    print("Pick city: (Ctrl+C to go back)")
-                    city = await chooseCity(session)
-
-                    found_academy = -1
-                    for building in city["position"]:
-                        if building["building"] == "academy":
-                            found_academy = building["position"]
-                            break
-
-                    if found_academy < 0:
-                        print(f"No academy found in {city['name']}, try another city.")
-                        enter()
-                        continue
-
-                    total_glass = int(city["availableResources"][3])
-                    if total_glass < 300000:
-                        print(f"Not enough crystal in {city['name']} ({addThousandSeparator(total_glass)}), min=300k. Try another city.")
-                        enter()
-                        continue
-
+            city_names = ", ".join(c["cityName"] for c in selected_cities)
+            info = f"Process: Experiments (automatic)\n\nCities: {city_names}\nWill execute every 4h per city"
+            await sendToBot(session, info)
+            await tui_message(
+                "Automatic Experiments Scheduled",
+                f"Cities: {city_names}\nWill execute every 4h per city.",
+                level="success",
+            )
+            return {
+                "session": session,
+                "cities_ids": [c["cityID"] for c in selected_cities],
+                "qty": None,
+            }
+        else:
+            city = None
+            total_glass = 0
+            while True:
+                picked_city = await chooseCity(
+                    session,
+                    title="Conduct Experiment — Select City",
+                    allow_none=True,
+                )
+                if picked_city is None:
+                    city = None
                     break
 
-                max_experiments = total_glass // 300000
-                banner()
-                print(f"How many experiments? Min=1, Max={max_experiments}")
-                choice = read(min=1, max=max_experiments)
+                found_academy = -1
+                for building in picked_city["position"]:
+                    if building["building"] == "academy":
+                        found_academy = building["position"]
+                        break
 
-                info = f"Process: Experiments\n\nWill excecute {choice} times every 4h"
-                await sendToBot(session, info)
-                # the task finds the academy again: the saved config only holds the city id
-                return {
-                    "session": session,
-                    "cities_ids": [city["id"]],
-                    "qty": choice,
-                }
+                if found_academy < 0:
+                    await tui_message(
+                        "No Academy Found",
+                        f"No academy found in {picked_city['name']}. Please try another city.",
+                        level="warning",
+                    )
+                    continue
+
+                total_glass = int(picked_city["availableResources"][3])
+                if total_glass < EXPERIMENT_CRYSTAL:
+                    await tui_message(
+                        "Insufficient Crystal",
+                        f"Not enough crystal in {picked_city['name']} "
+                        f"({addThousandSeparator(total_glass)}), "
+                        f"minimum is {addThousandSeparator(EXPERIMENT_CRYSTAL)}. "
+                        "Please try another city.",
+                        level="warning",
+                    )
+                    continue
+
+                city = picked_city
+                break
+
+            if city is None:
+                continue
+
+            max_experiments = total_glass // EXPERIMENT_CRYSTAL
+            choice = await tui_input(
+                f"Conduct Experiment — {city['name']}",
+                f"Number of experiments (1-{max_experiments})",
+                subtitle=(
+                    f"Available crystal: {addThousandSeparator(total_glass)} "
+                    f"({addThousandSeparator(EXPERIMENT_CRYSTAL)} per experiment)"
+                ),
+                default=1,
+                digit=True,
+                min_val=1,
+                max_val=max_experiments,
+            )
+            if choice is None:
+                continue
+
+            info = f"Process: Experiments\n\nWill excecute {choice} times every 4h"
+            await sendToBot(session, info)
+            await tui_message(
+                "Experiments Scheduled",
+                f"City: {city['name']}\nRuns: {choice} time(s) (every 4h)",
+                level="success",
+            )
+            # the task finds the academy again: the saved config only holds the city id
+            return {
+                "session": session,
+                "cities_ids": [city["id"]],
+                "qty": choice,
+            }

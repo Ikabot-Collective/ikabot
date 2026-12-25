@@ -25,9 +25,9 @@ from ikabot.executor.context import current_task_manager
 from ikabot.executor.protocol import session_account_key
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import *
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.gui import bcolors
 from ikabot.helpers.process import run, updateProcessList
+from ikabot.helpers.tui import tui_confirm, tui_input, tui_message
 from ikabot.web.session import SyncSessionBridge
 
 
@@ -149,23 +149,39 @@ def is_port_in_use(port: int) -> bool:
         return True
 
 
-def ask_for_port():
-    """Asks the user for the web server port until a free one is given
+_PORT_CANCELLED = object()
+
+
+async def ask_for_port():
+    """Asks the user for the web server port until a free one is given.
+
     Returns
     -------
-    port : str or None
-        None when the answer is empty or 0
+    port : str or None or _PORT_CANCELLED
+        ``None`` when the answer is empty or 0, ``_PORT_CANCELLED`` when cancelled.
     """
-    while True:
-        print(
-            "Please enter a port number (1 - 65535) to run the web server on (leave empty or 0 for random): "
-        )
-        port = read(min=0, max=65535, digit=True, empty=True)
-        if port == "" or port == 0:
+    def _validate_port(val):
+        if val == "" or val == 0:
             return None
-        if not is_port_in_use(int(port)):
-            return str(int(port))
-        print(f"Port {port} is already in use, try another port.")
+        if is_port_in_use(int(val)):
+            return f"Port {val} is already in use, try another port."
+        return None
+
+    port = await tui_input(
+        "Ikabot Web Server",
+        "Port number",
+        info="Enter a port number (1 - 65535), or leave empty / 0 for an automatic port.",
+        digit=True,
+        min_val=0,
+        max_val=65535,
+        allow_empty=True,
+        validator=_validate_port,
+    )
+    if port is None:
+        return _PORT_CANCELLED
+    if port == "" or port == 0:
+        return None
+    return str(int(port))
 
 
 def get_env_port():
@@ -545,87 +561,80 @@ async def webServer(session, event, stdin_fd, predetermined_input, port=None):
     predetermined_input : multiprocessing.managers.SyncManager.list
     port : int (optional)
     """
-    banner()
     try:
-        import flask
-        from flask import Flask, Response, request
+        import flask  # noqa: F401
     except Exception:
-        print(
-            "You must have flask installed for this feature to work. Do you want to install it now?[Y/N]"
+        install = await tui_confirm(
+            "Flask Required",
+            "You must have flask installed for the Ikabot Web Server to work.\n"
+            "Do you want to install it now (python3 -m pip install flask)?",
+            default=True,
+            yes_label="Install Flask",
+            no_label="Cancel",
         )
-        choice = read(values=["y", "Y", "n", "N"])
-        if choice in ["y", "Y"]:
-            print(
-                f"Attempting to install flask... -> {bcolors.GREEN}python3 -m pip install flask{bcolors.ENDC}"
+        if not install:
+            await tui_message(
+                "Web Server",
+                "Please install flask manually (`python3 -m pip install flask`) and try again.",
+                level="warning",
             )
-            command_output = run("python3 -m pip install flask")
-            print(command_output)
-        else:
-            print("Please install flask manually and try to run this module again...")
-            enter()
             return None
+        command_output = await asyncio.to_thread(run, "python3 -m pip install flask")
         try:
-            import flask
-            from flask import Flask, Response, request
+            import flask  # noqa: F401
         except Exception:
-            print(
-                "Failed to install flask. Please install it manually and try to run this module again..."
+            await tui_message(
+                "Flask Installation Failed",
+                f"Failed to install flask. Please install it manually and try again.\n\n{command_output}",
+                level="error",
             )
-            enter()
             return None
 
     # IKABOT_WEB_PORT=ask prompts for the port, a number fixes it, unset derives it from the account
     port_setting = config.IKABOT_WEB_PORT.lower()
     if port is None and port_setting == "ask":
-        port = ask_for_port()
+        port = await ask_for_port()
+        if port is _PORT_CANCELLED:
+            return None
     elif port is None and port_setting:
         port = get_env_port()
-    elif port is None and config.enable_CustomPort is True:
-        print(
-            "enable_CustomPort is deprecated and will be removed, use IKABOT_WEB_PORT=ask instead."
-        )
-        port = ask_for_port()
+    elif port is None and getattr(config, "enable_CustomPort", False) is True:
+        port = await ask_for_port()
+        if port is _PORT_CANCELLED:
+            return None
     if port is None:
         port = derived_port(session)
 
     # try to get local network ip if possible
     local_network_ip = get_local_network_ip()
-    print(
-        f"""Ikabot web server is about to be run on {bcolors.BLUE}http://127.0.0.1:{port}{bcolors.ENDC} {'and ' + bcolors.BLUE + 'http://' + str(local_network_ip) + ':' + port + bcolors.ENDC if local_network_ip else ''}"""
+    lan_part = (
+        f" and {bcolors.BLUE}http://{local_network_ip}:{port}{bcolors.ENDC}"
+        if local_network_ip
+        else ""
     )
-    print(
-        "You can use this link in your browser to play ikariam without logging ikabot out."
-    )
-    print(
-        "If you wish to access this ikabot web server from another device that is not on this local network"
-    )
-    print(
-        "you can try to run one of the following commands in a separate terminal and use the link that it provides to connect:"
-    )
-    print(
-        f"{bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} serveo.net{bcolors.ENDC}"
-    )
-    print("Or you can try:")
-    print(
-        f"{bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} nokey@localhost.run{bcolors.ENDC}"
+    info_body = (
+        f"Ikabot web server will run on {bcolors.BLUE}http://127.0.0.1:{port}{bcolors.ENDC}{lan_part}\n\n"
+        "You can use this link in your browser to play Ikariam without logging ikabot out.\n\n"
+        "To access from another network, run one of these in a separate terminal:\n"
+        f"  {bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} serveo.net{bcolors.ENDC}\n"
+        f"  {bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} nokey@localhost.run{bcolors.ENDC}\n\n"
+        f"{bcolors.WARNING}[WARNING]{bcolors.ENDC} Make sure you don't share this link with anyone you don't trust!"
     )
 
-    print(
-        f"\n        {bcolors.WARNING}[WARNING]{bcolors.ENDC} Make sure you don't share this link with anyone you don't trust!"
+    confirmed = await tui_confirm(
+        "Ikabot Web Server",
+        info_body,
+        default=True,
+        yes_label="Start Web Server",
+        no_label="Cancel",
     )
-
-    print(
-        "\nPress [ENTER] if you want to run the web server now, or CTRL+C to go back to the main menu"
-    )
-    try:
-        enter()
-    except KeyboardInterrupt:
+    if not confirmed:
         return None
-        
+
     return {
         "session": session,
-        "port": port,
-        "local_network_ip": local_network_ip
+        "port": str(port),
+        "local_network_ip": local_network_ip,
     }
 
 

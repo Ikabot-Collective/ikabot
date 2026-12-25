@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.consolidateResources import (
     SHIP_TYPE_BOTH,
+    consolidateResources,
     do_it,
     prepare_consolidateResources,
 )
@@ -102,6 +103,64 @@ class TestConsolidateResourcesTask(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_exec.await_count, 2)
         self.assertEqual(mock_exec.await_args_list[0].kwargs["useFreighters"], False)
         self.assertEqual(mock_exec.await_args_list[1].kwargs["useFreighters"], True)
+
+
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
+@patch("ikabot.function.consolidateResources.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
+class TestConsolidateResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_single_city_shows_warning_and_returns_none(self, mock_ids, _task_ids):
+        mock_ids.return_value = (["111"], {"111": {"name": "Alpha"}})
+        with patch("ikabot.function.consolidateResources.tui_message", new_callable=AsyncMock) as mock_msg:
+            cfg = await consolidateResources(MagicMock(), None, None, [])
+        self.assertIsNone(cfg)
+        mock_msg.assert_awaited_once()
+
+    async def test_cancel_returns_none(self, *_mocks):
+        session = MagicMock()
+        # Cancel on destination
+        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await consolidateResources(session, None, None, []))
+        # Cancel on source multi-select
+        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value={"id": "333", "name": "Gamma"}), \
+                patch("ikabot.function.consolidateResources.tui_multi_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await consolidateResources(session, None, None, []))
+        # Cancel on limits form
+        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value={"id": "333", "name": "Gamma"}), \
+                patch("ikabot.function.consolidateResources.tui_multi_select", new_callable=AsyncMock, return_value=["111", "222"]), \
+                patch("ikabot.function.consolidateResources.tui_form", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await consolidateResources(session, None, None, []))
+
+    async def test_valid_config_round_trips_through_prepare(self, *_mocks):
+        session = MagicMock()
+        form_data = {
+            "wood": 100000,
+            "wine": None,
+            "marble": 50000,
+            "crystal": -1,
+            "sulfur": None,
+            "intervalInHours": 3,
+            "shipType": SHIP_TYPE_BOTH,
+        }
+        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value={"id": "333", "name": "Gamma"}), \
+                patch("ikabot.function.consolidateResources.tui_multi_select", new_callable=AsyncMock, return_value=["111", "222"]), \
+                patch("ikabot.function.consolidateResources.tui_form", new_callable=AsyncMock, return_value=form_data), \
+                patch("ikabot.function.consolidateResources.tui_confirm", new_callable=AsyncMock, return_value=True):
+            cfg = await consolidateResources(session, None, None, [])
+
+        self.assertIsNotNone(cfg)
+        self.assertIs(cfg["session"], session)
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_consolidateResources(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "limits": [100000, -1, 50000, -1, -1],
+                "sourceCityIds": ["111", "222"],
+                "destinationCityId": "333",
+                "intervalInHours": 3,
+                "shipType": SHIP_TYPE_BOTH,
+            },
+        )
 
 
 if __name__ == "__main__":

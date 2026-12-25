@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from ikabot.function.sendResources import do_it, prepare_sendResources
+from ikabot.function.sendResources import do_it, prepare_sendResources, sendResources
 
 OWN_CITIES = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Nu00e9stor"}})
 ISLAND = {
@@ -113,6 +113,85 @@ class TestSendResourcesTask(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertIs(use_freighters, True)
+
+
+@patch("ikabot.function.sendResources.getIsland", return_value=ISLAND)
+@patch("ikabot.function.sendResources.getCityById", side_effect=game_city)
+@patch("ikabot.function.sendResources.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
+class TestSendResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_on_ship_type_returns_none(self, *_mocks):
+        session = _mock_session()
+        with patch("ikabot.function.sendResources.tui_confirm", new_callable=AsyncMock, return_value=None):
+            cfg = await sendResources(session, None, None, [])
+        self.assertIsNone(cfg)
+
+    async def test_cancel_on_origin_city_returns_none(self, *_mocks):
+        session = _mock_session()
+        with patch("ikabot.function.sendResources.tui_confirm", new_callable=AsyncMock, return_value=False), \
+                patch("ikabot.function.sendResources.chooseCity", new_callable=AsyncMock, return_value=None):
+            cfg = await sendResources(session, None, None, [])
+        self.assertIsNone(cfg)
+
+    async def test_valid_own_and_foreign_routes_round_trip_through_prepare(self, *_mocks):
+        session = _mock_session()
+        city_alpha = {
+            "id": "111",
+            "cityName": "Alpha",
+            "islandId": "77",
+            "isOwnCity": True,
+            "availableResources": [10000, 5000, 0, 0, 0],
+            "freeSpaceForResources": [50000, 50000, 50000, 50000, 50000],
+        }
+        city_beta = {
+            "id": "222",
+            "cityName": "Néstor",
+            "islandId": "77",
+            "isOwnCity": True,
+            "availableResources": [0, 0, 0, 0, 0],
+            "freeSpaceForResources": [8000, 8000, 8000, 8000, 8000],
+        }
+        city_foreign = {
+            "id": "9000",
+            "cityName": "Foreign",
+            "islandId": "4415",
+            "isOwnCity": False,
+        }
+        # Route 1: Alpha -> Beta (3000 wood); Route 2: Alpha -> Foreign (1000 wine)
+        choose_seq = [city_alpha, city_beta, city_alpha, city_foreign]
+        form_seq = [
+            {"wood": 3000, "wine": 0, "marble": None, "crystal": 0, "sulfur": 0},
+            {"wood": 0, "wine": 1000, "marble": 0, "crystal": 0, "sulfur": 0},
+        ]
+        # tui_confirm calls: useFreighters=True, proceed1=True, another1=True, proceed2=True, another2=False
+        confirm_seq = [True, True, True, True, False]
+
+        with patch("ikabot.function.sendResources.chooseCity", new_callable=AsyncMock, side_effect=choose_seq), \
+                patch("ikabot.function.sendResources.tui_form", new_callable=AsyncMock, side_effect=form_seq) as mock_form, \
+                patch("ikabot.function.sendResources.tui_confirm", new_callable=AsyncMock, side_effect=confirm_seq):
+            cfg = await sendResources(session, None, None, [])
+
+        self.assertIsNotNone(cfg)
+        self.assertIs(cfg["session"], session)
+        self.assertIs(cfg["useFreighters"], True)
+        # Verify info displayed available resources and 5 int fields were passed
+        first_fields = mock_form.await_args_list[0].args[1]
+        self.assertEqual(len(first_fields), 5)
+        self.assertTrue(all(f.kind == "int" for f in first_fields))
+        self.assertIn("10.000", mock_form.await_args_list[0].kwargs["info"])
+
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_sendResources(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "routes": [
+                    {"from": "111", "to": "222", "resources": [3000, 0, 0, 0, 0]},
+                    {"from": "111", "to": "9000", "island": "4415", "resources": [0, 1000, 0, 0, 0]},
+                ],
+                "useFreighters": True,
+            },
+        )
 
 
 if __name__ == "__main__":

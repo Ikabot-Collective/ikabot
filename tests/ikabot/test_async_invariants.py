@@ -248,3 +248,140 @@ def test_python_314_and_deprecation_ast_invariants():
     assert not ast_num_violations, "Found Python-3.14-removed ast.Num:\n  " + "\n  ".join(ast_num_violations)
     assert not load_module_violations, "Found Python-3.12-removed .load_module():\n  " + "\n  ".join(load_module_violations)
     assert not utcnow_violations, "Found deprecated .utcnow():\n  " + "\n  ".join(utcnow_violations)
+
+
+# ---------------------------------------------------------------------------
+# Gate B TUI Configurator AST Invariants
+# ---------------------------------------------------------------------------
+
+_LEGACY_TUI_FUNCS = frozenset({"read", "banner", "enter", "printChoiceList"})
+
+
+def test_no_direct_prompt_toolkit_imports_in_function_modules():
+    """Built-in modules in ikabot/function/ must use ikabot.helpers.tui, never prompt_toolkit directly."""
+    violations: list[str] = []
+
+    for path in _iter_function_py_files():
+        rel = _rel_posix(path)
+        tree = _parse(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "prompt_toolkit" or alias.name.startswith("prompt_toolkit."):
+                        violations.append(f"{rel}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "prompt_toolkit" or mod.startswith("prompt_toolkit."):
+                    violations.append(f"{rel}:{node.lineno} from {mod} import ...")
+
+    assert not violations, (
+        "Found direct prompt_toolkit imports in ikabot/function/:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_no_raw_input_calls_in_function_modules():
+    """Built-in modules in ikabot/function/ must never call raw builtins.input()."""
+    violations: list[str] = []
+
+    for path in _iter_function_py_files():
+        rel = _rel_posix(path)
+        tree = _parse(path)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "input":
+                violations.append(f"{rel}:{node.lineno} input(...)")
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr == "input"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "builtins"
+            ):
+                violations.append(f"{rel}:{node.lineno} builtins.input(...)")
+
+    assert not violations, (
+        "Found raw input() calls in ikabot/function/:\n  " + "\n  ".join(violations)
+    )
+
+
+def _reachable_local_functions(
+    seeds: set[str], call_graph: dict[str, set[str]]
+) -> set[str]:
+    visited: set[str] = set()
+    stack = list(seeds)
+    while stack:
+        fn = stack.pop()
+        if fn in visited:
+            continue
+        visited.add(fn)
+        for callee in call_graph.get(fn, ()):
+            if callee not in visited:
+                stack.append(callee)
+    return visited
+
+
+def test_all_builtin_configurators_use_unified_tui_components():
+    """Verify ZERO direct calls to legacy read/banner/enter/printChoiceList inside
+    built-in @configurator functions (and interactive helpers called exclusively
+    by them), while keeping those helpers exported in ikabot/helpers/ for custom
+    module backwards compatibility.
+    """
+    from ikabot.helpers import gui, pedirInfo
+
+    assert callable(pedirInfo.read)
+    assert callable(gui.banner)
+    assert callable(gui.enter)
+    assert callable(gui.printChoiceList)
+
+    violations: list[str] = []
+
+    for path in _iter_function_py_files():
+        rel = _rel_posix(path)
+        tree = _parse(path)
+
+        top_funcs: dict[str, ast.AST] = {}
+        cfg_fns: set[str] = set()
+        task_fns: set[str] = set()
+
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                top_funcs[stmt.name] = stmt
+                decs = _decorator_names(stmt)
+                if "configurator" in decs:
+                    cfg_fns.add(stmt.name)
+                if "task" in decs:
+                    task_fns.add(stmt.name)
+
+        call_graph: dict[str, set[str]] = {}
+        for fn_name, fn_node in top_funcs.items():
+            callees: set[str] = set()
+            for sub in ast.walk(fn_node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    if sub.func.id in top_funcs:
+                        callees.add(sub.func.id)
+            call_graph[fn_name] = callees
+
+        cfg_reachable = _reachable_local_functions(cfg_fns, call_graph)
+        task_reachable = _reachable_local_functions(task_fns, call_graph)
+        targets = cfg_fns | (cfg_reachable - task_reachable)
+
+        for fn_name in sorted(targets):
+            fn_node = top_funcs[fn_name]
+            for sub in ast.walk(fn_node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                func = sub.func
+                if isinstance(func, ast.Name) and func.id in _LEGACY_TUI_FUNCS:
+                    violations.append(f"{rel}:{sub.lineno} `{fn_name}` calls `{func.id}()`")
+                elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                    if func.value.id == "pedirInfo" and func.attr == "read":
+                        violations.append(f"{rel}:{sub.lineno} `{fn_name}` calls `pedirInfo.read()`")
+                    elif func.value.id == "gui" and func.attr in {"banner", "enter", "printChoiceList"}:
+                        violations.append(f"{rel}:{sub.lineno} `{fn_name}` calls `gui.{func.attr}()`")
+
+    assert not violations, (
+        "Found legacy read/banner/enter/printChoiceList calls inside built-in @configurator flows:\n  "
+        + "\n  ".join(violations)
+    )

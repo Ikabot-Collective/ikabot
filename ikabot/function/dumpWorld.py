@@ -13,9 +13,17 @@ import ikabot.config as config
 from ikabot.config import *
 from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.getJson import getIsland
-from ikabot.helpers.gui import banner, bcolors, enter
-from ikabot.helpers.pedirInfo import read
+from ikabot.helpers.gui import bcolors
 from ikabot.helpers.signals import setInfoSignal
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_input,
+    tui_message,
+    tui_select,
+    tui_view,
+)
 from ikabot.helpers.varios import getDateTime
 
 from ikabot.helpers.decorators import configurator, task
@@ -104,55 +112,151 @@ async def dumpWorld(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    banner()
-    if os.path.exists(os.getenv(home) + "/ikabot_world_dumps"):
-        print("1) Create new dump")
-        print("2) Load existing dump")
-        choice = read(min=1, max=2, digit=True)
-        if choice == 2:
-            view_dump(session)
-            return None
-    banner()
-    print(
-        "{}⚠️ BEWARE - THE RESULTING DUMP CONTAINS ACCOUNT IDENTIFYING INFORMATION ⚠️{}\n".format(
-            bcolors.WARNING, bcolors.ENDC
-        )
+    action = await tui_select(
+        "Dump World",
+        [
+            ("dump", "Create new world dump"),
+            ("view", "View existing dump"),
+        ],
+        subtitle="Dump world map data or inspect a saved world dump.",
+        allow_cancel=True,
+        cancel_label="Back",
     )
-    print(
-        "This action will take a couple of hours to complete. Are you sure you want to initiate a data dump now? (Y|N)"
-    )
-    choice = read(values=["y", "Y", "n", "N"])
-    if choice in ["n", "N"]:
+    if action is None:
         return None
-    print(
-        "Type in the waiting time between each request in miliseconds (default = 1500): "
+    if action == "view":
+        await view_dump(session)
+        return None
+
+    proceed = await tui_confirm(
+        "Dump World — Privacy & Duration Warning",
+        f"{bcolors.WARNING}BEWARE: THE RESULTING DUMP CONTAINS ACCOUNT IDENTIFYING INFORMATION{bcolors.ENDC}\n\n"
+        "A full world dump can take a couple of hours to complete.\n"
+        "Are you sure you want to initiate a data dump now?",
+        default=False,
+        yes_label="Continue",
+        no_label="Cancel",
     )
-    choice = read(min=0, max=10000, digit=True, default=1500)
-    waiting_time = int(choice) / 1000
-    print(
-        "Do you want only shallow data about the islands? If yes you will not be able to search the dump by player names but the dump will be quick. (Y|N): "
+    if not proceed:
+        return None
+
+    basic = await tui_form(
+        "Dump World — Settings",
+        [
+            Field(
+                "waiting_ms",
+                "Request delay (ms)",
+                kind="int",
+                default=1500,
+                required=True,
+                min_val=0,
+                max_val=10000,
+                help_text="Waiting time between requests in milliseconds (0-10000, default 1500)",
+            ),
+            Field(
+                "shallow",
+                "Shallow dump only",
+                kind="bool",
+                default=False,
+                help_text="Fast map-only dump; cannot search by player or alliance",
+            ),
+        ],
+        subtitle="Configure dump speed and detail level.",
+        submit_label="Continue",
     )
-    choice = read(values=["y", "Y", "n", "N"])
-    shallow = choice in ["y", "Y"]
+    if basic is None:
+        return None
+
+    waiting_time = int(basic["waiting_ms"]) / 1000
+    shallow = bool(basic["shallow"])
     coords = None
     radius = None
     non_empty_islands = False
+
     if not shallow:
-        print("Do you want to only dump a part of the map? (Y|N)")
-        choice = read(values=["y", "Y", "n", "N"])
-        if choice in ["y", "Y"]:
-            print('Type in a center point (x,y): (type "skip" to skip this step)')
-            input = read()
-            if input.strip().lower() != "skip":
-                coords = input.replace("(", "").replace(")", "").split(",")
-                coords = (int(coords[0]), int(coords[1]))
-                print(
-                    "Type in a max distance from the center point: (default = 15)"
+        partial = await tui_confirm(
+            "Dump World — Scope",
+            "Do you want to dump only a part of the map?",
+            default=False,
+            yes_label="Partial map",
+            no_label="Whole map",
+        )
+        if partial is None:
+            return None
+        if partial:
+            while True:
+                scope = await tui_form(
+                    "Dump World — Partial Map Filter",
+                    [
+                        Field(
+                            "x",
+                            "Center X (optional)",
+                            kind="int",
+                            default="",
+                            allow_empty=True,
+                            min_val=0,
+                            max_val=100,
+                            help_text="Leave blank to skip coordinate/radius filtering",
+                        ),
+                        Field(
+                            "y",
+                            "Center Y (optional)",
+                            kind="int",
+                            default="",
+                            allow_empty=True,
+                            min_val=0,
+                            max_val=100,
+                            help_text="Required when Center X is set",
+                        ),
+                        Field(
+                            "radius",
+                            "Max radius",
+                            kind="int",
+                            default=15,
+                            min_val=0,
+                            max_val=200,
+                            help_text="Max distance from center point (default 15)",
+                        ),
+                        Field(
+                            "non_empty_islands",
+                            "Non-empty islands only",
+                            kind="bool",
+                            default=False,
+                            help_text="Only dump islands with at least 1 town",
+                        ),
+                    ],
+                    subtitle="Filter dumped islands by area and occupancy.",
+                    submit_label="Continue",
                 )
-                radius = read(min=0, max=200, digit=True, default=15)
-            print("Do you want to only dump islands with at least 1 town? (Y|N)")
-            choice = read(values=["y", "Y", "n", "N"])
-            non_empty_islands = choice in ["y", "Y"]
+                if scope is None:
+                    return None
+                if (scope["x"] is None) != (scope["y"] is None):
+                    await tui_message(
+                        "Dump World",
+                        "Please enter both Center X and Center Y, or leave both blank.",
+                        level="warning",
+                    )
+                    continue
+                if scope["x"] is not None and scope["y"] is not None:
+                    coords = (int(scope["x"]), int(scope["y"]))
+                    radius = int(scope["radius"]) if scope["radius"] is not None else 15
+                non_empty_islands = bool(scope["non_empty_islands"])
+                break
+
+    mode_str = "shallow" if shallow else ("partial" if (coords is not None or non_empty_islands) else "full")
+    summary_lines = [
+        f"Mode: {mode_str}",
+        f"Waiting time: {waiting_time:.2f}s per request",
+    ]
+    if coords is not None:
+        summary_lines.append(f"Area: center [{coords[0]}:{coords[1]}], radius {radius}")
+    if non_empty_islands:
+        summary_lines.append("Filter: islands with at least 1 town")
+    await tui_message(
+        "Dump World",
+        "Starting world dump:\n\n" + "\n".join(summary_lines),
+        level="success",
+    )
 
     return {
         "session": session,
@@ -391,63 +495,111 @@ def update_status(session, message, percent, percent_total):
     session.setStatus(status)
 
 
-def view_dump(session):
+async def view_dump(session):
     selected_islands = set()
+    dumps_root = (os.getenv(home) or "") + "/ikabot_world_dumps"
 
-    files = [
-        file.replace("\\", "/")
-        for file in get_files(os.getenv(home) + "/ikabot_world_dumps")
-        if ".json.gz" in file
-    ]
-
-    print("All dumps are stored in " + os.getenv(home) + "/ikabot_world_dumps\n")
-    print("Choose a dump to view:")
-    for i, file in enumerate(files):
-        print(
-            str(i)
-            + ") "
-            + file.split("/")[-2]
-            + " "
-            + file.split("/")[-1].replace(".json.gz", "").replace("_", " ")
+    files = (
+        [
+            file.replace("\\", "/")
+            for file in get_files(dumps_root)
+            if ".json.gz" in file
+        ]
+        if os.path.exists(dumps_root)
+        else []
+    )
+    if not files:
+        await tui_message(
+            "View World Dump",
+            f"No world dumps found in {dumps_root}.",
+            level="warning",
         )
-    choice = read(min=0, max=len(files) - 1, digit=True)
-    print("Loading dump...")
-    selected_dump = files[choice]
-    with gzip.open(selected_dump, "rb") as file:
+        return
+
+    file_choices = [
+        (
+            f,
+            f.split("/")[-2]
+            + " "
+            + f.split("/")[-1].replace(".json.gz", "").replace("_", " "),
+        )
+        for f in files
+    ]
+    selected_path = await tui_select(
+        "View World Dump",
+        file_choices,
+        subtitle=f"All dumps are stored in {dumps_root}",
+        allow_cancel=True,
+        cancel_label="Back",
+    )
+    if selected_path is None:
+        return
+
+    with gzip.open(selected_path, "rb") as file:
         selected_dump = json.load(file)
 
-    while True:
-        banner()
-        print_map(selected_dump["islands"], selected_islands)
-        print("0) Back")
-        print("1) Search islands by island criteria")
-        if not selected_dump["shallow"]:
-            print("2) Search islands by player name")
-            print("3) Search for nearest inactive players")
-            print("4) Search for alliances")
-            print("5) Search for a specific island by coordinates")
+    is_shallow = bool(selected_dump.get("shallow"))
+    dump_title = f"World Dump — {selected_dump.get('name', 'Dump')}"
 
-        choice = read(min=0, max=5, digit=True)
-        if choice == 0:
+    while True:
+        menu_choices = [
+            (
+                "map",
+                f"View world map ({len(selected_dump['islands'])} islands, {len(selected_islands)} highlighted)",
+            ),
+            ("criteria", "Search islands by island criteria"),
+        ]
+        if not is_shallow:
+            menu_choices.extend(
+                [
+                    ("player", "Search islands by player name"),
+                    ("inactives", "Search for nearest inactive players"),
+                    ("alliance", "Search for alliances"),
+                    ("coords", "Search for a specific island by coordinates"),
+                ]
+            )
+        if selected_islands:
+            menu_choices.append(("clear", "Clear highlighted islands"))
+
+        choice = await tui_select(
+            dump_title,
+            menu_choices,
+            subtitle=(
+                "Shallow dump (map data only)"
+                if is_shallow
+                else "Full dump (islands, cities, players & alliances)"
+            ),
+            allow_cancel=True,
+            cancel_label="Back",
+        )
+        if choice is None:
             return
-        elif choice == 1:
-            print(
-                "Search island by a certain criteria. The available properties of an island are:"
+        elif choice == "map":
+            await tui_view(
+                f"World Map — {selected_dump.get('name', 'Dump')}",
+                format_map(selected_dump["islands"], selected_islands),
+                subtitle=f"{len(selected_dump['islands'])} islands | {len(selected_islands)} highlighted",
             )
-            print(
-                "resource_type : [1,2,3,4] // these are  Wine, Marble, Cristal, Sulfur"
+        elif choice == "clear":
+            selected_islands.clear()
+        elif choice == "criteria":
+            criteria_info = (
+                "Available properties of an island:\n"
+                "  resource_type : [1,2,3,4] // Wine, Marble, Crystal, Sulfur\n"
+                "  miracle_type  : [1..8] // Hephaistos' Forge is 5\n"
+                "  wood_lvl      : [1..] // forest level\n"
+                "  luxury_lvl    : [1..] // luxury resource level (full dumps only)\n"
+                "  players       : [0..] // number of players\n"
+                "Example: players < 10 and wood_lvl == 30 and miracle_type == 5"
             )
-            print("miracle_type : [1,2,3,4,5,6,7,8] // hephaistos forge is number 5")
-            print("wood_lvl : [1..] // this is the forest level on the island")
-            print(
-                "luxury_lvl : [1..] // this is the level of the luxury resource on the island (Only available in full dumps)"
+            condition = await tui_input(
+                "Search Islands by Criteria",
+                "Condition",
+                subtitle="Enter a Python boolean expression using the island properties below.",
+                info=criteria_info,
             )
-            print("players : [0..] // number of players on the island")
-            print(
-                "ex. If I wanted to find all islands with less than 10 players and forest level 30 with hephaistos I would type in:"
-            )
-            print("players < 10 and wood_lvl == 30 and miracle_type == 5\n")
-            condition = read(msg="Enter the condition: ")
+            if condition is None:
+                continue
 
             try:
                 filtered_islands = [
@@ -456,70 +608,93 @@ def view_dump(session):
                         lambda x: filter_on_condition(x, condition),
                         (
                             selected_dump["islands"]
-                            if selected_dump["shallow"]
+                            if is_shallow
                             else convert_to_shallow(selected_dump["islands"])
                         ),
                     )
                 ]
-            except (SyntaxError, KeyError):
-                print(
-                    "Condition is bad, please use only the available island properties and use python standard conditional sytnax (and, or, <, >, ==, (, ), etc... )\nRemember luxury_lvl is only available in full dumps!"
+            except (SyntaxError, KeyError, AttributeError, ValueError):
+                await tui_message(
+                    "Search Islands by Criteria",
+                    "Condition is invalid. Use only the available island properties and standard Python "
+                    "conditional syntax (and, or, <, >, ==, parentheses).\n"
+                    "Remember luxury_lvl is only available in full dumps!",
+                    level="error",
                 )
-                enter()
                 continue
 
-            print("The satisfying islands are:")
-            [print(island) for island in filtered_islands]
-            enter()
-        elif choice == 2:
-            if selected_dump["shallow"]:
-                print(
-                    "You can not search by player name because this dump is shallow and doesn't contain data about players!"
+            if not filtered_islands:
+                await tui_message(
+                    "Search Islands by Criteria",
+                    f"No islands matched condition:\n{condition}",
+                    level="info",
                 )
-                enter()
+            else:
+                await tui_view(
+                    "Search Islands by Criteria",
+                    "\n".join(str(island) for island in filtered_islands),
+                    subtitle=f"{len(filtered_islands)} satisfying island(s)",
+                )
+        elif choice == "player":
+            player_name = await tui_input(
+                "Search by Player Name",
+                "Player name",
+                subtitle="Find islands belonging to a player and highlight them on the map.",
+            )
+            if player_name is None:
                 continue
-            player_name = read(msg="Type in the player name: ")
-            # search for players by name
             players = []
             for island in selected_dump["islands"]:
                 for city in island["cities"]:
-                    if city["type"] != "empty" and player_name in city["Name"]:
-                        players.append((player_name, island["id"]))
-            # return if none are found
-            if not len(players):
-                print("No players found!")
-                enter()
-                continue
-            # select one
-            print("Chose a player to add to selection: ")
-            for i, player in enumerate(unique_tuples(players)):
-                print(str(i) + ") " + player[0])
-            choice = read(min=0, max=len(list(unique_tuples(players))) - 1, digit=True)
-            # add his islands to selection
-            for player in players:
-                if player[0] == list(unique_tuples(players))[choice][0]:
-                    selected_islands.add(int(player[1]))
-        elif choice == 3:
-            if selected_dump["shallow"]:
-                print(
-                    "You can not search by player name because this dump is shallow and doesn't contain data about players!"
+                    if city["type"] != "empty" and player_name.lower() in city["Name"].lower():
+                        players.append((city["Name"], island["id"]))
+            if not players:
+                await tui_message(
+                    "Search by Player Name",
+                    f"No players found matching '{player_name}'.",
+                    level="warning",
                 )
-                enter()
                 continue
-            coords = (
-                read(msg="Type in a center point (x,y): ")
-                .replace("(", "")
-                .replace(")", "")
-                .split(",")
+            unique_players = list(unique_tuples(players))
+            picked_player = await tui_select(
+                "Select Player to Highlight",
+                [(p[0], p[0]) for p in unique_players],
+                subtitle="Choose a player to add their islands to the map highlight.",
+                allow_cancel=True,
+                cancel_label="Cancel",
             )
-            coords = (int(coords[0]), int(coords[1]))
-            number_of_inactives = read(
-                msg="How many inactives should be displayed? (min=1, default=25): ",
-                min=1,
-                digit=True,
-                default=25,
+            if picked_player is None:
+                continue
+            for pname, isl_id in players:
+                if pname == picked_player:
+                    selected_islands.add(int(isl_id))
+            await tui_view(
+                f"World Map — {picked_player}",
+                format_map(selected_dump["islands"], selected_islands),
+                subtitle=f"Highlighted islands for {picked_player}",
             )
-            # sort islands based on distance from center point
+        elif choice == "inactives":
+            inactives_form = await tui_form(
+                "Nearest Inactive Players",
+                [
+                    Field("x", "Center X", kind="int", required=True, min_val=0, max_val=100),
+                    Field("y", "Center Y", kind="int", required=True, min_val=0, max_val=100),
+                    Field(
+                        "count",
+                        "Number of inactives",
+                        kind="int",
+                        default=25,
+                        required=True,
+                        min_val=1,
+                    ),
+                ],
+                subtitle="Find the nearest inactive players around [X:Y].",
+                submit_label="Search",
+            )
+            if inactives_form is None:
+                continue
+            coords = (inactives_form["x"], inactives_form["y"])
+            number_of_inactives = inactives_form["count"]
             islands_sorted = sorted(
                 selected_dump["islands"],
                 key=lambda island: (
@@ -527,37 +702,49 @@ def view_dump(session):
                 )
                 ** 0.5,
             )
-            print("The nearest 25 inactive players are: ")
-            # below follows the unholiest way to get the first n cities which are contained in an island object which is contained in a list of islands without duplicates in one line of code using python list comprehension
             seen = set()
-            inactives = [
-                city
-                for island in islands_sorted
-                for city in island["cities"]
-                if city["type"] != "empty"
-                and city["state"] == "inactive"
-                and isinstance(
-                    [(seen.add(city["Name"]),) if city["Name"] not in seen else None][
-                        0
-                    ],
-                    tuple,
+            inactives = []
+            for island in islands_sorted:
+                for city in island["cities"]:
+                    if (
+                        city["type"] != "empty"
+                        and city["state"] == "inactive"
+                        and city["Name"] not in seen
+                    ):
+                        seen.add(city["Name"])
+                        inactives.append((city["Name"], island["x"], island["y"]))
+                        if len(inactives) >= number_of_inactives:
+                            break
+                if len(inactives) >= number_of_inactives:
+                    break
+            if not inactives:
+                await tui_message(
+                    "Nearest Inactive Players",
+                    "No inactive players found in this dump.",
+                    level="info",
                 )
-            ][:number_of_inactives]
-            for i, city in enumerate(inactives):
-                print(str(i + 1) + ") " + city["Name"])
-            enter()
-        elif choice == 4:
-            if selected_dump["shallow"]:
-                print(
-                    "You can not search by alliance tag because this dump is shallow and doesn't contain data about alliances!"
+            else:
+                lines = [
+                    f"{i}) {name}  [{ix}:{iy}]"
+                    for i, (name, ix, iy) in enumerate(inactives, start=1)
+                ]
+                await tui_view(
+                    "Nearest Inactive Players",
+                    "\n".join(lines),
+                    subtitle=f"Top {len(inactives)} nearest inactive player(s) from [{coords[0]}:{coords[1]}]",
                 )
-                enter()
-                continue
+        elif choice == "alliance":
             while True:
-                alliance = (read(msg="Enter the alliance TAG you want to search for (ONLY tags): ")).lower()
-                user_islands = dict()
-                alliance_found = False # Flag to check if any alliance is found
-                for island in selected_dump['islands']:
+                alliance_raw = await tui_input(
+                    "Search for Alliances",
+                    "Alliance TAG",
+                    subtitle="Enter the alliance TAG you want to search for (ONLY tags).",
+                )
+                if alliance_raw is None:
+                    break
+                alliance = alliance_raw.strip().lower()
+                user_islands = {}
+                for island in selected_dump["islands"]:
                     for city in island["cities"]:
                         if "AllyTag" in city and city["AllyTag"].lower() == alliance:
                             user_name = city["Name"]
@@ -565,141 +752,181 @@ def view_dump(session):
                             if user_name not in user_islands:
                                 user_islands[user_name] = {"id": user_id, "islands": set()}
                             user_islands[user_name]["islands"].add((island["x"], island["y"]))
-                            alliance_found = True # Set FLag to True if alliance has been found
-                if alliance_found:
+                if user_islands:
+                    lines = []
                     for user_name, infe in user_islands.items():
-                        print(f"Player:{bcolors.CYAN} {user_name}{bcolors.ENDC}, Alliance:{bcolors.CYAN} {alliance}{bcolors.ENDC}")
-                        island_coordss = ", ".join([f"{x}:{y}" for x, y in infe['islands']])
-                        print(f"- {bcolors.STONE}Islands{bcolors.ENDC}: {bcolors.YELLOW}{island_coordss}{bcolors.ENDC}")
+                        lines.append(
+                            f"Player:{bcolors.CYAN} {user_name}{bcolors.ENDC}, "
+                            f"Alliance:{bcolors.CYAN} {alliance}{bcolors.ENDC}"
+                        )
+                        island_coordss = ", ".join(
+                            f"{x}:{y}" for x, y in sorted(infe["islands"])
+                        )
+                        lines.append(
+                            f"- {bcolors.STONE}Islands{bcolors.ENDC}: {bcolors.YELLOW}{island_coordss}{bcolors.ENDC}"
+                        )
+                    await tui_view(
+                        f"Alliance Search — {alliance}",
+                        "\n".join(lines),
+                        subtitle=f"{len(user_islands)} player(s) found",
+                    )
                 else:
-                    print("No alliance with this tag was found.")
-                # Ask if the user wants to search again
-                search_again = input("Do you want to search for another alliance ? (yes/no): ").lower()
-
-                if search_again != 'yes':
-                    break  # Exit the loop if the user doesn't want to search again
-        elif choice == 5:
-            if selected_dump["shallow"]:
-                print(
-                    "You can not search by coordinates because this dump is shallow and doesn't contain full data about islands!"
+                    await tui_message(
+                        "Search for Alliances",
+                        f"No alliance with tag '{alliance}' was found.",
+                        level="warning",
+                    )
+                search_again = await tui_confirm(
+                    "Search for Alliances",
+                    "Do you want to search for another alliance?",
+                    default=False,
                 )
-                enter()
-                continue
+                if not search_again:
+                    break
+        elif choice == "coords":
+            player_state_dict = {
+                "": "Active",
+                "inactive": "Inactive",
+                "vacation": "Vacation Mode",
+            }
+            tradegood_dict = {
+                1: "Wine",
+                2: "Marble",
+                3: "Crystal",
+                4: "Sulphur",
+            }
+            wonder_dict = {
+                "1": "Hephaistos",
+                "2": "Hades",
+                "3": "Demeter",
+                "4": "Athene",
+                "5": "Hermes",
+                "6": "Ares",
+                "7": "Poseidon",
+                "8": "Colossus",
+            }
             while True:
-                coords = (read(msg="Enter the coordinates of the island you want to search for (xx:yy): "))
-                try:
-                    x, y = map(int, coords.split(':'))
-                except ValueError:
-                    print("Invalid input format. Please enter coordinates in the form xx:yy")
-                    continue # Prompt again for the correct input
-                island_found = False # Flag to check if the island has been found
-                player_state_dict = {
-                        "": "Active",
-                        "inactive": "Inactive",
-                        "vacation": "Vacation Mode"
-                        }
-                tradegood_dict = {
-                        1: "Wine",
-                        2: 'Marble',
-                        3: "Crystal",
-                        4: "Sulphur"
-                        }
-                wonder_dict = {
-                        "1": "Hephaistos",
-                        "2": "Hades",
-                        "3": "Demeter",
-                        "4": "Athene",
-                        "5": "Hermes",
-                        "6": "Ares",
-                        "7": "Poseidon",
-                        "8": "Colossus"
-                        }
-                for island in selected_dump['islands']:
-                    if island["x"] == x and island["y"] == y:
-                        player_data = {} # Dictionary to track players and their stats
-                        # First count the number of cities for each player on the island
+                coords_form = await tui_form(
+                    "Search Island by Coordinates",
+                    [
+                        Field("x", "Coordinate X", kind="int", required=True, min_val=0, max_val=100),
+                        Field("y", "Coordinate Y", kind="int", required=True, min_val=0, max_val=100),
+                    ],
+                    subtitle="Enter the coordinates [X:Y] of the island to search for.",
+                    submit_label="Search",
+                )
+                if coords_form is None:
+                    break
+                x, y = coords_form["x"], coords_form["y"]
+                island_found = False
+                lines = []
+                isl_name = ""
+                for island in selected_dump["islands"]:
+                    if int(island["x"]) == x and int(island["y"]) == y:
+                        player_data = {}
                         player_city_count = {}
-                        for city in island['cities']:
-                            if city['type'] == 'city':
-                                player_id = city['Id']
-                                if player_id not in player_city_count:
-                                    player_city_count[player_id] = 0
-                                player_city_count[player_id] += 1
-                        # Now process each city and collect the needed data
-                        for city in island['cities']:
-                            if city['type'] == 'city':
-                                player_name = city['Name']
-                                player_id = city['Id']
-                                player_state = player_state_dict.get(city['state'])
-                                player_alliance = city.get('AllyTag', 'No Alliance')
-                                if player_id not in player_data: # Add only if player ID is not already in the dictionary
-                                    player_score_raw = island['avatarScores'].get(player_id, {}).get('building_score_main')
-                                    player_score_int = int(player_score_raw.replace(',', ''))
+                        for city in island["cities"]:
+                            if city["type"] == "city":
+                                player_id = city["Id"]
+                                player_city_count[player_id] = player_city_count.get(player_id, 0) + 1
+                        for city in island["cities"]:
+                            if city["type"] == "city":
+                                player_name = city["Name"]
+                                player_id = city["Id"]
+                                player_state = player_state_dict.get(city["state"], city["state"])
+                                player_alliance = city.get("AllyTag", "No Alliance")
+                                if player_id not in player_data:
+                                    player_score_raw = island.get("avatarScores", {}).get(player_id, {}).get("building_score_main", "0")
+                                    player_score_int = int(str(player_score_raw).replace(",", ""))
                                     player_score = "{:,}".format(player_score_int // 100)
-                                    city_count = player_city_count[player_id]  # Get the number of cities for this player
-                                    player_data[player_id] = f"{bcolors.CYAN}{player_name}{bcolors.ENDC} - Score: {bcolors.YELLOW}{player_score}{bcolors.ENDC}, Cities: {bcolors.YELLOW}{city_count}{bcolors.ENDC}, State: {bcolors.CYAN}{player_state}{bcolors.ENDC}, Alliance: {bcolors.CYAN}{player_alliance}{bcolors.ENDC}"
-                        isl_name = island['name']
-                        cities_of_type_city = [city for city in island['cities'] if city['type'] == 'city']
-                        sum_cities = len(cities_of_type_city) if cities_of_type_city else 0
-                        wood_lvl = island['resourceLevel']
-                        luxury_lvl = island['tradegoodLevel']
-                        isl_type = tradegood_dict.get(island['tradegood']) 
-                        isl_id = island['id']
-                        wonder = wonder_dict[island['wonder']]
-                        wonder_lvl = island['wonderLevel']
-                        island_found = True # Set flag to True if island has been found
-                        break  # Exit the loop once the island is found
+                                    city_count = player_city_count[player_id]
+                                    player_data[player_id] = (
+                                        f"{bcolors.CYAN}{player_name}{bcolors.ENDC} - "
+                                        f"Score: {bcolors.YELLOW}{player_score}{bcolors.ENDC}, "
+                                        f"Cities: {bcolors.YELLOW}{city_count}{bcolors.ENDC}, "
+                                        f"State: {bcolors.CYAN}{player_state}{bcolors.ENDC}, "
+                                        f"Alliance: {bcolors.CYAN}{player_alliance}{bcolors.ENDC}"
+                                    )
+                        isl_name = island["name"]
+                        sum_cities = sum(1 for city in island["cities"] if city["type"] == "city")
+                        wood_lvl = island["resourceLevel"]
+                        luxury_lvl = island["tradegoodLevel"]
+                        isl_type = tradegood_dict.get(island["tradegood"], str(island["tradegood"]))
+                        isl_id = island["id"]
+                        wonder = wonder_dict.get(str(island["wonder"]), str(island["wonder"]))
+                        wonder_lvl = island["wonderLevel"]
+                        lines.append(
+                            f"Island Name: {bcolors.CYAN}{isl_name}{bcolors.ENDC}, "
+                            f"Number of cities: {bcolors.YELLOW}{sum_cities}{bcolors.ENDC}, "
+                            f"Wonder: {bcolors.CYAN}{wonder}{bcolors.ENDC}, "
+                            f"Wonder Level: {bcolors.YELLOW}{wonder_lvl}{bcolors.ENDC}"
+                        )
+                        lines.append(
+                            f"Forest Level: {bcolors.YELLOW}{wood_lvl}{bcolors.ENDC}, "
+                            f"Luxury Mine Level: {bcolors.YELLOW}{luxury_lvl}{bcolors.ENDC}, "
+                            f"Island ID: {bcolors.YELLOW}{isl_id}{bcolors.ENDC}, "
+                            f"Island Type: {bcolors.CYAN}{isl_type}{bcolors.ENDC}"
+                        )
+                        lines.append("")
+                        if not player_data:
+                            lines.append("No players on this island.")
+                        else:
+                            lines.append("Players:")
+                            lines.extend(player_data.values())
+                        island_found = True
+                        break
                 if island_found:
-                    print(
-                        f"Island Name: {bcolors.CYAN}{isl_name}{bcolors.ENDC}, Number of cities: {bcolors.YELLOW}{sum_cities}{bcolors.ENDC}, Wonder: {bcolors.CYAN}{wonder}{bcolors.ENDC}, Wonder Level: {bcolors.YELLOW}{wonder_lvl}{bcolors.ENDC}")
-                    print(
-                        f"Forrest Level: {bcolors.YELLOW}{wood_lvl}{bcolors.ENDC}, Luxury Mine Level: {bcolors.YELLOW}{luxury_lvl}{bcolors.ENDC}, Island ID: {bcolors.YELLOW}{isl_id}{bcolors.ENDC}, Island Type: {bcolors.CYAN}{isl_type}{bcolors.ENDC}")
-                    if not player_data:
-                        print(f"No players in this island")
-                    else:
-                        player_data_str = '\n'.join(player_data.values())
-                        print(f"Players:\n{player_data_str}")
+                    await tui_view(
+                        f"Island [{x}:{y}] — {isl_name}",
+                        "\n".join(lines),
+                    )
                 else:
-                    print(f"No such island was found.")
-                # Ask if the user wants to search again
-                search_again = input("Do you want to search for another island ? (yes/no): ").lower()
-                if search_again != 'yes':
-                    break  # Exit the loop if the user doesn't want to search again
-                    
+                    await tui_message(
+                        "Search Island by Coordinates",
+                        f"No island was found at [{x}:{y}].",
+                        level="warning",
+                    )
+                search_again = await tui_confirm(
+                    "Search Island by Coordinates",
+                    "Do you want to search for another island?",
+                    default=False,
+                )
+                if not search_again:
+                    break
 
 
-
-def print_map(islands, selected_islands):
-    """Prints out a 100x100 matrix with all world islands on it. Selected islands are colored red.
+def format_map(islands, selected_islands):
+    """Formats a 100x100 ANSI-colored matrix with all world islands on it.
     Parameters
     ----------
     islands : [object]
         List of island objects to be displayed
     selected_islands: set
         Set of selected island IDs
-    """
 
-    map = [
-        [bcolors.DARK_BLUE + "██" + bcolors.ENDC for j in range(100)]
-        for i in range(100)
-    ]  # 100x100 matrix of dark blue ██
+    Returns
+    -------
+    rendered : str
+    """
+    world_map = [
+        [bcolors.DARK_BLUE + "██" + bcolors.ENDC for _ in range(100)]
+        for _ in range(100)
+    ]
     selected_island_coords = []
 
     for island in islands:
         if int(island["id"]) in selected_islands:
-            map[int(island["x"]) - 1][int(island["y"]) - 1] = (
+            world_map[int(island["x"]) - 1][int(island["y"]) - 1] = (
                 bcolors.DARK_RED + "◉ " + bcolors.ENDC
             )
             selected_island_coords.append((int(island["x"]), int(island["y"])))
         else:
-            map[int(island["x"]) - 1][int(island["y"]) - 1] = (
+            world_map[int(island["x"]) - 1][int(island["y"]) - 1] = (
                 bcolors.DARK_GREEN + "◉ " + bcolors.ENDC
             )
 
-    for row in reversed(map):
-        print("".join(row))
-
-    print(
+    lines = ["".join(row) for row in reversed(world_map)]
+    lines.append(
         bcolors.DARK_BLUE
         + "██"
         + bcolors.ENDC
@@ -711,10 +938,23 @@ def print_map(islands, selected_islands):
         + bcolors.DARK_RED
         + "◉"
         + bcolors.ENDC
-        + " - Selected\n"
+        + " - Selected"
     )
+    lines.append("")
+    lines.append("Selected islands: " + str(selected_island_coords))
+    return "\n".join(lines)
 
-    print("Selected islands: " + str(selected_island_coords))
+
+def print_map(islands, selected_islands):
+    """Prints out a 100x100 matrix with all world islands on it. Selected islands are colored red.
+    Parameters
+    ----------
+    islands : [object]
+        List of island objects to be displayed
+    selected_islands: set
+        Set of selected island IDs
+    """
+    print(format_map(islands, selected_islands))
 
 
 def filter_on_condition(island, condition):

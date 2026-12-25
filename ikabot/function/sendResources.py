@@ -8,12 +8,12 @@ from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getCity, getIsland
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
 from ikabot.helpers.planRoutes import executeRoutes
 from ikabot.helpers.resources import *
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, asId, asInt, getCityById, requireOwnCity
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
 from ikabot.helpers.varios import addThousandSeparator, decodeUnicodeEscape
 
 
@@ -178,40 +178,66 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
     try:
-        print("What type of ships do you want to use? (Default: Trade ships)")
-        print("(1) Trade ships")
-        print("(2) Freighters")
-        shiptype = read(min=1, max=2, digit=True, empty=True)
-        if shiptype == '':
-            shiptype = 1
-        if shiptype == 1:
-            useFreighters = False
-        elif shiptype == 2:
-            useFreighters = True
+        useFreighters = await tui_confirm(
+            "Send Resources — Ship Type",
+            "Use freighters instead of trade ships?",
+            default=False,
+            yes_label="Freighters",
+            no_label="Trade ships",
+        )
+        if useFreighters is None:
+            return None
+
         routes = []
         while True:
-
-            banner()
-            print("Origin city:")
             try:
-                cityO = await chooseCity(session)
+                cityO = await chooseCity(
+                    session,
+                    title="Send Resources — Origin City",
+                    allow_none=True,
+                )
             except KeyboardInterrupt:
+                cityO = None
+            if cityO is None:
                 if routes:
-                    print("Send shipment? [Y/n]")
-                    rta = read(values=["y", "Y", "n", "N", ""])
-                    if rta.lower() != "n":
+                    send_now = await tui_confirm(
+                        "Send Resources",
+                        "Send the {} queued shipment(s) now?".format(len(routes)),
+                        default=True,
+                        yes_label="Send",
+                        no_label="Discard",
+                    )
+                    if send_now:
                         break
                 return None
 
-            banner()
-            print("Destination city")
-            cityD = await chooseCity(session, foreign=True)
-            idIsland = cityD["islandId"]
-
-            if cityO["id"] == cityD["id"]:
+            try:
+                cityD = await chooseCity(
+                    session,
+                    foreign=True,
+                    title="Send Resources — Destination City",
+                    allow_none=True,
+                )
+            except KeyboardInterrupt:
+                cityD = None
+            if cityD is None:
                 continue
 
-            resources_left = cityO["availableResources"]
+            idIsland = cityD["islandId"]
+            if cityO["id"] == cityD["id"]:
+                await tui_message(
+                    "Send Resources",
+                    "Origin and destination cities must be different.",
+                    level="warning",
+                )
+                continue
+
+            resources_left = list(cityO["availableResources"])
+            free_space = (
+                list(cityD["freeSpaceForResources"])
+                if cityD["isOwnCity"]
+                else None
+            )
             for route in routes:
                 (origin_city, destination_city, __, *toSend) = route
                 if origin_city["id"] == cityO["id"]:
@@ -219,74 +245,112 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
                         resources_left[i] -= toSend[i]
 
                 # the destination city might be from another player
-                if cityD["isOwnCity"] and destination_city["id"] == cityD["id"]:
+                if (
+                    cityD["isOwnCity"]
+                    and free_space is not None
+                    and destination_city["id"] == cityD["id"]
+                ):
                     for i in range(len(materials_names)):
-                        cityD["freeSpaceForResources"][i] -= toSend[i]
+                        free_space[i] -= toSend[i]
 
-            banner()
-            # the destination city might be from another player
-            if cityD["isOwnCity"]:
-                msg = ""
-                for i in range(len(materials_names)):
-                    if resources_left[i] > cityD["freeSpaceForResources"][i]:
-                        msg += "{} more {}\n".format(
-                            addThousandSeparator(cityD["freeSpaceForResources"][i]),
-                            materials_names[i].lower(),
+            info_lines = [
+                "Available in {}: {}".format(
+                    cityO["cityName"],
+                    " | ".join(
+                        "{}: {}".format(
+                            materials_names[i],
+                            addThousandSeparator(max(0, int(resources_left[i]))),
                         )
-
-                if len(msg) > 0:
-                    print("You can store just:\n{}".format(msg))
-
-            print("Available:")
-            for i in range(len(materials_names)):
-                print(
-                    "{}:{} ".format(
-                        materials_names[i], addThousandSeparator(resources_left[i])
+                        for i in range(len(materials_names))
                     ),
-                    end="",
                 )
-            print("")
-
-            print("Send:")
-            try:
-                max_name = max([len(material) for material in materials_names])
-                send = []
+            ]
+            # the destination city might be from another player
+            if cityD["isOwnCity"] and free_space is not None:
+                cap_limits = []
                 for i in range(len(materials_names)):
-                    material_name = materials_names[i]
-                    pad = " " * (max_name - len(material_name))
-                    val = askForValue(
-                        "{}{}:".format(pad, material_name), resources_left[i]
+                    if resources_left[i] > free_space[i]:
+                        cap_limits.append(
+                            "{} {}".format(
+                                addThousandSeparator(max(0, int(free_space[i]))),
+                                materials_names[i].lower(),
+                            )
+                        )
+                if cap_limits:
+                    info_lines.append(
+                        "Destination free space limit: " + ", ".join(cap_limits)
                     )
-                    send.append(val)
-            except KeyboardInterrupt:
-                continue
-            if sum(send) == 0:
+
+            fields = [
+                Field(
+                    key=RESOURCE_KEYS[i],
+                    label=materials_names[i],
+                    kind="int",
+                    default=0,
+                    min_val=0,
+                    max_val=max(0, int(resources_left[i])),
+                    allow_empty=True,
+                    help_text="Available: {}".format(
+                        addThousandSeparator(max(0, int(resources_left[i])))
+                    ),
+                )
+                for i in range(len(materials_names))
+            ]
+            form_vals = await tui_form(
+                "Send Resources — Amounts",
+                fields,
+                subtitle="{} -> {}".format(cityO["cityName"], cityD["cityName"]),
+                info="\n".join(info_lines),
+                submit_label="Review Shipment",
+            )
+            if form_vals is None:
                 continue
 
-            banner()
-            print(
-                "About to send from {} to {}".format(
-                    cityO["cityName"], cityD["cityName"]
+            send = [int(form_vals.get(k) or 0) for k in RESOURCE_KEYS]
+            if sum(send) == 0:
+                await tui_message(
+                    "Send Resources",
+                    "No resources entered (all amounts are 0).",
+                    level="warning",
                 )
-            )
+                continue
+
+            summary_lines = [
+                "From: {}".format(cityO["cityName"]),
+                "To:   {}".format(cityD["cityName"]),
+                "Ship: {}".format("Freighters" if useFreighters else "Trade ships"),
+                "",
+            ]
             for i in range(len(materials_names)):
                 if send[i] > 0:
-                    print(
-                        "{}:{} ".format(
+                    summary_lines.append(
+                        "  {}: {}".format(
                             materials_names[i], addThousandSeparator(send[i])
-                        ),
-                        end="",
+                        )
                     )
-            print("")
 
-            print("Proceed? [Y/n]")
-            rta = read(values=["y", "Y", "n", "N", ""])
-            if rta.lower() != "n":
+            proceed = await tui_confirm(
+                "Confirm Shipment",
+                "\n".join(summary_lines),
+                default=True,
+                yes_label="Add Shipment",
+                no_label="Discard",
+            )
+            if proceed is None:
+                continue
+            if proceed:
                 route = (cityO, cityD, idIsland, *send)
                 routes.append(route)
-                print("Create another shipment? [y/N]")
-                rta = read(values=["y", "Y", "n", "N", ""])
-                if rta.lower() != "y":
+                another = await tui_confirm(
+                    "Send Resources",
+                    "{} shipment(s) queued. Add another shipment?".format(len(routes)),
+                    default=False,
+                    yes_label="Add Another",
+                    no_label="Start Sending",
+                )
+                if another is None:
+                    return None
+                if not another:
                     break
     except KeyboardInterrupt:
         return None

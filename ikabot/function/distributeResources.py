@@ -7,13 +7,13 @@ from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import banner
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import getIdsOfCities, ignoreCities
 from ikabot.helpers.planRoutes import executeRoutes
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.resources import *
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, requireOwnCity
+from ikabot.helpers.tui import tui_confirm, tui_message, tui_select
 from ikabot.helpers.varios import addThousandSeparator, getDateTime
 from ikabot.function.sendResources import RESOURCE_KEYS
 
@@ -161,61 +161,86 @@ async def distributeResources(session, event, stdin_fd, predetermined_input):
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
     try:
-        banner()
-
-        print("What type of ships do you want to use? (Default: Trade ships)")
-        print("(1) Trade ships")
-        print("(2) Freighters")
-        shiptype = read(min=1, max=2, digit=True, empty=True)
-        if shiptype == '':
-            shiptype = 1
-        if shiptype == 1:
-            useFreighters = False
-        elif shiptype == 2:
-            useFreighters = True
-        print("What resource do you want to distribute?")
-        print("(0) Exit")
-        for i in range(len(materials_names)):
-            print("({:d}) {}".format(i + 1, materials_names[i]))
-        resource = read(min=0, max=5)
-        if resource == 0:
+        useFreighters = await tui_select(
+            "Distribute Resources — Ship Type",
+            [
+                (False, "Trade ships (default)"),
+                (True, "Freighters"),
+            ],
+            subtitle="What type of ships do you want to use?",
+        )
+        if useFreighters is None:
             return None
-        resource -= 1
+
+        resource = await tui_select(
+            "Distribute Resources — Resource",
+            [(i, name) for i, name in enumerate(materials_names)],
+            subtitle="What resource do you want to distribute?",
+        )
+        if resource is None:
+            return None
 
         if resource == 0:
-            evenly = True
+            mode = "even"
         else:
-            print("\nHow do you want to distribute the resources?")
-            print("1) From cities that produce them to cities that do not")
-            print("2) Distribute them evenly among all cities")
-            type_distribution = read(min=1, max=2)
-            evenly = type_distribution == 2
-        distribution_msg = 'Select the cities to participate in the distribution:'
-        cities_ids, cities = await ignoreCities(session, msg=distribution_msg)
+            mode = await tui_select(
+                "Distribute Resources — Mode",
+                [
+                    ("producers", "From producing cities to non-producing cities"),
+                    ("even", "Evenly among all participating cities"),
+                ],
+                subtitle="How do you want to distribute {}?".format(
+                    materials_names[resource]
+                ),
+            )
+            if mode is None:
+                return None
 
-        mode = "even" if evenly else "producers"
+        distribution_msg = "Toggle cities to EXCLUDE from distribution (unchecked cities participate):"
+        ignored_result = await ignoreCities(
+            session,
+            msg=distribution_msg,
+            title="Distribute Resources — Excluded Cities",
+            allow_none=True,
+        )
+        if ignored_result is None:
+            return None
+        cities_ids, _cities = ignored_result
+
         try:
             routes = await plan_routes(session, resource, mode, cities_ids)
         except ValueError as e:
-            print("\n{}.".format(str(e).capitalize()))
-            enter()
+            await tui_message(
+                "Distribute Resources",
+                "{}.".format(str(e).capitalize()),
+                level="warning",
+            )
             return None
 
-        banner()
-        print("\nThe following shipments will be made:\n")
+        summary_lines = [
+            "Ship type: {}".format("Freighters" if useFreighters else "Trade ships"),
+            "Resource:  {} ({})".format(materials_names[resource], mode),
+            "",
+            "Planned shipments:",
+        ]
         for route in routes:
-            print(
-                "{} -> {} : {} {}".format(
+            summary_lines.append(
+                "  {} -> {}: {} {}".format(
                     route[0]["name"],
                     route[1]["name"],
-                    route[resource + 3],
+                    addThousandSeparator(route[resource + 3]),
                     materials_names[resource],
                 )
-            )  # displays all routes to be executed in console
+            )
 
-        print("\nProceed? [Y/n]")
-        rta = read(values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "n":
+        proceed = await tui_confirm(
+            "Confirm Resource Distribution",
+            "\n".join(summary_lines),
+            default=True,
+            yes_label="Start Distribution",
+            no_label="Cancel",
+        )
+        if not proceed:
             return None
 
     except KeyboardInterrupt:

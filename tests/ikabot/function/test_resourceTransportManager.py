@@ -14,6 +14,7 @@ from ikabot.function.resourceTransportManager import (
     get_lock_file_path,
     prepare_resourceTransportManager,
     release_shipping_lock,
+    resourceTransportManager,
 )
 
 OWN = (["111", "222", "333"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}, "333": {"name": "Gamma"}})
@@ -257,6 +258,106 @@ class TestShippingLockLoopIsolation(unittest.TestCase):
 
             asyncio.run(acquire_only())
             asyncio.run(acquire_and_release())
+
+
+class TestResourceTransportManagerConfigurator(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        patches(self, notifications=True)
+
+    async def test_cancel_on_mode_or_telegram_prompt_returns_none(self):
+        session = _mock_session()
+        with patch("ikabot.function.resourceTransportManager.checkTelegramData", new_callable=AsyncMock, return_value=False), \
+                patch("ikabot.function.resourceTransportManager.tui_confirm", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await resourceTransportManager(session, None, None, []))
+
+        with patch("ikabot.function.resourceTransportManager.checkTelegramData", new_callable=AsyncMock, return_value=True), \
+                patch("ikabot.function.resourceTransportManager.tui_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await resourceTransportManager(session, None, None, []))
+
+    async def test_consolidate_valid_config_round_trips_through_prepare(self):
+        session = _mock_session()
+        session.username = "Alice"
+        city_111 = {"id": "111", "name": "Alpha", "islandId": "4415", "availableResources": [20000, 1000, 0, 0, 0]}
+        city_333 = {"id": "333", "name": "Gamma", "islandId": "4415", "availableResources": [0, 0, 0, 0, 0]}
+        city_map = {"111": city_111, "333": city_333}
+
+        def fake_get_city(html):
+            return dict(city_map[html.split("=")[-1]])
+
+        session.get = AsyncMock(side_effect=lambda url="": url)
+        # select sequence: shipping_mode="consolidate", useFreighters=False, source_option="single", send_mode=1 (keep), dest_type="internal"
+        select_seq = ["consolidate", False, "single", 1, "internal"]
+        # form sequence: resource reserves, schedule & notify
+        form_seq = [
+            {"wood": 5000, "wine": 0, "marble": None, "crystal": None, "sulfur": None},
+            {"notify": "start", "interval_hours": 6},
+        ]
+        with patch("ikabot.function.resourceTransportManager.checkTelegramData", new_callable=AsyncMock, return_value=True), \
+                patch("ikabot.function.resourceTransportManager.tui_select", new_callable=AsyncMock, side_effect=select_seq), \
+                patch("ikabot.function.resourceTransportManager.chooseCity", new_callable=AsyncMock, side_effect=[dict(city_111), dict(city_333)]), \
+                patch("ikabot.function.resourceTransportManager.getCity", side_effect=fake_get_city), \
+                patch("ikabot.function.resourceTransportManager.getIsland", return_value=ISLAND), \
+                patch("ikabot.function.resourceTransportManager.tui_form", new_callable=AsyncMock, side_effect=form_seq), \
+                patch("ikabot.function.resourceTransportManager.tui_confirm", new_callable=AsyncMock, return_value=True):
+            cfg = await resourceTransportManager(session, None, None, [])
+
+        self.assertIsNotNone(cfg)
+        self.assertIs(cfg["session"], session)
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_resourceTransportManager(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "mode": "consolidate",
+                "interval_hours": 6,
+                "useFreighters": False,
+                "notify": "start",
+                "origin_cities": ["111"],
+                "destination_city": "333",
+                "send_mode": "keep",
+                "resource_config": [5000, 0, None, None, None],
+            },
+        )
+
+    async def test_distribute_valid_config_round_trips_through_prepare(self):
+        session = _mock_session()
+        session.get = AsyncMock(side_effect=lambda url="": url)
+        city_111 = {"id": "111", "name": "Alpha", "islandId": "4415", "availableResources": [20000, 0, 0, 0, 0]}
+        city_222 = {"id": "222", "name": "Beta", "islandId": "4415", "availableResources": [0, 0, 0, 0, 0]}
+        city_333 = {"id": "333", "name": "Gamma", "islandId": "4415", "availableResources": [0, 0, 0, 0, 0]}
+        city_map = {"111": city_111, "222": city_222, "333": city_333}
+
+        # select sequence: shipping_mode="distribute", useFreighters=True
+        select_seq = ["distribute", True]
+        form_seq = [
+            {"wood": 1000, "wine": 0, "marble": None, "crystal": 0, "sulfur": 0},
+            {"interval_hours": 0},
+        ]
+        # checkTelegramData=False -> user continues without notifications (confirm 1 = True), final confirm = True
+        with patch("ikabot.function.resourceTransportManager.checkTelegramData", new_callable=AsyncMock, return_value=False), \
+                patch("ikabot.function.resourceTransportManager.tui_confirm", new_callable=AsyncMock, side_effect=[True, True]), \
+                patch("ikabot.function.resourceTransportManager.tui_select", new_callable=AsyncMock, side_effect=select_seq), \
+                patch("ikabot.function.resourceTransportManager.chooseCity", new_callable=AsyncMock, return_value=dict(city_111)), \
+                patch("ikabot.function.resourceTransportManager.ignoreCities", new_callable=AsyncMock, return_value=(["111", "222", "333"], {})), \
+                patch("ikabot.function.resourceTransportManager.getCity", side_effect=lambda html: dict(city_map[html.split("=")[-1]])), \
+                patch("ikabot.function.resourceTransportManager.tui_form", new_callable=AsyncMock, side_effect=form_seq):
+            cfg = await resourceTransportManager(session, None, None, [])
+
+        self.assertIsNotNone(cfg)
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_resourceTransportManager(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "mode": "distribute",
+                "interval_hours": 0,
+                "useFreighters": True,
+                "notify": "none",
+                "origin_city": "111",
+                "destination_cities": ["222", "333"],
+                "resource_config": [1000, 0, 0, 0, 0],
+            },
+        )
 
 
 if __name__ == "__main__":

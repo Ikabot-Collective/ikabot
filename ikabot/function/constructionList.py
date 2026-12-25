@@ -21,11 +21,18 @@ import ikabot.config as config
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
 from ikabot.helpers.planRoutes import *
 from ikabot.helpers.resources import getAvailableResources
 from ikabot.helpers.signals import setInfoSignal
+from ikabot.helpers.tui import (
+    tui_confirm,
+    tui_input,
+    tui_message,
+    tui_multi_select,
+    tui_select,
+)
 from ikabot.helpers.varios import *
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
@@ -726,70 +733,94 @@ async def chooseResourceProviders(session, cities_ids, cities, city_id, resource
     Parameters
     ----------
     session : ikabot.web.session.Session
-    cities_ids : list[int]
-    cities : dict[int, dict]
-    city_id : int
+    cities_ids : list[str]
+    cities : dict[str, dict]
+    city_id : str
     resource : int
     missing : int
+
+    Returns
+    -------
+    (origin_cities, send_resources_flag, expand_flag) : tuple
+        origin_cities is None if the user cancelled.
     """
     send_resources_flag = True
     expand_flag = True
-
-    banner()
-    print("From what cities obtain {}?".format(materials_names[resource].lower()))
-
+    res_name = materials_names[resource]
     tradegood_initials = [material_name[0] for material_name in materials_names]
-    maxName = max(
-        [len(cities[city]["name"]) for city in cities if cities[city]["id"] != city_id]
-    )
+
+    candidates = []
+    for cid in cities_ids:
+        if str(cid) == str(city_id):
+            continue
+        html = await session.get(city_url + str(cid))
+        city_data = getCity(html)
+        available = city_data["availableResources"][resource]
+        if available <= 0:
+            continue
+        candidates.append((cid, city_data, available))
 
     origin_cities = []
     total_available = 0
-    for cityId in cities_ids:
-        if cityId == city_id:
-            continue
+    if candidates:
+        max_name = max(len(cities[cid]["name"]) for cid, _, _ in candidates)
+        choices = []
+        for cid, city_data, available in candidates:
+            tradegood_initial = tradegood_initials[int(cities[cid]["tradegood"])]
+            pad = " " * (max_name - len(cities[cid]["name"]) + 2)
+            is_producer = int(cities[cid]["tradegood"]) == int(resource)
+            label = (
+                f"{cities[cid]['name']}{pad}({tradegood_initial})  "
+                f"{addThousandSeparator(available)} available"
+            )
+            choices.append((city_data, label, is_producer))
 
-        html = await session.get(city_url + cityId)
-        city = getCity(html)
-
-        available = city["availableResources"][resource]
-        if available == 0:
-            continue
-
-        # ask the user it this city should provide resources
-        tradegood_initial = tradegood_initials[int(cities[cityId]["tradegood"])]
-        pad = " " * (maxName - len(cities[cityId]["name"]))
-        is_producer = (int(cities[cityId]["tradegood"]) == int(resource))
-        msg = "{}{} ({}): {} [{}]:".format(
-            pad,
-            cities[cityId]["name"],
-            tradegood_initial,
-            addThousandSeparator(available),
-            ("y/N", "Y/n")[is_producer == True]
+        selected = await tui_multi_select(
+            f"Select {res_name} Provider Cities",
+            choices,
+            subtitle=(
+                f"Need {addThousandSeparator(missing)} {res_name.lower()} — "
+                "toggle provider cities with [Space]"
+            ),
+            allow_cancel=True,
+            require_one=False,
+            confirm_label="Use Selected",
         )
-        choice = read(msg=msg, values=["Y", "y", "N", "n", ""], default=("N", "Y")[is_producer == True])
-        if choice.lower() == "n":
-            continue
+        if selected is None:
+            return None, False, False
 
-        # if so, save the city and calculate the total amount resources to send
-        total_available += available
-        origin_cities.append(city)
-        # if we have enough resources, return
+        origin_cities = list(selected)
+        total_available = sum(c["availableResources"][resource] for c in origin_cities)
         if total_available >= missing:
             return origin_cities, send_resources_flag, expand_flag
 
-    # if we reach this part, there are not enough resources to expand the building
-    print("\nThere are not enough resources.")
-
+    # Not enough resources selected (or no candidate cities had any)
+    shortfall_info = (
+        f"Missing: {addThousandSeparator(missing)} {res_name.lower()} | "
+        f"Selected available: {addThousandSeparator(total_available)}"
+    )
     if len(origin_cities) > 0:
-        print("\nSend the resources anyway? [Y/n]")
-        choice = read(values=["y", "Y", "n", "N", ""])
-        if choice.lower() == "n":
+        send_anyway = await tui_confirm(
+            f"Insufficient {res_name}",
+            "There are not enough resources across the selected cities.\n"
+            "Send the selected resources anyway?",
+            default=True,
+            info=shortfall_info,
+        )
+        if send_anyway is None:
+            return None, False, False
+        if not send_anyway:
             send_resources_flag = False
 
-    print("\nTry to expand the building anyway? [y/N]")
-    choice = read(values=["y", "Y", "n", "N", ""])
-    if choice.lower() == "n" or choice == "":
+    expand_anyway = await tui_confirm(
+        f"Insufficient {res_name}",
+        "There are not enough resources.\nTry to expand the building anyway?",
+        default=False,
+        info=shortfall_info,
+    )
+    if expand_anyway is None:
+        return None, False, False
+    if not expand_anyway:
         expand_flag = False
 
     return origin_cities, send_resources_flag, expand_flag
@@ -800,15 +831,20 @@ async def sendResourcesMenu(session, city_id, missing):
     Parameters
     ----------
     session : ikabot.web.session.Session
-    city_id : int
-    missing : list[int, int]
+    city_id : str
+    missing : list[int]
+
+    Returns
+    -------
+    (origins, expand_flag) : tuple
+        expand_flag is None if the user cancelled.
     """
     cities_ids, cities = await getIdsOfCities(session)
     origins = {}
-    
+
     send_resources_flag = True
     expand_flag = True
-    
+
     # for each missing resource, choose providers
     for resource in range(len(missing)):
         if missing[resource] <= 0:
@@ -817,22 +853,26 @@ async def sendResourcesMenu(session, city_id, missing):
         origin_cities, current_send_resources, current_expand = await chooseResourceProviders(
             session, cities_ids, cities, city_id, resource, missing[resource]
         )
+        if origin_cities is None:
+            return None, None
         send_resources_flag = current_send_resources
         expand_flag = current_expand
         if send_resources_flag is False and expand_flag:
-            print("\nThe building will be expanded if possible.")
-            enter()
+            await tui_message(
+                "Construction List",
+                "The building will be expanded if possible (without sending resources).",
+                level="info",
+            )
             return None, expand_flag
         elif send_resources_flag is False:
             return None, expand_flag
         origins[resource] = origin_cities
 
     if expand_flag:
-        print("\nThe resources will be sent and the building will be expanded if possible.")
+        summary = "The resources will be sent and the building will be expanded if possible."
     else:
-        print("\nThe resources will be sent.")
-
-    enter()
+        summary = "The resources will be sent (building will not be expanded)."
+    await tui_message("Resource Transport Configured", summary, level="success")
 
     return origins, expand_flag
 
@@ -1578,113 +1618,246 @@ async def do_it(session, city_id=None, buildings=None, transport=None, expand=Tr
             await asyncio.gather(*shipment_tasks, return_exceptions=True)
 
 
-def _printUpgradeSummary(target, final_level, resourcesNeeded, times):
-    print("\nMaterials needed for {} ({}lv {:d} -> {:d}):".format(
-        target["name"], "new, " if target["new"] else "", target["level"], final_level))
+def _formatUpgradeSummary(target, final_level, resourcesNeeded, times, missing=None, chronos_note=""):
+    lines = [
+        "Materials needed for {} ({}lv {:d} -> {:d}):".format(
+            target["name"], "new, " if target["new"] else "", target["level"], final_level
+        )
+    ]
     for i, name in enumerate(materials_names):
         amount = resourcesNeeded[i]
         if amount == 0:
             continue
-        print("- {}: {}".format(name, addThousandSeparator(max(0, amount))))
+        lines.append("- {}: {}".format(name, addThousandSeparator(max(0, amount))))
     if times:
-        print("Construction time: {}".format(daysHoursMinutes(sum(times))))
-    print("")
+        lines.append("Construction time: {}".format(daysHoursMinutes(sum(times))))
+    if chronos_note:
+        lines.append(chronos_note)
+    if missing and sum(missing) > 0:
+        lines.append("")
+        lines.append("Missing:")
+        for r, name in enumerate(materials_names):
+            if missing[r] > 0:
+                lines.append("- {} of {}".format(addThousandSeparator(missing[r]), name.lower()))
+    return "\n".join(lines)
+
+
+def _format_queue_info(targets):
+    if not targets:
+        return None
+    lines = ["Queued buildings:"]
+    for t in targets:
+        prefix = "new, " if t["new"] else ""
+        lines.append(
+            f"  - {t['name']} (pos {t['position']}): {prefix}lv {t['level']} -> {t['upgradeTo']}"
+        )
+    return "\n".join(lines)
 
 
 async def _choose_new_building(session, city, place, chosen):
-    """Asks which building to build in an empty place; None skips it"""
+    """Asks which building to build in an empty place; None skips it."""
     options, _ = await ground_options(session, city, place["position"])
     if not options:
-        print("Nothing can be built at position {:d}.".format(place["position"]))
-        enter()
+        await tui_message(
+            f"Position {place['position']}",
+            f"Nothing can be built at position {place['position']}.",
+            level="warning",
+        )
         return None
-    banner()
-    print("Position {:d} ({}): what building do you want to build?\n".format(place["position"], place["type"]))
-    for i, option in enumerate(options, start=1):
+
+    choices = []
+    for option in options:
         color = bcolors.GREEN if option["canAfford"] else bcolors.RED
         repeated = " (already chosen)" if option["building"] in chosen else ""
-        print("({:d}) {}{}{}{}".format(i, color, option["name"], bcolors.ENDC, repeated))
-    print(
-        "\n{}Green{} = can afford level 1 | {}Red{} = insufficient resources | (0) Skip".format(
-            bcolors.GREEN, bcolors.ENDC, bcolors.RED, bcolors.ENDC
-        )
+        label = f"{color}{option['name']}{bcolors.ENDC}{repeated}"
+        choices.append((option, label))
+
+    return await tui_select(
+        f"New Building — Position {place['position']} ({place.get('type', '?')})",
+        choices,
+        subtitle=f"{city['name']} | Green = can afford level 1 | Red = insufficient resources",
+        allow_cancel=True,
+        cancel_label="Skip",
     )
-    selected = read(min=0, max=len(options))
-    if selected == 0:
-        return None
-    return options[selected - 1]
 
 
 async def choose_places(session, cityId):
-    """Asks which places to build or expand and up to which level
+    """Asks which places to build or expand and up to which level.
     Parameters
     ----------
     session : ikabot.web.session.Session
-    cityId : int
+    cityId : str
 
     Returns
     -------
     (city, targets) : tuple
-        targets as resolve_targets returns them; None if the user exits
+        targets as resolve_targets returns them; None if the user exits/cancels
     """
-    html = await session.get(city_url + cityId)
+    html = await session.get(city_url + str(cityId))
     city = getCity(html)
 
-    banner()
-    print("Which places do you want to build or expand? Separate numbers with commas (7, 1, 3, 5, ...)\n")
-    print("(Enter)\texit")
-    for place in city["position"]:
-        if place["building"] == "empty":
-            print("({:d})\t\t{}empty ({}){}".format(place["position"], bcolors.STONE, place.get("type", "?"), bcolors.ENDC))
-            continue
-        level = place["level"]
-        if place["isMaxLevel"] is True:
-            color = bcolors.BLACK
-        elif place["canUpgrade"] is True:
-            color = bcolors.GREEN
-        else:
-            color = bcolors.RED
-        level = " " + str(level) if level < 10 else str(level)
-        if place["isBusy"]:
-            level = level + "+"
-        print("({:d})\tlv:{}\t{}{}{}".format(place["position"], level, color, place["name"], bcolors.ENDC))
-
-    selected = [text.strip() for text in str(read(empty=True)).split(",")]
-    selected = [int(text) for text in selected if text.isdigit() and int(text) < len(city["position"])]
-    if not selected:
-        return city, None
-
     targets = []
-    for position in selected:
-        if any(target["position"] == position for target in targets):
-            continue
-        place = city["position"][position]
-        if place["building"] == "empty":
-            option = await _choose_new_building(session, city, place, [t["building"] for t in targets if t["new"]])
+    while True:
+        used_positions = {t["position"] for t in targets}
+        upgradeable = [
+            place
+            for place in city["position"]
+            if place["building"] != "empty"
+            and not place.get("isMaxLevel", False)
+            and place["position"] not in used_positions
+        ]
+        empty_plots = [
+            place
+            for place in city["position"]
+            if place["building"] == "empty" and place["position"] not in used_positions
+        ]
+
+        if not upgradeable and not empty_plots:
+            if not targets:
+                await tui_message(
+                    "Construction List",
+                    f"No upgradeable buildings or empty plots available in {city['name']}.",
+                    level="warning",
+                )
+                return city, None
+            break
+
+        action_choices = []
+        if upgradeable:
+            action_choices.append(
+                ("upgrade", f"Upgrade an existing building ({len(upgradeable)} available)")
+            )
+        if empty_plots:
+            action_choices.append(
+                ("new", f"Build a new building on an empty plot ({len(empty_plots)} available)")
+            )
+        if targets:
+            action_choices.append(
+                ("done", f"Continue with {len(targets)} queued building(s)")
+            )
+
+        action = await tui_select(
+            f"Construction List — {city['name']}",
+            action_choices,
+            subtitle="Select an action",
+            info=_format_queue_info(targets),
+            allow_cancel=True,
+            cancel_label="Cancel",
+        )
+        if action is None:
+            return city, None
+        if action == "done":
+            break
+
+        if action == "upgrade":
+            building_choices = []
+            for place in upgradeable:
+                color = bcolors.GREEN if place.get("canUpgrade") else bcolors.RED
+                lv = int(place["level"])
+                lv_str = f"{lv}+" if place.get("isBusy") else str(lv)
+                label = f"Pos {place['position']:>2} | lv {lv_str:<3} | {color}{place['name']}{bcolors.ENDC}"
+                building_choices.append((place["position"], label))
+
+            position = await tui_select(
+                f"Upgrade Building — {city['name']}",
+                building_choices,
+                subtitle="Green = can upgrade now | Red = insufficient resources",
+                info=_format_queue_info(targets),
+                allow_cancel=True,
+                cancel_label="Back",
+            )
+            if position is None:
+                continue
+
+            place = city["position"][position]
+            current_level = int(place["level"]) + (1 if place.get("isBusy") else 0)
+            final_level = await tui_input(
+                f"Upgrade {place['name']}",
+                "Target level",
+                subtitle=f"{city['name']} — Position {position} (current level: {current_level})",
+                default=current_level + 1,
+                digit=True,
+                min_val=current_level + 1,
+            )
+            if final_level is None:
+                continue
+
+            target = {
+                "position": position,
+                "building": place["building"],
+                "name": place["name"],
+                "new": False,
+                "level": current_level,
+                "upgradeTo": final_level,
+                "item": len(targets),
+                "transport": None,
+            }
+            targets.append(target)
+        else:
+            plot_choices = [
+                (place["position"], f"Pos {place['position']:>2} | empty ({place.get('type', '?')})")
+                for place in empty_plots
+            ]
+            position = await tui_select(
+                f"Build New Building — {city['name']}",
+                plot_choices,
+                subtitle="Select an empty ground plot",
+                info=_format_queue_info(targets),
+                allow_cancel=True,
+                cancel_label="Back",
+            )
+            if position is None:
+                continue
+
+            place = city["position"][position]
+            option = await _choose_new_building(
+                session, city, place, [t["building"] for t in targets if t["new"]]
+            )
             if option is None:
                 continue
-            target = {"position": position, "building": option["building"], "name": option["name"], "new": True,
-                      "level": 0, "buildingId": option["buildingId"], "costs": option["costs"],
-                      "canAfford": option["canAfford"]}
-            banner()
-            print("building:{} (new, position {:d})".format(option["name"], position))
-            final_level = read(min=1, msg="build up to level:")
-        else:
-            current_level = int(place["level"])
-            # if the building is being expanded, add 1 level
-            if place["isBusy"]:
-                current_level += 1
-            target = {"position": position, "building": place["building"], "name": place["name"], "new": False,
-                      "level": current_level}
-            banner()
-            print("building:{}".format(place["name"]))
-            print("current level:{}".format(current_level))
-            final_level = read(min=current_level, msg="increase to level:")
-        if final_level <= target["level"]:
-            continue
-        target.update(upgradeTo=final_level, item=len(targets), transport=None)
-        targets.append(target)
-    return city, targets
+
+            final_level = await tui_input(
+                f"Build {option['name']}",
+                "Build up to level",
+                subtitle=f"{city['name']} — New building at position {position}",
+                default=1,
+                digit=True,
+                min_val=1,
+            )
+            if final_level is None:
+                continue
+
+            target = {
+                "position": position,
+                "building": option["building"],
+                "name": option["name"],
+                "new": True,
+                "level": 0,
+                "buildingId": option["buildingId"],
+                "costs": option["costs"],
+                "canAfford": option["canAfford"],
+                "upgradeTo": final_level,
+                "item": len(targets),
+                "transport": None,
+            }
+            targets.append(target)
+
+        remaining_slots = len(city["position"]) - len(targets)
+        if remaining_slots <= 0:
+            break
+        add_more = await tui_confirm(
+            "Add Another Building?",
+            f"Queued {target['name']} (lv {target['level']} -> {target['upgradeTo']}).\n"
+            f"Add another building in {city['name']}?",
+            default=False,
+            info=_format_queue_info(targets),
+        )
+        if add_more is None:
+            return city, None
+        if not add_more:
+            break
+
+    return city, targets if targets else None
 
 
 @configurator
@@ -1697,20 +1870,30 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    print("In which city do you want to build or expand buildings?")
-    city = await chooseCity(session)
+    city = await chooseCity(
+        session,
+        title="Construction List — Select City",
+        allow_none=True,
+    )
+    if city is None:
+        return None
     cityId = city["id"]
     city, targets = await choose_places(session, cityId)
     if not targets:
         return None
 
     chronos_level, time_reduction = await getChronosForgeReduction(session, city)
+    chronos_note = ""
     if time_reduction is None:
-        print("\nCould not read the Chronoforge (lv {:d}) reduction, construction times are shown without it.".format(chronos_level))
+        chronos_note = (
+            f"Could not read Chronoforge (lv {chronos_level}) reduction; "
+            "construction times shown without it."
+        )
         time_reduction = 0.0
     elif chronos_level > 0:
-        print("\nChronoforge lv {:d}: construction times -{:.3f}%".format(chronos_level, time_reduction * 100))
+        chronos_note = (
+            f"Chronoforge lv {chronos_level}: construction times -{time_reduction * 100:.3f}%"
+        )
 
     # the help table ends at the building's last level
     cache = {}
@@ -1719,15 +1902,23 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
         summary = (await plan_steps(session, city, [target], "priority", time_reduction, cache))["targets"][0]
         levels_available = summary["upgradeTo"] - target["level"]
         if levels_available < target["upgradeTo"] - target["level"]:
-            print(
-                "This building only allows you to expand {:d} more levels".format(
-                    levels_available
+            if levels_available == 0:
+                await tui_message(
+                    f"{target['name']} — Max Level",
+                    f"{target['name']} cannot be expanded further. Skipping.",
+                    level="warning",
                 )
+                continue
+            cap_ok = await tui_confirm(
+                f"{target['name']} — Level Cap",
+                f"{target['name']} only allows expanding {levels_available} more level(s) "
+                f"(up to lv {summary['upgradeTo']}).\nExpand {levels_available} level(s) instead?",
+                default=True,
+                info=chronos_note or None,
             )
-            msg = "Expand {:d} levels? [Y/n]:".format(levels_available)
-            rta = read(msg=msg, values=["Y", "y", "N", "n", ""])
-            if rta.lower() == "n" or levels_available == 0:
-                print(f"\nSkipping {target['name']}.\n")
+            if cap_ok is None:
+                return None
+            if not cap_ok:
                 continue
             # the task would otherwise try the levels the building does not have
             target["upgradeTo"] = summary["upgradeTo"]
@@ -1738,12 +1929,21 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
 
     order = "priority"
     if len(targets) > 1:
-        print("\nIn which order do you want to build the levels?")
-        print("(1) In the order of the list (default)")
-        print("(2) Shortest construction time first")
-        print("(3) Lowest resource cost first (all resources count the same)")
-        selected_order = read(min=1, max=3, digit=True, empty=True)
-        order = ORDERS[int(selected_order or 1) - 1]
+        selected_order = await tui_select(
+            "Construction Order",
+            [
+                ("priority", "In the order of the list (default)"),
+                ("time", "Shortest construction time first"),
+                ("cost", "Lowest resource cost first (all resources count the same)"),
+            ],
+            subtitle=f"City: {city['name']} ({len(targets)} buildings queued)",
+            info=chronos_note or None,
+            allow_cancel=True,
+            cancel_label="Cancel",
+        )
+        if selected_order is None:
+            return None
+        order = selected_order
 
     confirmed_buildings = []
     expand_overall = True
@@ -1755,44 +1955,64 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
         resourcesNeeded = summary["costs"]
         missing = summary["missing"]
         final_level = summary["upgradeTo"]
+        summary_info = _formatUpgradeSummary(
+            target,
+            final_level,
+            resourcesNeeded,
+            summary["times"],
+            missing=missing,
+            chronos_note=chronos_note,
+        )
 
         # show missing resources to the user
         if sum(missing) > 0:
-            _printUpgradeSummary(target, final_level, resourcesNeeded, summary["times"])
-
-            print("Missing:")
-            for r in range(len(materials_names)):
-                if missing[r] <= 0:
+            auto_transport = await tui_confirm(
+                f"{target['name']} (lv {target['level']} -> {final_level})",
+                "Missing resources detected. Automatically transport missing resources?",
+                default=True,
+                info=summary_info,
+            )
+            if auto_transport is None:
+                return None
+            if not auto_transport:
+                proceed_anyway = await tui_confirm(
+                    f"{target['name']} — Proceed Without Transport?",
+                    f"Proceed queuing {target['name']} without sending resources?",
+                    default=True,
+                    info=summary_info,
+                )
+                if proceed_anyway is None:
+                    return None
+                if not proceed_anyway:
                     continue
-                name = materials_names[r].lower()
-                print("{} of {}".format(addThousandSeparator(missing[r]), name))
-            print("")
-
-            # if the user wants, send the resources from the selected cities
-            print("Automatically transport resources? [Y/n]")
-            rta = read(values=["y", "Y", "n", "N", ""])
-            if rta.lower() == "n":
-                print("Proceed anyway? [Y/n]")
-                rta = read(values=["y", "Y", "n", "N", ""])
-                if rta.lower() == "n":
-                    print(f"\nSkipping {target['name']} due to user cancellation.\n")
-                    continue  # If it cancels, we skip it and it is NOT added to confirm_buildings
             else:
-                print("What type of ships do you want to use? (Default: Trade ships)")
-                print("(1) Trade ships")
-                print("(2) Freighters")
-                shiptype = read(min=1, max=2, digit=True, empty=True)
-                if shiptype == '':
-                    shiptype = 1
-                if shiptype == 1:
-                    useFreighters = False
-                elif shiptype == 2:
-                    useFreighters = True
-                print("Round up transport amounts? [Y/n]")
-                print("(amounts will be rounded up but capped at what each city can provide)")
-                rta_round = read(values=["y", "Y", "n", "N", ""])
-                useRounding = rta_round.lower() != "n"
+                ship_choice = await tui_select(
+                    f"{target['name']} — Ship Type",
+                    [
+                        (False, "Trade ships (default)"),
+                        (True, "Freighters"),
+                    ],
+                    subtitle="Select ship type for resource transport",
+                    info=summary_info,
+                    allow_cancel=True,
+                    cancel_label="Cancel",
+                )
+                if ship_choice is None:
+                    return None
+                useFreighters = bool(ship_choice)
+
+                useRounding = await tui_confirm(
+                    f"{target['name']} — Round Up Amounts",
+                    "Round up transport amounts?\n"
+                    "(Amounts will be rounded up but capped at what each city can provide.)",
+                    default=True,
+                )
+                if useRounding is None:
+                    return None
+
                 origins, current_expand = await sendResourcesMenu(session, cityId, missing)
+                if current_expand is None:
+                    return None
 
                 if not current_expand:
                     expand_overall = False
@@ -1807,17 +2027,19 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
                         target["transport"] = {
                             "origins": non_empty,
                             "useFreighters": useFreighters,
-                            "useRounding": useRounding,
+                            "useRounding": bool(useRounding),
                         }
         else:
-            _printUpgradeSummary(target, final_level, resourcesNeeded, summary["times"])
-
-            print("You have enough materials")
-            print("Proceed? [Y/n]")
-            rta = read(values=["y", "Y", "n", "N", ""])
-            if rta.lower() == "n":
-                print(f"\nSkipping {target['name']} due to user cancellation.\n")
-                continue  # If it cancels, we skip it and it is NOT added to confirm_buildings
+            proceed = await tui_confirm(
+                f"{target['name']} (lv {target['level']} -> {final_level})",
+                "You have enough materials. Proceed with this upgrade?",
+                default=True,
+                info=summary_info,
+            )
+            if proceed is None:
+                return None
+            if not proceed:
+                continue
 
         confirmed_buildings.append(target)
 
@@ -1829,7 +2051,19 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
     total_time = sum(step["time"] or 0 for step in plan["steps"])
     active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
     total_time += max(0, active_time)
-    print("\nTotal construction time: {}".format(daysHoursMinutes(total_time)))
+
+    queued_lines = [
+        f"  - {t['name']} (pos {t['position']}): lv {t['level']} -> {t['upgradeTo']}"
+        for t in confirmed_buildings
+    ]
+    summary_body = (
+        f"City: {city['name']}\n"
+        f"Order: {order}\n"
+        f"Expand buildings: {'Yes' if expand_overall else 'No (transport only)'}\n"
+        f"Total construction time: {daysHoursMinutes(total_time)}\n\n"
+        + "\n".join(queued_lines)
+    )
+    await tui_message("Construction List Queued", summary_body, level="success")
 
     # the task works out the costs, what is missing and the times again when it starts: the
     # config keeps the buildings, their levels and where their resources come from

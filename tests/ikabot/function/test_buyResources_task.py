@@ -2,7 +2,16 @@ import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from ikabot.function.buyResources import buy, do_it, next_purchase, prepare_buyResources, price_cap
+from ikabot.function.buyResources import (
+    BUY_FROM_ANYONE,
+    BUY_FROM_PLAYER,
+    buy,
+    buyResources,
+    do_it,
+    next_purchase,
+    prepare_buyResources,
+    price_cap,
+)
 
 OWN = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
 
@@ -138,6 +147,67 @@ class TestBuyTask(unittest.IsolatedAsyncioTestCase):
         # 3,000 asked, the warehouse has room for 500: one purchase of 500, and the user is told
         self.assertEqual([c.args[3] for c in mock_buy.call_args_list], [500])
         mock_bot.assert_called_once()
+
+
+@patch("ikabot.function.buyResources.getGold", new_callable=AsyncMock, return_value=(1000000, 0))
+@patch("ikabot.function.buyResources.live_offers", new_callable=AsyncMock, return_value=[offer(20, 400, player="Bob"), offer(25, 5000, player="Seller")])
+@patch("ikabot.function.buyResources.market_city", new_callable=AsyncMock, return_value=dict(MARKET))
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestBuyResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_no_commercial_cities_shows_message_and_returns_none(self, *_):
+        with patch("ikabot.function.buyResources.getCommercialCities", new_callable=AsyncMock, return_value=[]), \
+                patch("ikabot.function.buyResources.tui_message", new_callable=AsyncMock) as mock_msg:
+            self.assertIsNone(await buyResources(MagicMock(), None, None, []))
+        mock_msg.assert_awaited_once()
+
+    async def test_cancel_returns_none(self, *_):
+        session = MagicMock()
+        # Cancel on resource select
+        with patch("ikabot.function.buyResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.buyResources.tui_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await buyResources(session, None, None, []))
+        # Cancel on seller filter
+        with patch("ikabot.function.buyResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.buyResources.tui_select", new_callable=AsyncMock, side_effect=[2, None]), \
+                patch("ikabot.function.buyResources.search_offers", new_callable=AsyncMock), \
+                patch("ikabot.function.buyResources.getOffers", new_callable=AsyncMock, return_value=[offer(20, 400)]):
+            self.assertIsNone(await buyResources(session, None, None, []))
+        # Cancel on amount input
+        with patch("ikabot.function.buyResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.buyResources.tui_select", new_callable=AsyncMock, side_effect=[2, BUY_FROM_ANYONE]), \
+                patch("ikabot.function.buyResources.search_offers", new_callable=AsyncMock), \
+                patch("ikabot.function.buyResources.getOffers", new_callable=AsyncMock, return_value=[offer(20, 400)]), \
+                patch("ikabot.function.buyResources.tui_input", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await buyResources(session, None, None, []))
+
+    async def test_valid_config_round_trips_through_prepare(self, *_):
+        session = MagicMock()
+        offers = [offer(20, 400, player="Bob"), offer(25, 5000, player="Seller")]
+        # resource=2 (marble), filter=BUY_FROM_PLAYER, seller="Seller"
+        with patch("ikabot.function.buyResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.buyResources.tui_select", new_callable=AsyncMock, side_effect=[2, BUY_FROM_PLAYER, "Seller"]), \
+                patch("ikabot.function.buyResources.search_offers", new_callable=AsyncMock), \
+                patch("ikabot.function.buyResources.getOffers", new_callable=AsyncMock, return_value=offers), \
+                patch("ikabot.function.buyResources.tui_input", new_callable=AsyncMock, return_value=3000), \
+                patch("ikabot.function.buyResources.tui_confirm", new_callable=AsyncMock, return_value=True), \
+                patch("ikabot.function.buyResources.tui_message", new_callable=AsyncMock):
+            cfg = await buyResources(session, None, None, [])
+
+        self.assertIsNotNone(cfg)
+        self.assertIs(cfg["session"], session)
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_buyResources(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "city_id": "111",
+                "resource": "marble",
+                "amount": 3000,
+                "max_price": 25,
+                "seller_player": "Seller",
+                "seller_city": None,
+            },
+        )
 
 
 if __name__ == "__main__":

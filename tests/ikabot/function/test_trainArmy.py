@@ -123,9 +123,7 @@ class TestPlanTrainings(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTrainArmyConfiguratorRoundTrip(unittest.IsolatedAsyncioTestCase):
-    async def test_replicate_all_cities_filters_cities_without_barracks_for_prepare(self):
-        from ikabot.function import trainArmy as mod
-
+    def _sample_city_and_building(self):
         main_city = {
             "id": "111",
             "name": "Alpha",
@@ -145,18 +143,27 @@ class TestTrainArmyConfiguratorRoundTrip(unittest.IsolatedAsyncioTestCase):
                 },
             ],
         ]
-        # Choices: 1 (troops), 10 (hoplites), "y" (proceed), "n" (no more), "y" (replicate), 6 (All City)
-        reads = iter([1, 10, "y", "n", "y", 6])
+        return main_city, building_info
+
+    async def test_replicate_all_cities_filters_cities_without_barracks_for_prepare(self):
+        from ikabot.function import trainArmy as mod
+
+        main_city, building_info = self._sample_city_and_building()
+        # selects: "troops", "done" (no extra batches), 6 (All cities)
+        selects = iter(["troops", "done", 6])
+        # confirms: True (proceed round), True (replicate?)
+        confirms = iter([True, True])
         session = MagicMock()
         with (
-            patch.object(mod, "banner"),
-            patch.object(mod, "enter"),
             patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=dict(main_city)),
             patch.object(mod, "getBuildingInfo", new_callable=AsyncMock, return_value=building_info),
             patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
             patch.object(mod, "city_with_building", new_callable=AsyncMock, side_effect=lambda s, cid, t: city(cid, cid != "333")),
             patch.object(mod, "building_units", new_callable=AsyncMock, return_value=UNITS),
-            patch.object(mod, "read", side_effect=lambda *a, **k: next(reads)),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=lambda *a, **k: next(selects)),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"unit_0": 10}),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, side_effect=lambda *a, **k: next(confirms)),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
             patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
         ):
             cfg = await mod.trainArmy(session, None, None, [])
@@ -165,6 +172,77 @@ class TestTrainArmyConfiguratorRoundTrip(unittest.IsolatedAsyncioTestCase):
             clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
             prepared = await prepare_trainArmy(session, **clean_cfg)
             self.assertEqual(prepared["replicate_to"], ["222"])
+
+    async def test_cancel_returns_none(self):
+        from ikabot.function import trainArmy as mod
+
+        main_city, building_info = self._sample_city_and_building()
+        session = MagicMock()
+
+        # Cancel at troops/ships select
+        with patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await mod.trainArmy(session, None, None, []))
+
+        # Cancel at chooseCity
+        with (
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="troops"),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.trainArmy(session, None, None, []))
+
+        # Cancel at unit amount form
+        with (
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="troops"),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=dict(main_city)),
+            patch.object(mod, "getBuildingInfo", new_callable=AsyncMock, return_value=building_info),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.trainArmy(session, None, None, []))
+
+        # Cancel at replicate confirm (None cancels, unlike False)
+        selects = iter(["troops", "done"])
+        confirms = iter([True, None])
+        with (
+            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=lambda *a, **k: next(selects)),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=dict(main_city)),
+            patch.object(mod, "getBuildingInfo", new_callable=AsyncMock, return_value=building_info),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"unit_0": 5}),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, side_effect=lambda *a, **k: next(confirms)),
+        ):
+            self.assertIsNone(await mod.trainArmy(session, None, None, []))
+
+    async def test_repeat_and_multi_select_cities_round_trip(self):
+        from ikabot.function import trainArmy as mod
+
+        main_city, building_info = self._sample_city_and_building()
+        selects = iter(["troops", "repeat", 5])
+        confirms = iter([True, True])
+        session = MagicMock()
+        with (
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=dict(main_city)),
+            patch.object(mod, "getBuildingInfo", new_callable=AsyncMock, return_value=building_info),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "city_with_building", new_callable=AsyncMock, side_effect=lambda s, cid, t: city(cid, cid != "333")),
+            patch.object(mod, "building_units", new_callable=AsyncMock, return_value=UNITS),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=lambda *a, **k: next(selects)),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"unit_0": 15}),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, side_effect=lambda *a, **k: next(confirms)),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=2),
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=["222", "333"]),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+        ):
+            cfg = await mod.trainArmy(session, None, None, [])
+            self.assertIsNotNone(cfg)
+            clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+            prepared = await prepare_trainArmy(session, **clean_cfg)
+            self.assertEqual(prepared, {
+                "city_id": "111",
+                "type": "troops",
+                "rounds": [{"phalanx": 15}],
+                "repeat": 2,
+                "replicate_to": ["222"],
+            })
 
 
 if __name__ == "__main__":

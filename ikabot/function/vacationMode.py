@@ -4,11 +4,9 @@
 import inspect
 import re
 
-from ikabot.config import *
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import read
+from ikabot.helpers.tui import tui_confirm, tui_message
 
 
 async def activateVacationMode(session):
@@ -78,14 +76,27 @@ async def vacationMode(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    banner()
-    print("Activate vacation mode? [Y/n]")
-    rta = read(values=["y", "Y", "n", "N", ""])
-    if rta.lower() == "n":
-        return
+    confirmed = await tui_confirm(
+        "Activate Vacation Mode",
+        "Are you sure you want to activate vacation mode?\n"
+        "This will log out your account and pause game activity.",
+        default=False,
+        yes_label="Activate",
+        no_label="Cancel",
+    )
+    if not confirmed:
+        return None
 
     if await activateVacationMode(session):
-        print("Vacation mode has been activated.")
+        await tui_message(
+            "Vacation Mode Activated",
+            "Vacation mode has been activated.",
+            level="success",
+        )
     else:
-        print("The game did not activate vacation mode.")
-    enter()
+        await tui_message(
+            "Vacation Mode Not Activated",
+            "The game did not activate vacation mode.",
+            level="warning",
+        )
+    return None

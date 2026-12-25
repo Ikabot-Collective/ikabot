@@ -178,5 +178,126 @@ class TestUpgradeTask(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(waited_tabs, {"tabUnits", "tabShips"})
 
 
+class TestUpgradeUnitsConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_returns_none(self):
+        from ikabot.function import UpgradeUnits as mod
+
+        session = MagicMock()
+        session.get = AsyncMock(return_value='<input name="actionRequest" value="abc123">')
+
+        # No workshops
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "getCity", return_value=city("111", workshop_level=0)),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+        # Cancel at multi-city workshop selection
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "getCity", side_effect=[city("111", 10), city("222", 10)]),
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+        # Cancel at unit/ship tab select inside workshop interface
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getCity", return_value=city("111", 10)),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+        # Cancel at final confirmation
+        import json as _json
+        tab_resp = _json.dumps([[
+            "updateTemplateData",
+            {
+                "completeData": {
+                    "303": {
+                        "offensive": {
+                            "upgradeTypeDesc": "Damage",
+                            "currentLevel": {"upgradeLevel": 5, "upgradeEffect": 10},
+                            "nextLevel": {"upgradeLevel": 6, "upgradeEffect": 12, "goldCosts": "1000", "crystalCosts": "500"},
+                        }
+                    }
+                },
+                "unitDetails": {"303": {"unitName": "Hoplite"}},
+            },
+        ]])
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getCity", return_value=city("111", 10)),
+            patch.object(mod, "getWorkshopTab", new_callable=AsyncMock, return_value=tab_resp),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="tabUnits"),
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[0]),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target_0": 8}),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=False),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+    async def test_valid_config_round_trip_through_prepare(self):
+        import json as _json
+        from ikabot.function import UpgradeUnits as mod
+
+        workshop = Workshop()
+        session = MagicMock()
+        session.get = AsyncMock(return_value='<input name="actionRequest" value="abc123">')
+        tab_resp = _json.dumps([[
+            "updateTemplateData",
+            {
+                "completeData": {
+                    "303": {
+                        "offensive": {
+                            "upgradeTypeDesc": "Damage",
+                            "currentLevel": {"upgradeLevel": 5, "upgradeEffect": 10},
+                            "nextLevel": {"upgradeLevel": 6, "upgradeEffect": 12, "goldCosts": "1,000", "crystalCosts": "500"},
+                        },
+                        "defensive": {
+                            "upgradeTypeDesc": "Armour",
+                            "currentLevel": {"upgradeLevel": 4, "upgradeEffect": 8},
+                            "nextLevel": {"upgradeLevel": 5, "upgradeEffect": 10, "goldCosts": "900", "crystalCosts": "450"},
+                        },
+                    }
+                },
+                "unitDetails": {"303": {"unitName": "Hoplite"}},
+            },
+        ]])
+        # First multi-select picks first workshop city; second multi-select picks first upgrade (offensive)
+        multi_calls = []
+
+        async def fake_multi_select(title, choices, **kwargs):
+            multi_calls.append(title)
+            if len(multi_calls) == 1:
+                return [choices[0][0]]
+            return [0]
+
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "getCity", side_effect=[city("111", 10), city("222", 10)]),
+            patch.object(mod, "getWorkshopTab", new_callable=AsyncMock, return_value=tab_resp),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="tabUnits"),
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, side_effect=fake_multi_select),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target_0": 8}),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+            patch.object(mod, "getCityById", new_callable=AsyncMock, side_effect=lambda s, cid: city(cid)),
+            patch.object(mod, "workshop_tab_data", new_callable=AsyncMock, side_effect=workshop.tab),
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+        ):
+            cfg = await mod.UpgradeUnits(session, None, None, [])
+            self.assertIsNotNone(cfg)
+            clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+            prepared = await prepare_UpgradeUnits(session, **clean_cfg)
+            self.assertEqual(prepared, {
+                "jobs": [{
+                    "city_id": "111",
+                    "upgrades": [{"unitId": "303", "upgradeType": "offensive", "target": 8}],
+                }]
+            })
+
+
 if __name__ == "__main__":
     unittest.main()

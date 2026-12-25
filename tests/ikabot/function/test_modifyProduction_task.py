@@ -66,12 +66,14 @@ class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         # User selects subset ["111", "333"] (333 has no academy)
         with (
-            patch.object(mod, "banner"),
             patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "333"], {})),
-            patch.object(mod, "read", return_value=75),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=75),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             cfg = await mod.modifyAcademyWorkers(session, None, None, [])
         self.assertEqual(cfg["cities_ids"], ["111"])
+        self.assertIs(cfg["show_results"], True)
+        self.assertTrue(mod.modifyAcademyWorkers._blocking)
         clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_modifyAcademyWorkers(session, **clean_cfg)
         self.assertEqual(prepared, {"cities_ids": ["111"], "percentage": 75})
@@ -82,12 +84,14 @@ class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         # User selects subset ["111", "222"] (222 has no temple)
         with (
-            patch.object(mod, "banner"),
             patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})),
-            patch.object(mod, "read", return_value=50),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=50),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             cfg = await mod.modifyTempleWorkers(session, None, None, [])
         self.assertEqual(cfg["cities_ids"], ["111"])
+        self.assertIs(cfg["show_results"], True)
+        self.assertTrue(mod.modifyTempleWorkers._blocking)
         clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_modifyTempleWorkers(session, **clean_cfg)
         self.assertEqual(prepared, {"cities_ids": ["111"], "percentage": 50})
@@ -97,14 +101,91 @@ class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
 
         session = MagicMock()
         with (
-            patch.object(mod, "banner"),
-            patch.object(mod, "enter") as mock_enter,
             patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["222", "333"], {})),
-            patch.object(mod, "read", return_value=50),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=50),
+            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await mod.modifyTempleWorkers(session, None, None, [])
         self.assertIsNone(cfg)
-        mock_enter.assert_called_once()
+        mock_msg.assert_awaited_once()
+
+    async def test_modify_production_configurator_round_trip_and_overcharge(self, *_):
+        from ikabot.function import modifyProduction as mod
+
+        session = MagicMock()
+        self.assertTrue(mod.modifyProduction._blocking)
+
+        # 100% with overcharge=True on subset
+        with (
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="wood"),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=100),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+        ):
+            cfg = await mod.modifyProduction(session, None, None, [])
+        self.assertEqual(
+            {k: v for k, v in cfg.items() if k != "session"},
+            {"cities_ids": ["111", "222"], "resources": "wood", "percentage": 100, "overcharge": True, "show_results": True},
+        )
+        prepared = await prepare_modifyProduction(session, **{k: v for k, v in cfg.items() if k != "session"})
+        self.assertEqual(prepared, {"cities_ids": ["111", "222"], "resources": "wood", "percentage": 100, "overcharge": True})
+
+        # <100% skips overcharge prompt and sets overcharge=False (all cities -> cities_ids=None)
+        with (
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "222", "333"], {})),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="both"),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=60),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock) as mock_confirm,
+        ):
+            cfg2 = await mod.modifyProduction(session, None, None, [])
+        mock_confirm.assert_not_awaited()
+        prepared2 = await prepare_modifyProduction(session, **{k: v for k, v in cfg2.items() if k != "session"})
+        self.assertEqual(prepared2, {"cities_ids": None, "resources": "both", "percentage": 60, "overcharge": False})
+
+    async def test_all_three_configurators_cancel_cleanly(self, *_):
+        from ikabot.function import modifyProduction as mod
+
+        session = MagicMock()
+
+        # modifyProduction cancel points
+        with patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
+        with (
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
+        with (
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="both"),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
+        with (
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="both"),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=100),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
+
+        # modifyAcademyWorkers cancel points
+        with patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await mod.modifyAcademyWorkers(session, None, None, []))
+        with (
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.modifyAcademyWorkers(session, None, None, []))
+
+        # modifyTempleWorkers cancel points
+        with patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await mod.modifyTempleWorkers(session, None, None, []))
+        with (
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.modifyTempleWorkers(session, None, None, []))
 
 
 if __name__ == "__main__":

@@ -9,11 +9,9 @@ import time
 import httpx
 
 from ikabot.config import *
-from ikabot.helpers.botComm import *
+from ikabot.helpers.botComm import checkTelegramData, getUserResponse, sendToBot
 from ikabot.helpers.decorators import configurator
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import enter, read
-from ikabot.helpers.process import run, updateProcessList
+from ikabot.helpers.tui import tui_confirm, tui_input, tui_message, tui_select
 
 decaptcha_test_pictures = [
     {
@@ -56,7 +54,6 @@ async def decaptchaConf(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    banner()
     try:
         session_data = await _get_session_data_async(session)
 
@@ -68,183 +65,244 @@ async def decaptchaConf(session, event, stdin_fd, predetermined_input):
             }
             await _set_session_data_async(session, session_data)
 
-        if session_data["decaptcha"]["name"] == "default":
-            print("You are currently using the default decaptcha service")
-        elif session_data["decaptcha"]["name"] == "custom":
-            print("You are currently using your custom decaptcha service")
-            print("Endpoint : {}".format(session_data["decaptcha"]["endpoint"]))
-        elif session_data["decaptcha"]["name"] == "9kw.eu":
-            print("You are currently using 9kw.eu as your decaptcha service")
-            print(
-                "API key : {}".format(
-                    session_data["decaptcha"]["relevant_data"]["apiKey"]
-                )
+        cur_name = session_data["decaptcha"].get("name", "default")
+        if cur_name == "default":
+            cur_info = "Current service: Default (Local pure-Python / built-in)"
+        elif cur_name == "custom":
+            cur_info = (
+                "Current service: Custom\n"
+                f"Endpoint: {session_data['decaptcha'].get('endpoint', '')}"
             )
-        elif session_data["decaptcha"]["name"] == "telegram":
-            print("You are currently using Telegram as your decaptcha service")
-            print(
-                "Telegram ID : {}".format(session_data["shared"]["telegram"]["chatId"])
+        elif cur_name == "9kw.eu":
+            api_key = (session_data["decaptcha"].get("relevant_data") or {}).get("apiKey", "")
+            cur_info = f"Current service: 9kw.eu\nAPI key: {api_key}"
+        elif cur_name == "telegram":
+            chat_id = (
+                ((session_data.get("shared") or {}).get("telegram") or {}).get("chatId", "")
             )
-        print()
-        print("(0) Exit")
-        print("(1) Default")
-        print("(2) Custom")
-        print("(3) 9kw.eu")
-        print("(4) Telegram")
+            cur_info = f"Current service: Telegram\nTelegram ID: {chat_id}"
+        else:
+            cur_info = f"Current service: {cur_name}"
 
-        action = read(min=0, max=4, digit=True)
+        action = await tui_select(
+            "Configure Captcha Resolver",
+            [
+                ("default", "Default (Local pure-Python / built-in)"),
+                ("custom", "Custom HTTP endpoint"),
+                ("9kw", "9kw.eu API"),
+                ("telegram", "Telegram manual resolver"),
+            ],
+            subtitle="Choose how piracy captchas should be solved:",
+            info=cur_info,
+            allow_cancel=True,
+            cancel_label="Back",
+        )
 
-        if action == 0:
+        if action is None:
             event.set()
-            return
+            return None
 
-        elif action == 1:
-            banner()
+        if action == "default":
             session_data["decaptcha"] = {
                 "name": "default",
                 "endpoint": "default",
                 "relevant_data": {},
             }
             await _set_session_data_async(session, session_data)
-            print("Default decaptcha service set as decaptcha service!")
-            enter()
+            await tui_message(
+                "Captcha Resolver Updated",
+                "Default decaptcha service set as decaptcha service!",
+                level="success",
+            )
             event.set()
-            return
+            return None
 
-        elif action == 2:
+        if action == "custom":
             while True:
-                banner()
-                endpoint = read(msg="Enter your custom endpoint : ")
-                if "http" not in endpoint:
-                    print("Invalid endpoint!")
-                    enter()
+                endpoint = await tui_input(
+                    "Custom Decaptcha Endpoint",
+                    "Endpoint URL",
+                    info="The captcha image will be sent via POST under the `upload_file` parameter.",
+                    validator=lambda v: None if "http" in str(v) else "Invalid endpoint (must include http/https).",
+                )
+                if endpoint is None:
                     event.set()
-                    return
+                    return None
+                endpoint = str(endpoint).strip()
                 session_data["decaptcha"]["name"] = "custom"
                 session_data["decaptcha"]["endpoint"] = endpoint
-                print(
-                    "Endpoint {} set! Remember, the picture will be sent via a POST request under the `upload_file` parameter".format(
-                        endpoint
-                    )
+
+                do_test = await tui_confirm(
+                    "Test Custom Endpoint",
+                    f"Endpoint set to:\n{endpoint}\n\n"
+                    "Remember: the picture is sent via POST under `upload_file`.\n"
+                    "Do you want to test this custom endpoint now?",
+                    default=True,
                 )
-                print("Do you want to test this newly-set custom endpoint?(y|n)")
-                test_bool = read(values=["y", "Y", "n", "N"])
-                if test_bool.lower() == "n":
-                    await _set_session_data_async(session, session_data)
+                if do_test is None:
                     event.set()
-                    return
+                    return None
+                if not do_test:
+                    await _set_session_data_async(session, session_data)
+                    await tui_message(
+                        "Captcha Resolver Updated",
+                        f"Custom decaptcha endpoint saved: {endpoint}",
+                        level="success",
+                    )
+                    event.set()
+                    return None
+
+                passed = False
                 for test in decaptcha_test_pictures:
                     if await testCustomDecaptcha(
                         test["ground_truth"],
                         base64.b64decode(test["picture"]),
                         endpoint,
                     ):
-                        await _set_session_data_async(session, session_data)
-                        print("Custom decaptcha passed at least one test, good enough!")
-                        enter()
-                        event.set()
-                        return
-                print("All tests failed. Do you wish to set the endpoint again?")
-                input = read(values=["y", "Y", "n", "N"])
-                if input.lower() == "y":
-                    continue
-                else:
-                    event.set()
-                    return
-
-        elif action == 3:
-            banner()
-            apiKey_9kw = read(msg="Enter your 9kw.eu API key : ")
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-                response = (
-                    await client.get(
-                        "https://www.9kw.eu/index.cgi?action=usercaptchaguthaben&apikey={}".format(
-                            apiKey_9kw
-                        )
-                    )
-                ).text
-            if "API key not found" in response:
-                print("{}Failure!{} Wrong API key!".format(bcolors.RED, bcolors.ENDC))
-                enter()
-                event.set()
-                return
-            else:
-                session_data["decaptcha"]["name"] = "9kw.eu"
-                session_data["decaptcha"]["endpoint"] = "https://www.9kw.eu/index.cgi"
-                session_data["decaptcha"]["relevant_data"] = {"apiKey": apiKey_9kw}
-                print(
-                    "{}Success!{} You currently have {} credits".format(
-                        bcolors.GREEN, bcolors.ENDC, response
-                    )
-                )
-                enter()
-                await _set_session_data_async(session, session_data)
-                event.set()
-                return
-
-        elif action == 4:
-            banner()
-            if await checkTelegramData(session) is False:
-                print("Please first set the Telegram data")
-                enter()
-                event.set()
-                return
-            session_data["decaptcha"]["name"] = "telegram"
-            print("Do you wish to do a test?(y|n)")
-            test = read(values=["y", "Y", "n", "N"])
-            if test.lower() == "y":
-                print(
-                    "A captcha has been sent to you over Telegram. Please open the picture fully and respond on Telegram"
-                )
-                await sendToBot(
-                    session,
-                    "Please resolve the captcha",
-                    Photo=base64.b64decode(decaptcha_test_pictures[0]["picture"]),
-                )
-                captcha_time = time.time()
-                while True:
-                    response = await getUserResponse(session, fullResponse=True)
-                    if response == []:
-                        await asyncio.sleep(5)
-                        continue
-                    response = response[-1]
-                    if response["date"] < captcha_time:
-                        await asyncio.sleep(5)
-                        continue
-                    else:
-                        captcha = response["text"]
+                        passed = True
                         break
-                if (
-                    captcha.lower()
-                    == decaptcha_test_pictures[0]["ground_truth"].lower()
-                ):
-                    print(
-                        "{}Success!{} Captcha is correct!".format(
-                            bcolors.GREEN, bcolors.ENDC
-                        )
-                    )
-                    enter()
+                if passed:
                     await _set_session_data_async(session, session_data)
-                    event.set()
-                    return
-                else:
-                    print(
-                        "{}Failure!{} Captcha is incorrect, try again!".format(
-                            bcolors.GREEN, bcolors.ENDC
-                        )
+                    await tui_message(
+                        "Custom Endpoint Verified",
+                        "Custom decaptcha passed at least one test and has been saved!",
+                        level="success",
                     )
-                    enter()
                     event.set()
-                    return
-            else:
-                print("You will now recieve the piracy captcha over Telegram!")
-                await _set_session_data_async(session, session_data)
-                enter()
+                    return None
+
+                retry = await tui_confirm(
+                    "Custom Endpoint Test Failed",
+                    "All tests failed. Do you wish to enter a different endpoint?",
+                    default=False,
+                    yes_label="Retry",
+                    no_label="Cancel",
+                )
+                if not retry:
+                    event.set()
+                    return None
+
+        if action == "9kw":
+            apiKey_9kw = await tui_input(
+                "9kw.eu Captcha Resolver",
+                "9kw.eu API key",
+                password=True,
+            )
+            if apiKey_9kw is None:
                 event.set()
-                return
+                return None
+            apiKey_9kw = str(apiKey_9kw).strip()
+            try:
+                async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                    response = (
+                        await client.get(
+                            "https://www.9kw.eu/index.cgi?action=usercaptchaguthaben&apikey={}".format(
+                                apiKey_9kw
+                            )
+                        )
+                    ).text
+            except Exception as exc:
+                err_msg = str(exc).replace(apiKey_9kw, "<apiKey>")
+                await tui_message(
+                    "9kw.eu API Error",
+                    f"Could not verify API key: {err_msg}",
+                    level="error",
+                )
+                event.set()
+                return None
+
+            if "API key not found" in response:
+                await tui_message(
+                    "Invalid 9kw.eu API Key",
+                    "Failure! Wrong API key.",
+                    level="error",
+                )
+                event.set()
+                return None
+
+            session_data["decaptcha"]["name"] = "9kw.eu"
+            session_data["decaptcha"]["endpoint"] = "https://www.9kw.eu/index.cgi"
+            session_data["decaptcha"]["relevant_data"] = {"apiKey": apiKey_9kw}
+            await _set_session_data_async(session, session_data)
+            await tui_message(
+                "9kw.eu Configured",
+                f"Success! You currently have {response} credits.",
+                level="success",
+            )
+            event.set()
+            return None
+
+        if action == "telegram":
+            if await checkTelegramData(session) is False:
+                await tui_message(
+                    "Telegram Required",
+                    "Please configure Telegram data first.",
+                    level="warning",
+                )
+                event.set()
+                return None
+            session_data["decaptcha"]["name"] = "telegram"
+            do_test = await tui_confirm(
+                "Test Telegram Captcha",
+                "Do you wish to send a test captcha over Telegram now?",
+                default=False,
+            )
+            if do_test is None:
+                event.set()
+                return None
+            if not do_test:
+                await _set_session_data_async(session, session_data)
+                await tui_message(
+                    "Telegram Captcha Configured",
+                    "You will now receive piracy captchas over Telegram!",
+                    level="success",
+                )
+                event.set()
+                return None
+
+            await sendToBot(
+                session,
+                "Please resolve the captcha",
+                Photo=base64.b64decode(decaptcha_test_pictures[0]["picture"]),
+            )
+            captcha_time = time.time()
+            captcha = None
+            while captcha is None:
+                check_now = await tui_confirm(
+                    "Telegram Captcha Test",
+                    "A test captcha has been sent to you over Telegram.\n"
+                    "Open the picture and reply with the text, then select 'Check Reply'.",
+                    default=True,
+                    yes_label="Check Reply",
+                    no_label="Cancel",
+                )
+                if not check_now:
+                    event.set()
+                    return None
+                response = await getUserResponse(session, fullResponse=True)
+                if response:
+                    latest = response[-1]
+                    if latest.get("date", 0) >= captcha_time:
+                        captcha = str(latest.get("text", "")).strip()
+
+            if captcha.lower() == decaptcha_test_pictures[0]["ground_truth"].lower():
+                await _set_session_data_async(session, session_data)
+                await tui_message(
+                    "Telegram Captcha Verified",
+                    "Success! Captcha is correct and Telegram resolver is saved.",
+                    level="success",
+                )
+            else:
+                await tui_message(
+                    "Telegram Captcha Incorrect",
+                    "Failure! Captcha is incorrect, please try again.",
+                    level="error",
+                )
+            event.set()
+            return None
     except KeyboardInterrupt:
         event.set()
-        return
+        return None
 
 
 async def testCustomDecaptcha(ground_truth, picture, address):

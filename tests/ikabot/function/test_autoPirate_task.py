@@ -197,5 +197,193 @@ class TestAutoPirateAsyncHelpers(unittest.IsolatedAsyncioTestCase):
         mock_bot.assert_not_awaited()
 
 
+class TestAutoPirateConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_configurator_cancel_at_each_step_returns_none(self):
+        session = MagicMock()
+
+        # Cancel at general settings form
+        with patch.object(autoPirate_mod, "tui_form", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
+
+        # Cancel at mission selection
+        with (
+            patch.object(
+                autoPirate_mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "pirateCount": 5,
+                    "pirateSchedule": False,
+                    "autoConvert": False,
+                    "maxRandomWaitingTime": 0,
+                },
+            ),
+            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
+
+        # Cancel at schedule form
+        with patch.object(
+            autoPirate_mod,
+            "tui_form",
+            new_callable=AsyncMock,
+            side_effect=[
+                {
+                    "pirateCount": 5,
+                    "pirateSchedule": True,
+                    "autoConvert": False,
+                    "maxRandomWaitingTime": 0,
+                },
+                None,
+            ],
+        ):
+            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
+
+        # Cancel at capture-point conversion input
+        with (
+            patch.object(
+                autoPirate_mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "pirateCount": 5,
+                    "pirateSchedule": False,
+                    "autoConvert": True,
+                    "maxRandomWaitingTime": 0,
+                },
+            ),
+            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=1),
+            patch.object(autoPirate_mod, "tui_input", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
+
+        # No capable pirate fortress -> error message and None
+        with (
+            patch.object(
+                autoPirate_mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "pirateCount": 5,
+                    "pirateSchedule": False,
+                    "autoConvert": False,
+                    "maxRandomWaitingTime": 0,
+                },
+            ),
+            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=9),
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=[]),
+            patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
+        mock_msg.assert_awaited_once()
+        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "error")
+
+    async def test_configurator_unscheduled_round_trips_through_prepare(self):
+        session = MagicMock()
+        with (
+            patch.object(
+                autoPirate_mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "pirateCount": 25,
+                    "pirateSchedule": False,
+                    "autoConvert": True,
+                    "maxRandomWaitingTime": 30,
+                },
+            ),
+            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=2),
+            patch.object(autoPirate_mod, "tui_input", new_callable=AsyncMock, return_value="ALL"),
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
+            patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await autoPirate_mod.autoPirate(session, None, None, [])
+
+        self.assertEqual(
+            cfg,
+            {
+                "session": session,
+                "pirateCount": 25,
+                "pirateSchedule": False,
+                "pirateMissionChoice": 2,
+                "pirateMissionDayChoice": None,
+                "pirateMissionNightChoice": None,
+                "dayStart": None,
+                "dayEnd": None,
+                "nightStart": None,
+                "nightEnd": None,
+                "autoConvert": "y",
+                "convertPerMission": "all",
+                "maxRandomWaitingTime": 30,
+                "piracyCities": [{"id": 7665}],
+            },
+        )
+        mock_msg.assert_awaited_once()
+        self.assertIn("YARR!", mock_msg.await_args.args[1])
+        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
+
+        with (
+            patch.object(autoPirate_mod, "updateProcessList", return_value=[]),
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
+        ):
+            prepared = await prepare_autoPirate(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(prepared["pirateCount"], 25)
+        self.assertEqual(prepared["pirateMissionChoice"], 2)
+        self.assertEqual(prepared["autoConvert"], "y")
+        self.assertEqual(prepared["convertPerMission"], "all")
+        self.assertEqual(prepared["piracyCities"], [{"id": "7665"}])
+
+    async def test_configurator_scheduled_round_trips_through_prepare(self):
+        session = MagicMock()
+        with (
+            patch.object(
+                autoPirate_mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                side_effect=[
+                    {
+                        "pirateCount": 12,
+                        "pirateSchedule": True,
+                        "autoConvert": False,
+                        "maxRandomWaitingTime": 5,
+                    },
+                    {
+                        "pirateMissionDayChoice": 1,
+                        "dayStart": 10,
+                        "dayEnd": 18,
+                        "pirateMissionNightChoice": 5,
+                        "nightStart": 19,
+                        "nightEnd": 9,
+                    },
+                ],
+            ),
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY) as mock_cities,
+            patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await autoPirate_mod.autoPirate(session, None, None, [])
+
+        mock_cities.assert_awaited_once_with(session, 5)
+        mock_msg.assert_awaited_once()
+        self.assertEqual(cfg["pirateSchedule"], True)
+        self.assertEqual(cfg["pirateMissionDayChoice"], 1)
+        self.assertEqual(cfg["pirateMissionNightChoice"], 5)
+        self.assertEqual(cfg["autoConvert"], "n")
+        self.assertEqual(cfg["convertPerMission"], 0)
+
+        with (
+            patch.object(autoPirate_mod, "updateProcessList", return_value=[]),
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
+        ):
+            prepared = await prepare_autoPirate(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(prepared["pirateSchedule"], True)
+        self.assertEqual(prepared["pirateMissionDayChoice"], 1)
+        self.assertEqual(prepared["pirateMissionNightChoice"], 5)
+        self.assertEqual([prepared[k] for k in ("dayStart", "dayEnd", "nightStart", "nightEnd")], [10, 18, 19, 9])
+
+
 if __name__ == "__main__":
     unittest.main()

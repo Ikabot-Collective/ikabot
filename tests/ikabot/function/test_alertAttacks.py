@@ -119,12 +119,48 @@ class TestAlertAttacksAsync(unittest.IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
                 return_value=True,
             ),
-            patch("ikabot.function.alertAttacks.banner"),
-            patch("ikabot.function.alertAttacks.read", return_value=15),
-            patch("ikabot.function.alertAttacks.enter"),
+            patch(
+                "ikabot.function.alertAttacks.tui_input",
+                new_callable=AsyncMock,
+                return_value=15,
+            ) as mock_input,
+            patch(
+                "ikabot.function.alertAttacks.tui_message",
+                new_callable=AsyncMock,
+            ) as mock_msg,
         ):
             cfg = await alertAttacks(session, None, None, [])
         self.assertEqual(cfg, {"session": session, "minutes": 15})
+        mock_input.assert_awaited_once()
+        mock_msg.assert_awaited_once()
+        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
+
+        with patch("ikabot.function.alertAttacks.requireNotifications"):
+            prepared = await prepare_alertAttacks(
+                session, **{k: v for k, v in cfg.items() if k != "session"}
+            )
+        self.assertEqual(prepared, {"minutes": 15})
+
+    async def test_configurator_cancel_returns_none(self):
+        session = MagicMock()
+        with (
+            patch(
+                "ikabot.function.alertAttacks.checkTelegramData",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch(
+                "ikabot.function.alertAttacks.tui_input",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                "ikabot.function.alertAttacks.tui_message",
+                new_callable=AsyncMock,
+            ) as mock_msg,
+        ):
+            self.assertIsNone(await alertAttacks(session, None, None, []))
+        mock_msg.assert_not_awaited()
 
     async def test_respond_to_attack_matches_task_id_and_activates_vacation_mode(self):
         session = MagicMock()

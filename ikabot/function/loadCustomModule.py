@@ -4,136 +4,181 @@ import asyncio
 import importlib.util
 import inspect
 import os
-import sys
 import traceback
 
 import httpx
 
-from ikabot.config import *
 from ikabot.executor.legacy_adapter import run_custom_module_async
 from ikabot.helpers.decorators import configurator
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import enter, read
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.tui import tui_input, tui_message, tui_select
 
 
 @configurator
 async def loadCustomModule(session, event, stdin_fd, predetermined_input):
     while True:
         try:
-            banner()
             sessionData = session.getSessionData()
             if inspect.isawaitable(sessionData):
                 sessionData = await sessionData
-            shared_data = (sessionData or {}).get('shared', {})
-            
+            shared_data = (sessionData or {}).get("shared", {})
+
             # Load only files that actually exist on the system
-            modules = [path for path in shared_data.get('customModules', []) if os.path.exists(path)]
-            
-            print("0) Back")
-            print("1) Add new module")
-            print("2) Remove a module")
-            
-            # List custom modules starting from index 3
-            for i, module in enumerate(modules):
-                print(f"{i + 3}) {module}")
+            modules = [
+                path
+                for path in shared_data.get("customModules", [])
+                if os.path.exists(path)
+            ]
 
-            choice = read(min=0, max=len(modules) + 2, digit=True)
+            choices = [
+                ("add", "+ Add new module (local .py path or URL)"),
+                ("remove", "- Remove a module from menu"),
+            ]
+            for module_path in modules:
+                choices.append(
+                    (
+                        ("run", module_path),
+                        f"Run: {os.path.basename(module_path)} ({module_path})",
+                    )
+                )
 
-            if choice == 0:
+            choice = await tui_select(
+                "Custom Modules",
+                choices,
+                subtitle="Run a saved custom module or manage your custom module list.",
+                allow_cancel=True,
+                cancel_label="Back",
+            )
+
+            if choice is None:
                 return None
 
-            elif choice == 1:
-                banner()
-                print(f'        {bcolors.WARNING}[WARNING]{bcolors.ENDC} Running third party code can be dangerous.')
-                print('You can add a local .py file or download one from the internet.')
-                print('Example: https://raw.githubusercontent.com/Ikabot-Collective/ikabot/refs/heads/master/ikabot/function/logs.py')
-                print('Enter the full path or URL to the .py module:')
-                input_val = read().strip().replace('\\', '/')
-                
-                if not input_val.endswith('.py'):
-                    print('Error: The file must be a .py file!')
-                    enter()
+            if choice == "add":
+                info_text = (
+                    f"{bcolors.WARNING}[WARNING]{bcolors.ENDC} Running third-party code can be dangerous.\n\n"
+                    "You can add a local .py file or download one from the internet.\n"
+                    "Example: https://raw.githubusercontent.com/Ikabot-Collective/ikabot/refs/heads/master/ikabot/function/logs.py"
+                )
+                raw_val = await tui_input(
+                    "Add Custom Module",
+                    "Path or URL (.py)",
+                    info=info_text,
+                )
+                if raw_val is None:
                     continue
-                
-                is_url = input_val.startswith(('http://', 'https://'))
-                
+                input_val = str(raw_val).strip().replace("\\", "/")
+
+                if not input_val.endswith(".py"):
+                    await tui_message(
+                        "Invalid Module",
+                        "Error: The file must be a .py file!",
+                        level="error",
+                    )
+                    continue
+
+                is_url = input_val.startswith(("http://", "https://"))
+
                 if is_url:
                     try:
-                        custom_dir = os.path.join(os.path.dirname(__file__), 'custom')
+                        custom_dir = os.path.join(os.path.dirname(__file__), "custom")
                         os.makedirs(custom_dir, exist_ok=True)
-                        
+
                         filename = os.path.basename(input_val)
                         local_path = os.path.join(custom_dir, filename)
-                        
-                        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as http_client:
+
+                        async with httpx.AsyncClient(
+                            timeout=30.0, follow_redirects=True
+                        ) as http_client:
                             resp = await http_client.get(input_val)
                             resp.raise_for_status()
-                            with open(local_path, 'wb') as f:
+                            with open(local_path, "wb") as f:
                                 f.write(resp.content)
-                        
+
                         if not os.path.isfile(local_path):
-                            print(f'\nError: Failed to download file from {input_val}')
-                            enter()
+                            await tui_message(
+                                "Download Failed",
+                                f"Error: Failed to download file from {input_val}",
+                                level="error",
+                            )
                             continue
-                        
-                        path = local_path.replace('\\', '/')
-                        print(f'\nModule downloaded to: {local_path}')
+
+                        path = local_path.replace("\\", "/")
                     except Exception as e:
-                        print(f'\nError downloading module: {e}')
-                        enter()
+                        await tui_message(
+                            "Download Error",
+                            f"Error downloading module: {e}",
+                            level="error",
+                        )
                         continue
                 else:
                     if not os.path.isfile(input_val):
-                        print(f'\nError: file not found at {input_val}')
-                        enter()
+                        await tui_message(
+                            "File Not Found",
+                            f"Error: file not found at {input_val}",
+                            level="error",
+                        )
                         continue
                     path = input_val
-                
+
                 if path not in modules:
                     modules.append(path)
-                    shared_data['customModules'] = modules
+                    shared_data["customModules"] = modules
                     set_res = session.setSessionData(shared_data, shared=True)
                     if inspect.isawaitable(set_res):
                         await set_res
-                    print("\nModule added successfully.")
-                    enter()
+                    await tui_message(
+                        "Module Added",
+                        f"Module added successfully:\n{path}",
+                        level="success",
+                    )
+                else:
+                    await tui_message(
+                        "Module Already Added",
+                        f"Module is already in the list:\n{path}",
+                        level="info",
+                    )
                 continue
 
-            elif choice == 2:
-                banner()
+            if choice == "remove":
                 if not modules:
-                    print("No modules available to remove.")
-                    enter()
+                    await tui_message(
+                        "Remove Module",
+                        "No modules available to remove.",
+                        level="info",
+                    )
                     continue
-                
-                print("Note: this only removes the module from the menu, the file is not deleted.")
-                print("Select the module to remove:")
-                for i, m in enumerate(modules):
-                    print(f"{i}) {m}")
-                
-                del_choice = read(min=0, max=len(modules) - 1, digit=True)
-                removed = modules.pop(del_choice)
-                
-                shared_data['customModules'] = modules
-                # Persist deletion to session file
+
+                rem_choices = [
+                    (idx, f"{os.path.basename(m)} ({m})")
+                    for idx, m in enumerate(modules)
+                ]
+                del_idx = await tui_select(
+                    "Remove Custom Module",
+                    rem_choices,
+                    subtitle="Note: this only removes the module from the menu; the file is not deleted.",
+                    allow_cancel=True,
+                    cancel_label="Back",
+                )
+                if del_idx is None:
+                    continue
+                removed = modules.pop(del_idx)
+                shared_data["customModules"] = modules
                 set_res = session.setSessionData(shared_data, shared=True)
                 if inspect.isawaitable(set_res):
                     await set_res
-                
-                print(f"\nModule {os.path.basename(removed)} removed.")
-                enter()
+                await tui_message(
+                    "Module Removed",
+                    f"Module {os.path.basename(removed)} removed from menu.",
+                    level="success",
+                )
                 continue
 
-            else:
-                # Execution logic
-                path = modules[choice - 3]
+            if isinstance(choice, tuple) and choice[0] == "run":
+                path = choice[1]
                 name = os.path.splitext(os.path.basename(path))[0]
 
-                banner()
-                print(f'Running module: {name}...\n')
-
-                client = getattr(session, '_executor_client', None)
-                if client is not None and hasattr(client, 'start_task'):
+                client = getattr(session, "_executor_client", None)
+                if client is not None and hasattr(client, "start_task"):
                     result = await run_custom_module_async(
                         session,
                         path,
@@ -141,15 +186,15 @@ async def loadCustomModule(session, event, stdin_fd, predetermined_input):
                         stdin_fd=stdin_fd,
                         predetermined_input=predetermined_input,
                     )
-                    tid = result.get('task_id')
-                    if result.get('blocking') and tid is not None:
+                    tid = result.get("task_id")
+                    if result.get("blocking") and tid is not None:
                         try:
                             while True:
                                 task_resp = client.get_task(tid)
                                 if inspect.isawaitable(task_resp):
                                     task_resp = await task_resp
-                                task_info = task_resp.get('task', {})
-                                if task_info.get('state') != 'running':
+                                task_info = task_resp.get("task", {})
+                                if task_info.get("state") != "running":
                                     break
                                 await asyncio.sleep(0.2)
                         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -160,35 +205,39 @@ async def loadCustomModule(session, event, stdin_fd, predetermined_input):
                             except Exception:
                                 pass
                     elif tid is not None:
-                        print(f"Started custom module '{name}' (task_id={tid}).")
-                        enter()
+                        await tui_message(
+                            "Custom Module Started",
+                            f"Started custom module '{name}' (task_id={tid}).",
+                            level="success",
+                        )
                     return None
 
-                # Standalone fallback (outside Executor): rewrite our entry in
-                # processList so ikabot's running-task display shows the actual
-                # module name instead of 'loadCustomModule'.
+                # Standalone fallback (outside Executor): preserves 100% backwards
+                # compatibility with legacy raw custom modules calling banner/read/enter.
                 try:
-                    session.updateProcessEntry(os.getpid(), action='lcm_' + name)
+                    session.updateProcessEntry(os.getpid(), action="lcm_" + name)
                 except Exception:
                     pass
 
-                # Dynamic module loading (Python 3.12+ compatible)
                 spec = importlib.util.spec_from_file_location(name, path)
                 if spec is None or spec.loader is None:
                     raise ImportError(f"Could not load custom module from {path}")
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
 
-                # Execute the function (must match filename)
                 res = getattr(module, name)(session, event, stdin_fd, predetermined_input)
                 if inspect.isawaitable(res):
                     await res
 
                 return None
 
+        except KeyboardInterrupt:
+            return None
         except Exception:
-            print('\n>> Error in Custom Module Manager:')
-            traceback.print_exc()
-            enter()
+            await tui_message(
+                "Custom Module Manager Error",
+                traceback.format_exc(),
+                level="error",
+            )
             break
     return None

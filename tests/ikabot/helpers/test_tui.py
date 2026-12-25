@@ -1434,3 +1434,144 @@ def test_run_configurator_double_sigint_swallowed_by_decorator_returns_to_dashbo
         assert not outer_task.cancelling()
 
     asyncio.run(_run())
+
+
+def test_run_configurator_avoids_clear_flicker_for_native_tui_but_clears_for_legacy():
+    """Native async @configurator modules skip clear() to prevent full-screen flicker,
+    while sync/legacy configurators and loadCustomModule still call clear()."""
+    from ikabot.helpers.tui import app as tui_app
+
+    fake_client = MagicMock()
+    fake_client.connected = False
+    fake_client.list_sessions = AsyncMock(return_value={"sessions": []})
+    fake_client.list_tasks = AsyncMock(return_value={"tasks": []})
+    ak = ("a@example.com", "Alice", "1", "en")
+    fake_client.proxy_session = lambda info, **kw: SimpleNamespace(
+        account_key=normalize_account_key(info["account_key"]),
+        _executor_client=fake_client,
+        servidor="en",
+        mundo="1",
+        username="Alice",
+        word="Alpha",
+    )
+
+    tui = IkabotTUI(client=fake_client, auto_start=False)
+    tui.state.apply_sessions(
+        [
+            {
+                "account_key": list(ak),
+                "email": "a@example.com",
+                "username": "Alice",
+                "mundo": "1",
+                "servidor": "en",
+                "word": "Alpha",
+                "host": "s1-en.ikariam.gameforge.com",
+                "state": "active",
+                "proxy": {"set": False, "conf": {}},
+                "task_count": 0,
+            }
+        ]
+    )
+
+    @configurator
+    async def _native_async_cfg(session, event, stdin_fd, predetermined_input):
+        return None
+
+    @configurator
+    async def loadCustomModule(session, event, stdin_fd, predetermined_input):
+        return None
+
+    @configurator
+    def _legacy_sync_cfg(session, event, stdin_fd, predetermined_input):
+        return None
+
+    clear_calls = []
+    fake_sync_client = MagicMock()
+    fake_sync_proxy = SimpleNamespace(
+        account_key=ak, servidor="en", mundo="1", username="Alice", word="Alpha"
+    )
+
+    async def _run():
+        with (
+            patch.object(tui_app, "is_interactive_tty", return_value=True),
+            patch.object(tui_app, "clear", side_effect=lambda: clear_calls.append("clear")),
+            patch.object(tui, "make_sync_proxy_session", return_value=(fake_sync_client, fake_sync_proxy)),
+        ):
+            await tui.run_configurator(_native_async_cfg, ak)
+            assert clear_calls == []
+
+            await tui.run_configurator(loadCustomModule, ak)
+            assert len(clear_calls) == 1
+
+            await tui.run_configurator(_legacy_sync_cfg, ak)
+            assert len(clear_calls) == 2
+
+    asyncio.run(_run())
+
+
+def test_account_manager_flow_syncs_and_restores_banner_session_after_detach():
+    """Detaching the active account inside account_manager_flow updates the
+    active banner session before the next Account Manager render and restores
+    the previous banner session on exit."""
+    from ikabot.helpers.tui import app as tui_app
+
+    ak_a = ["a@example.com", "Alice", "1", "en"]
+    ak_b = ["b@example.com", "Bob", "2", "de"]
+    sessions_holder = [
+        {
+            "account_key": ak_a,
+            "email": "a@example.com",
+            "username": "Alice",
+            "mundo": "1",
+            "servidor": "en",
+            "word": "Alpha",
+            "host": "s1-en.ikariam.gameforge.com",
+            "state": "active",
+            "proxy": {"set": False, "conf": {}},
+            "task_count": 0,
+        },
+        {
+            "account_key": ak_b,
+            "email": "b@example.com",
+            "username": "Bob",
+            "mundo": "2",
+            "servidor": "de",
+            "word": "Beta",
+            "host": "s2-de.ikariam.gameforge.com",
+            "state": "active",
+            "proxy": {"set": False, "conf": {}},
+            "task_count": 0,
+        },
+    ]
+
+    fake_client = MagicMock()
+    fake_client.list_sessions = AsyncMock(side_effect=lambda: {"sessions": list(sessions_holder)})
+    fake_client.list_tasks = AsyncMock(return_value={"tasks": []})
+
+    async def _fake_detach(ak, stop_tasks=False):
+        sessions_holder[:] = [s for s in sessions_holder if tuple(s["account_key"]) != tuple(ak)]
+        return {"detached": True, "stopped_tasks": []}
+
+    fake_client.detach_session = AsyncMock(side_effect=_fake_detach)
+
+    tui = IkabotTUI(client=fake_client, auto_start=False)
+    observed_users = []
+    prompt_replies = iter([("detach", None), tuple(ak_a), None])
+
+    async def _fake_choice(title, choices, **_kw):
+        sess = gui.get_active_session()
+        if title == "Multi-Account Manager:":
+            observed_users.append(getattr(sess, "username", None))
+        return next(prompt_replies)
+
+    sentinel_prev = SimpleNamespace(username="PrevOuter")
+    orig = gui.get_active_session()
+    gui.set_active_session(sentinel_prev)
+    try:
+        with patch.object(tui_app, "prompt_choice_async", side_effect=_fake_choice):
+            ok = asyncio.run(tui.account_manager_flow(startup=False))
+        assert ok is True
+        assert observed_users == ["Alice", "Bob"]
+        assert gui.get_active_session() is sentinel_prev
+    finally:
+        gui.set_active_session(orig)

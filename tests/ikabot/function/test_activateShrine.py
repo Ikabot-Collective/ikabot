@@ -53,5 +53,81 @@ class TestActivateShrineTask(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_sleep.await_count, 2)
 
 
+class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_at_each_step_returns_none(self):
+        from ikabot.function import activateShrine as mod
+
+        session = MagicMock()
+        with patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await mod.activateShrine(session, None, None, []))
+
+        with (
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[1, 2]),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.activateShrine(session, None, None, []))
+
+        with (
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[1]),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=1),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.activateShrine(session, None, None, []))
+
+    @patch("ikabot.function.activateShrine.findShrine", new_callable=AsyncMock, return_value=("111", 7))
+    async def test_valid_configs_round_trip_through_prepare(self, _mock_shrine):
+        from ikabot.function import activateShrine as mod
+
+        session = MagicMock()
+
+        # Mode 2 (every 70h): times=0, no tui_input call
+        with (
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[2, 4]),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=2),
+            patch.object(mod, "tui_input", new_callable=AsyncMock) as mock_input,
+            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await mod.activateShrine(session, None, None, [])
+        mock_input.assert_not_awaited()
+        mock_msg.assert_awaited_once()
+        clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+        self.assertEqual(
+            clean_cfg,
+            {
+                "godids": (2, 4),
+                "mode": 2,
+                "times": 0,
+                "selected_gods": "Dionysus, Plutus",
+                "wait_time": WAIT_TIME,
+            },
+        )
+        prepared = await prepare_activateShrine(session, **clean_cfg)
+        self.assertEqual(prepared["godids"], [2, 4])
+        self.assertEqual(prepared["mode"], 2)
+        self.assertEqual(prepared["times"], 0)
+        self.assertEqual(prepared["selected_gods"], "Dionysus, Plutus")
+
+        # Mode 3 (both): asks times via tui_input
+        with (
+            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[1, 6]),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=3),
+            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=5),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+        ):
+            cfg3 = await mod.activateShrine(session, None, None, [])
+        clean_cfg3 = {k: v for k, v in cfg3.items() if k != "session"}
+        prepared3 = await prepare_activateShrine(session, **clean_cfg3)
+        self.assertEqual(
+            prepared3,
+            {
+                "godids": [1, 6],
+                "mode": 3,
+                "times": 5,
+                "selected_gods": "Pan, Hephaestus",
+                "wait_time": WAIT_TIME,
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

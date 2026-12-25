@@ -439,9 +439,13 @@ def test_loadCustomModule_routes_through_legacy_adapter_for_proxy_session(tmp_pa
     )
 
     with (
-        patch.object(loadCustomModule, "banner"),
-        patch.object(loadCustomModule, "enter") as mock_enter,
-        patch.object(loadCustomModule, "read", return_value=3),
+        patch.object(
+            loadCustomModule,
+            "tui_select",
+            new_callable=AsyncMock,
+            return_value=("run", str(mod_file)),
+        ),
+        patch.object(loadCustomModule, "tui_message", new_callable=AsyncMock) as mock_msg,
         patch.object(
             loadCustomModule,
             "run_custom_module_async",
@@ -456,7 +460,7 @@ def test_loadCustomModule_routes_through_legacy_adapter_for_proxy_session(tmp_pa
     assert mock_run.call_args.args[0] is proxy_session
     assert mock_run.call_args.args[1] == str(mod_file)
     assert mock_run.call_args.kwargs["name"] == "demo_mod"
-    mock_enter.assert_called_once()
+    mock_msg.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -495,18 +499,32 @@ def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monk
                 tid = started["task_id"]
                 await asyncio.to_thread(started_ev.wait, 2.0)
 
-                # Sequence of inputs in killTasks:
-                # 'a' -> save all task configs
-                # 'c', 1, 's' -> view task 1 config and save one config
-                # 1 -> stop task 1 via RPC (next loop sees 0 running tasks and exits)
-                read_answers = iter(["a", "c", 1, "s", 1])
+                # Sequence of selections in killTasks:
+                # ("save_all", None) -> save all task configs
+                # ("view_cfg", None) -> 0 (view task 0 config) -> confirm save=True
+                # ("stop", 0) -> stop task 0 via RPC (next loop sees 0 running tasks and exits)
+                select_answers = iter(
+                    [("save_all", None), ("view_cfg", None), 0, ("stop", 0)]
+                )
+                viewed_bodies = []
+
+                async def _fake_view(title, body, **_kw):
+                    viewed_bodies.append(body)
 
                 def _run_kill_tasks():
                     with (
                         ExecutorClient(data_dir=tmp_path, client_name="kill-ui") as sclient,
-                        patch.object(killTasks, "banner"),
-                        patch.object(killTasks, "enter"),
-                        patch.object(killTasks, "read", side_effect=lambda *a, **kw: next(read_answers)),
+                        patch.object(
+                            killTasks,
+                            "tui_select",
+                            new_callable=AsyncMock,
+                            side_effect=lambda *a, **kw: next(select_answers),
+                        ),
+                        patch.object(killTasks, "tui_view", side_effect=_fake_view),
+                        patch.object(
+                            killTasks, "tui_confirm", new_callable=AsyncMock, return_value=True
+                        ),
+                        patch.object(killTasks, "tui_message", new_callable=AsyncMock),
                         patch.object(killTasks, "run") as mock_os_kill,
                     ):
                         sproxy = sclient.proxy_session(info)
@@ -529,8 +547,7 @@ def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monk
                 assert batch[0]["task"] == "_test_kill_target"
                 assert batch[0]["config"] == {"minutes": 15}
 
-                out = capsys.readouterr().out
-                assert f"Task ID: {tid}" in out
+                assert any(f"Task ID: {tid}" in b for b in viewed_bodies)
         finally:
             await server.stop()
             _TASK_REGISTRY.pop("_test_kill_target", None)
@@ -555,15 +572,20 @@ def test_logs_uses_executor_rpc_set_log_level_and_get_logs(tmp_path, monkeypatch
         try:
             getLogger("test.logs_rpc").warning("executor-rpc-log-sentinel")
 
-            # Choose: 1 (Set log level) -> 1 (INFO), then 2 (View logs), then 0 (Back)
-            answers = iter([1, 1, 2, 0])
+            # Choose: "level" -> 1 (INFO), then "view" (View logs), then None (Back)
+            answers = iter(["level", 1, "view", None])
 
             def _run_logs():
                 with (
                     ExecutorClient(data_dir=tmp_path, client_name="logs-ui") as sclient,
-                    patch.object(logs_mod, "banner"),
-                    patch.object(logs_mod, "enter"),
-                    patch.object(logs_mod, "read", side_effect=lambda *a, **kw: next(answers)),
+                    patch.object(
+                        logs_mod,
+                        "tui_select",
+                        new_callable=AsyncMock,
+                        side_effect=lambda *a, **kw: next(answers),
+                    ),
+                    patch.object(logs_mod, "tui_message", new_callable=AsyncMock),
+                    patch.object(logs_mod, "tui_view", new_callable=AsyncMock),
                 ):
                     sproxy = sclient.proxy_session(("a@b.com", "Hero", "1", "en"))
                     asyncio.run(logs_mod.logs(sproxy, event=None))
@@ -582,11 +604,16 @@ def test_logs_uses_executor_rpc_set_log_level_and_get_logs(tmp_path, monkeypatch
                 }
             )
             fake_proxy = SimpleNamespace(_executor_client=mock_client)
-            with patch.object(logs_mod, "banner"), patch.object(logs_mod, "enter"):
+            viewed = []
+            with patch.object(
+                logs_mod,
+                "tui_view",
+                new_callable=AsyncMock,
+                side_effect=lambda title, body, **_kw: viewed.append(body),
+            ):
                 await logs_mod.viewLogs(fake_proxy)
             mock_client.get_logs.assert_called_once()
-            out = capsys.readouterr().out
-            assert "ring-buffer-line-123" in out
+            assert any("ring-buffer-line-123" in b for b in viewed)
         finally:
             logging.getLogger().setLevel(prev_level)
             await server.stop()
@@ -642,9 +669,10 @@ def test_importExportCookie_uses_import_ikariam_cookie_and_session_data(capsys):
 
     proxy = ProxyWithoutS()
     with (
-        patch.object(importExportCookie, "banner"),
-        patch.object(importExportCookie, "enter"),
-        patch.object(importExportCookie, "read", return_value="ikariam=good-cookie"),
+        patch.object(
+            importExportCookie, "tui_input", new_callable=AsyncMock, return_value="ikariam=good-cookie"
+        ),
+        patch.object(importExportCookie, "tui_message", new_callable=AsyncMock),
     ):
         asyncio.run(importExportCookie.importCookie(proxy))
     assert proxy.imported == ["good-cookie"]
@@ -652,22 +680,30 @@ def test_importExportCookie_uses_import_ikariam_cookie_and_session_data(capsys):
 
     # Invalid cookie path
     with (
-        patch.object(importExportCookie, "banner"),
-        patch.object(importExportCookie, "enter"),
-        patch.object(importExportCookie, "read", return_value="bad-cookie"),
+        patch.object(
+            importExportCookie, "tui_input", new_callable=AsyncMock, return_value="bad-cookie"
+        ),
+        patch.object(importExportCookie, "tui_message", new_callable=AsyncMock),
     ):
         asyncio.run(importExportCookie.importCookie(proxy))
     assert proxy.imported == ["good-cookie", "bad-cookie"]
     assert proxy.get_calls == 1  # did not call session.get() on failure
 
     # Export cookie path (reads via getSessionData, no session.s)
+    viewed_export = []
     with (
-        patch.object(importExportCookie, "banner"),
-        patch.object(importExportCookie, "read", return_value="'"),
+        patch.object(
+            importExportCookie,
+            "tui_view",
+            new_callable=AsyncMock,
+            side_effect=lambda title, body, **_kw: viewed_export.append(body),
+        ),
+        patch.object(
+            importExportCookie, "tui_confirm", new_callable=AsyncMock, return_value=False
+        ),
     ):
         asyncio.run(importExportCookie.exportCookie(proxy))
-    out = capsys.readouterr().out
-    assert "ikariam=exported-ck-999" in out
+    assert any("ikariam=exported-ck-999" in b for b in viewed_export)
 
 
 def test_vacationMode_uses_raw_request():

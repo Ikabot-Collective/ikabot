@@ -3,12 +3,12 @@
 
 import inspect
 import logging
-import sys
 
-from ikabot.config import *
+from ikabot.config import LOGS_DIRECTORY_FILE
+from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.decorators import configurator
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import enter, read
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.tui import tui_message, tui_select, tui_view
 
 
 _LEVEL_CHOICES = {
@@ -52,6 +52,38 @@ async def _get_current_log_level(client):
     return logging.getLevelName(logging.getLogger().getEffectiveLevel())
 
 
+async def _fetch_recent_logs(session=None):
+    """Return ``(log_text, log_file, source_desc)`` from Executor RPC or local file."""
+    client = _get_executor_client(session)
+    if client is not None:
+        res = client.get_logs(tail_bytes=10000, limit=200)
+        if inspect.isawaitable(res):
+            res = await res
+        tail_text = res.get("tail") or ""
+        records = res.get("records") or []
+        log_file = res.get("log_file") or LOGS_DIRECTORY_FILE
+        if tail_text:
+            body = tail_text
+        elif records:
+            body = "\n".join(
+                entry.get("message") or entry.get("raw_message") or ""
+                for entry in records
+            )
+        else:
+            body = "(No log entries available.)"
+        return body, log_file, "Executor"
+
+    try:
+        with open(LOGS_DIRECTORY_FILE, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 10000))
+            body = f.read().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        body = "(Log file does not exist yet.)"
+    return body, LOGS_DIRECTORY_FILE, "local log file"
+
+
 @configurator
 async def logs(session, event, stdin_fd, predetermined_input):
     """
@@ -65,23 +97,37 @@ async def logs(session, event, stdin_fd, predetermined_input):
     client = _get_executor_client(session)
     try:
         while True:
-            banner()
-            print("0) Back")
-            print("1) Set log level")
-            print("2) View logs")
-            choice = read(min=0, max=2, digit=True)
-            if choice == 0:
+            current_level = await _get_current_log_level(client)
+            choice = await tui_select(
+                "Logs",
+                [
+                    ("level", "Set Executor log level"),
+                    ("view", "View recent logs"),
+                    ("send", "Send recent logs to bot"),
+                ],
+                subtitle=f"Current log level: {current_level}",
+                allow_cancel=True,
+                cancel_label="Back",
+            )
+            if choice is None:
                 event.set()
-                return
-            elif choice == 1:
-                banner()
-                current_level = await _get_current_log_level(client)
-                print("The current log level is: " + current_level + "\n")
-                print("0) DEBUG")
-                print("1) INFO")
-                print("2) WARN")
-                print("3) ERROR")
-                level_choice = read(min=0, max=3, digit=True)
+                return None
+
+            if choice == "level":
+                level_choice = await tui_select(
+                    "Set Log Level",
+                    [
+                        (0, "DEBUG"),
+                        (1, "INFO"),
+                        (2, "WARNING"),
+                        (3, "ERROR"),
+                    ],
+                    subtitle=f"The current log level is: {current_level}",
+                    allow_cancel=True,
+                    cancel_label="Back",
+                )
+                if level_choice is None:
+                    continue
                 level_name, level_num = _LEVEL_CHOICES[level_choice]
                 if client is not None:
                     res = client.set_log_level(level_name)
@@ -93,58 +139,33 @@ async def logs(session, event, stdin_fd, predetermined_input):
                     applied = logging.getLevelName(
                         logging.getLogger().getEffectiveLevel()
                     )
-                print(
-                    "The log level for this session has been set to: "
-                    + str(applied)
-                    + "\n"
+                await tui_message(
+                    "Log Level Updated",
+                    f"The log level for this session has been set to: {applied}",
+                    level="success",
                 )
-                enter()
-            else:
+            elif choice == "view":
                 await viewLogs(session)
+            elif choice == "send":
+                body, log_file, _src = await _fetch_recent_logs(session)
+                snippet = body[-3500:] if len(body) > 3500 else body
+                await sendToBot(session, f"Recent Ikabot logs ({log_file}):\n{snippet}")
+                await tui_message(
+                    "Logs Sent",
+                    f"Recent logs from {log_file} were sent to your configured bot.",
+                    level="success",
+                )
 
     except KeyboardInterrupt:
         event.set()
-        return
+        return None
 
 
 async def viewLogs(session=None):
-    banner()
-    client = _get_executor_client(session)
-    if client is not None:
-        res = client.get_logs(tail_bytes=10000, limit=200)
-        if inspect.isawaitable(res):
-            res = await res
-        tail_text = res.get("tail") or ""
-        records = res.get("records") or []
-        log_file = res.get("log_file") or LOGS_DIRECTORY_FILE
-        if tail_text:
-            print(tail_text)
-        elif records:
-            for entry in records:
-                print(entry.get("message") or entry.get("raw_message") or "")
-        else:
-            print("(No log entries available.)")
-        print(
-            bcolors.DARK_GREEN
-            + f"Above are displayed the recent logs from the Executor. The log file can be found at {log_file}"
-            + bcolors.ENDC
-        )
-        enter()
-        return
-
-    # Local fallback: display last 10kb of log from logfile
-    try:
-        with open(LOGS_DIRECTORY_FILE, "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 10000))
-            print(f.read().decode("utf-8", errors="replace"))
-    except FileNotFoundError:
-        print("(Log file does not exist yet.)")
-
-    print(
-        bcolors.DARK_GREEN
-        + f"Above are displayed the last 10kb of the log file. The log file can be found at {LOGS_DIRECTORY_FILE}"
-        + bcolors.ENDC
+    body, log_file, source_desc = await _fetch_recent_logs(session)
+    content = (
+        f"{body}\n\n"
+        f"{bcolors.DARK_GREEN}Showing recent logs from {source_desc}. "
+        f"Log file: {log_file}{bcolors.ENDC}"
     )
-    enter()
+    await tui_view("Recent Logs", content, subtitle=f"Log file: {log_file}")

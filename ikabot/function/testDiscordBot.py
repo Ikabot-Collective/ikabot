@@ -1,12 +1,11 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
+
 import inspect
-import sys
 
 from ikabot.helpers.botComm import discordDataIsValid, sendToBot
 from ikabot.helpers.decorators import configurator
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import enter, read
+from ikabot.helpers.tui import tui_input, tui_message
 
 
 async def _discord_is_valid_async(session):
@@ -31,14 +30,30 @@ async def testDiscordBot(session, event, stdin_fd, predetermined_input):
     """
     try:
         if not await _discord_is_valid_async(session):
-            print("No Discord webhook configured. Please set it up first.")
-            enter()
+            await tui_message(
+                "Discord Not Configured",
+                "No Discord webhook configured. Please set it up first.",
+                level="warning",
+            )
             event.set()
-            return
-        user_input = read(msg="Enter the message you wish to see: ")
+            return None
+        user_input = await tui_input(
+            "Test Discord Bot",
+            "Message to send",
+            default="Hello from Ikabot!",
+        )
+        if user_input is None:
+            event.set()
+            return None
         msg = "Test message: {}".format(user_input)
         await sendToBot(session, msg)
-        enter()
+        await tui_message(
+            "Discord Test Sent",
+            f"Sent test message:\n\n{msg}",
+            level="success",
+        )
         event.set()
+        return None
     except KeyboardInterrupt:
         event.set()
+        return None

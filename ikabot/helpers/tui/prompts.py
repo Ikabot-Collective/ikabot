@@ -144,6 +144,8 @@ async def prompt_text_async(
         try:
             if len(config.predetermined_input) != 0:
                 val = str(config.predetermined_input.pop(0))
+                if val == "" and default:
+                    val = default
                 if val or allow_empty:
                     return val
                 continue
@@ -189,134 +191,20 @@ async def prompt_choice_async(
 ) -> Any:
     """Prompt the user to pick one option from ``[(value, label), ...]``.
 
-    Returns the selected ``value``, or ``None`` if cancelled.
+    Delegates to :func:`ikabot.helpers.tui.components.tui_select` so Dashboard,
+    Account Manager, Submenus, and Configurators share identical chrome & theme.
     """
-    items = list(choices)
-    if not items:
-        return None
+    from ikabot.helpers.tui.components import tui_select
 
-    use_ptk = is_interactive_tty() or (input is not None and output is not None)
-    if not use_ptk:
-        print(f"\n{title}")
-        if subtitle:
-            print(subtitle)
-        if allow_cancel:
-            print(f"  0) {cancel_label}")
-        for idx, (_val, label) in enumerate(items, start=1):
-            print(f"  {idx}) {label}")
-        choice = await read_async(
-            min=0 if allow_cancel else 1,
-            max=len(items),
-            digit=True,
-        )
-        if choice is None or (allow_cancel and choice == 0):
-            return None
-        return items[int(choice) - 1][0]
-
-    # Interactive prompt_toolkit selector (arrow keys + Enter + digits + Esc)
-    from prompt_toolkit.application import Application
-    from prompt_toolkit.key_binding import KeyBindings
-    from prompt_toolkit.layout import HSplit, Layout, Window
-    from prompt_toolkit.layout.controls import FormattedTextControl
-    from prompt_toolkit.styles import Style
-
-    options: List[Tuple[Any, str]] = list(items)
-    if allow_cancel:
-        options.append((None, cancel_label))
-
-    selected_idx = 0
-    digit_buf = ""
-
-    def _render():
-        frags: List[Tuple[str, str]] = [("class:title", f" {title}\n")]
-        if subtitle:
-            frags.append(("class:subtitle", f" {subtitle}\n"))
-        frags.append(("", "\n"))
-        for idx, (val, label) in enumerate(options):
-            num_str = "0" if (allow_cancel and val is None) else str(idx + 1)
-            prefix = " > " if idx == selected_idx else "   "
-            style = "class:selected" if idx == selected_idx else ""
-            if idx == selected_idx:
-                frags.append(("[SetCursorPosition]", ""))
-            frags.append((style, f"{prefix}({num_str}) {label}\n"))
-        frags.append(("", "\n"))
-        hint = " [↑/↓] Move | [Enter] Select"
-        if allow_cancel:
-            hint += " | [Esc/q] Cancel"
-        if digit_buf:
-            hint += f" | Jump: {digit_buf}"
-        frags.append(("class:footer", hint))
-        return frags
-
-    kb = KeyBindings()
-
-    @kb.add("up")
-    @kb.add("k")
-    def _up(event):
-        nonlocal selected_idx, digit_buf
-        digit_buf = ""
-        selected_idx = (selected_idx - 1) % len(options)
-
-    @kb.add("down")
-    @kb.add("j")
-    def _down(event):
-        nonlocal selected_idx, digit_buf
-        digit_buf = ""
-        selected_idx = (selected_idx + 1) % len(options)
-
-    @kb.add("enter")
-    def _enter(event):
-        event.app.exit(result=options[selected_idx][0])
-
-    @kb.add("backspace")
-    def _bs(event):
-        nonlocal digit_buf
-        digit_buf = digit_buf[:-1]
-
-    for ch in "0123456789":
-        @kb.add(ch)
-        def _digit(event, d=ch):
-            nonlocal selected_idx, digit_buf
-            if d == "0" and not digit_buf and allow_cancel:
-                selected_idx = len(options) - 1
-                return
-            digit_buf = (digit_buf + d)[-2:]
-            num = int(digit_buf)
-            if 1 <= num <= len(items):
-                selected_idx = num - 1
-            elif len(digit_buf) == 2 and 1 <= int(d) <= len(items):
-                digit_buf = d
-                selected_idx = int(d) - 1
-
-    if allow_cancel:
-        @kb.add("escape")
-        @kb.add("q")
-        @kb.add("c-c")
-        def _cancel(event):
-            event.app.exit(result=None)
-    else:
-        @kb.add("c-c")
-        def _ctrl_c(event):
-            event.app.exit(result=None)
-
-    style = Style.from_dict(
-        {
-            "title": "bold fg:ansicyan",
-            "subtitle": "fg:ansiyellow",
-            "selected": "reverse bold",
-            "footer": "fg:ansibrightblack",
-        }
-    )
-
-    app = Application(
-        layout=Layout(HSplit([Window(FormattedTextControl(_render), always_hide_cursor=True)])),
-        key_bindings=kb,
-        style=style,
-        full_screen=True,
+    return await tui_select(
+        title,
+        choices,
+        subtitle=subtitle,
+        allow_cancel=allow_cancel,
+        cancel_label=cancel_label,
         input=input,
         output=output,
     )
-    return await app.run_async()
 
 
 async def prompt_multi_choice_async(
@@ -330,136 +218,18 @@ async def prompt_multi_choice_async(
 ) -> Optional[List[Any]]:
     """Prompt the user to pick one or more options.
 
-    Returns a list of selected values, or ``None`` if cancelled.
+    Delegates to :func:`ikabot.helpers.tui.components.tui_multi_select` with
+    ``require_one=True`` so Dashboard, Account Manager, and Configurators share
+    identical chrome & theme.
     """
-    normalized: List[Tuple[Any, str, bool]] = []
-    for item in choices:
-        if len(item) >= 3:
-            normalized.append((item[0], str(item[1]), bool(item[2])))
-        else:
-            normalized.append((item[0], str(item[1]), False))
+    from ikabot.helpers.tui.components import tui_multi_select
 
-    if not normalized:
-        return []
-
-    use_ptk = is_interactive_tty() or (input is not None and output is not None)
-    if not use_ptk:
-        print(f"\n{title}")
-        if subtitle:
-            print(subtitle)
-        if allow_cancel:
-            print("  0) Cancel")
-        for idx, (_val, label, pre) in enumerate(normalized, start=1):
-            mark = "*" if pre else " "
-            print(f"  {idx}) [{mark}] {label}")
-        raw = await prompt_text_async(
-            "Select number(s) separated by commas (or 'all', 0 to cancel): ",
-            allow_empty=True,
-        )
-        if raw is None:
-            return None
-        cleaned = raw.strip().lower()
-        if not cleaned or (allow_cancel and cleaned == "0"):
-            return None
-        if cleaned == "all":
-            return [val for val, _label, _pre in normalized]
-        picked: List[Any] = []
-        seen = set()
-        for token in cleaned.replace(" ", ",").split(","):
-            if not token:
-                continue
-            if token.isdigit():
-                idx = int(token)
-                if 1 <= idx <= len(normalized) and idx not in seen:
-                    seen.add(idx)
-                    picked.append(normalized[idx - 1][0])
-        return picked
-
-    from prompt_toolkit.application import Application
-    from prompt_toolkit.key_binding import KeyBindings
-    from prompt_toolkit.layout import HSplit, Layout, Window
-    from prompt_toolkit.layout.controls import FormattedTextControl
-    from prompt_toolkit.styles import Style
-
-    cursor = 0
-    checked = [pre for _val, _label, pre in normalized]
-
-    def _render():
-        frags: List[Tuple[str, str]] = [("class:title", f" {title}\n")]
-        if subtitle:
-            frags.append(("class:subtitle", f" {subtitle}\n"))
-        frags.append(("", "\n"))
-        for idx, (_val, label, _pre) in enumerate(normalized):
-            box = "[x]" if checked[idx] else "[ ]"
-            prefix = " > " if idx == cursor else "   "
-            style = "class:selected" if idx == cursor else ""
-            if idx == cursor:
-                frags.append(("[SetCursorPosition]", ""))
-            frags.append((style, f"{prefix}{box} ({idx + 1}) {label}\n"))
-        frags.append(("", "\n"))
-        hint = " [↑/↓] Move | [Space] Toggle | [a] All/None | [Enter] Confirm"
-        if allow_cancel:
-            hint += " | [Esc/q] Cancel"
-        frags.append(("class:footer", hint))
-        return frags
-
-    kb = KeyBindings()
-
-    @kb.add("up")
-    @kb.add("k")
-    def _up(event):
-        nonlocal cursor
-        cursor = (cursor - 1) % len(normalized)
-
-    @kb.add("down")
-    @kb.add("j")
-    def _down(event):
-        nonlocal cursor
-        cursor = (cursor + 1) % len(normalized)
-
-    @kb.add("space")
-    def _toggle(event):
-        checked[cursor] = not checked[cursor]
-
-    @kb.add("a")
-    def _toggle_all(event):
-        target = not all(checked)
-        for i in range(len(checked)):
-            checked[i] = target
-
-    @kb.add("enter")
-    def _confirm(event):
-        chosen = [normalized[i][0] for i, on in enumerate(checked) if on]
-        if not chosen:
-            chosen = [normalized[cursor][0]]
-        event.app.exit(result=chosen)
-
-    if allow_cancel:
-        @kb.add("escape")
-        @kb.add("q")
-        @kb.add("c-c")
-        def _cancel(event):
-            event.app.exit(result=None)
-    else:
-        @kb.add("c-c")
-        def _ctrl_c(event):
-            event.app.exit(result=None)
-
-    style = Style.from_dict(
-        {
-            "title": "bold fg:ansicyan",
-            "subtitle": "fg:ansiyellow",
-            "selected": "reverse bold",
-            "footer": "fg:ansibrightblack",
-        }
-    )
-
-    app = Application(
-        layout=Layout(HSplit([Window(FormattedTextControl(_render), always_hide_cursor=True)])),
-        key_bindings=kb,
-        style=style,
-        full_screen=True,
+    return await tui_multi_select(
+        title,
+        choices,
+        subtitle=subtitle,
+        allow_cancel=allow_cancel,
+        require_one=True,
         input=input,
         output=output,
     )
-    return await app.run_async()

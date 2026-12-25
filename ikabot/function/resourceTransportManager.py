@@ -14,35 +14,26 @@ from ikabot.config import *
 from ikabot.executor.context import get_current_task_id
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity, getIsland
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import (
+    chooseCity,
+    getIdsOfCities,
+    getShipCapacity,
+    ignoreCities,
+)
 from ikabot.helpers.planRoutes import executeRoutes
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.naval import getAvailableShips, getAvailableFreighters
-from ikabot.helpers.varios import addThousandSeparator, getDateTime
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_message,
+    tui_select,
+)
+from ikabot.helpers.varios import addThousandSeparator, decodeUnicodeEscape, getDateTime
 from ikabot.helpers.taskConfig import asBool, asId, asInt, requireOwnCity
 from ikabot.function.sendResources import RESOURCE_KEYS, get_island
-
-
-def print_module_banner(page_title=None):
-    """
-    Print the Resource Transport Manager banner with optional page title
-    
-    Parameters
-    ----------
-    page_title : str, optional
-        The current page/section title to display below the banner
-    """
-    print("\n")
-    print("╔══════════════════════════════════════════════════════════╗")
-    print("║            RESOURCE TRANSPORT MANAGER                     ║")
-    print("╚══════════════════════════════════════════════════════════╝")
-    
-    if page_title:
-        print(f"\n{page_title}")
-        print("──────────────────────────────────────────────────────────")
-    print("")
 
 
 # Per-(id(loop), account_key, ship_type) asyncio.Lock registry so tasks on the
@@ -318,49 +309,6 @@ def release_shipping_lock(session, use_freighters=False):
         lock.release()
 
 
-def readResourceAmount(resource_name):
-    """
-    Read a resource amount with automatic comma formatting display
-    Returns None for blank (ignore), an integer value, 'EXIT' for exit request, or 'RESTART' to restart section
-    
-    Parameters
-    ----------
-    resource_name : str
-        The name of the resource being configured
-    
-    Returns
-    -------
-    amount : int or None or str ('EXIT' or 'RESTART')
-    """
-    while True:
-        user_input = read(msg=f"{resource_name}: ", empty=True, additionalValues=["'", "="])
-        
-        # Exit request
-        if user_input == "'":
-            return 'EXIT'
-        
-        # Restart request
-        if user_input == "=":
-            return 'RESTART'
-        
-        # Blank means ignore this resource
-        if user_input == "":
-            return None
-        
-        # Remove any commas the user might have typed
-        cleaned_input = user_input.replace(",", "").replace(" ", "")
-        
-        # Check if it's a valid number
-        if cleaned_input.isdigit():
-            amount = int(cleaned_input)
-            # Display the formatted version so user can see it with commas
-            if amount > 0:
-                print(f"  → Set to: {addThousandSeparator(amount)}")
-            return amount
-        else:
-            print("  Please enter a number, 0, leave blank, or press ' to exit")
-
-
 MODES = ("consolidate", "distribute")
 SEND_MODES = {"keep": 1, "send": 2}
 NOTIFY = ("none", "start", "all")
@@ -541,296 +489,285 @@ async def resourceTransportManager(session, event, stdin_fd, predetermined_input
     # Check telegram with skip option
     telegram_enabled = await checkTelegramData(session)
     if telegram_enabled is False:
-        print_module_banner()
-        print("Telegram notifications are not configured.")
-        print("Do you want to continue without notifications? [Y/n]")
-        rta = read(values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "n":
+        cont = await tui_confirm(
+            "Resource Transport Manager",
+            "Telegram notifications are not configured.\n\nDo you want to continue without notifications?",
+            default=True,
+            yes_label="Continue",
+            no_label="Cancel",
+        )
+        if not cont:
             return None
-        # User chose to skip telegram
         telegram_enabled = None  # Mark as intentionally skipped
 
-    print_module_banner("Shipping Mode Selection")
-
-    # Choose shipping mode
-    print("Select shipping mode:")
-    print("(1) Consolidate/Single Shipments: Multiple cities → One destination")
-    print("(2) Distribute: One city → Multiple destinations")
-    print("(') Back to main menu")
-    shipping_mode = read(min=1, max=2, digit=True, additionalValues=["'"])
-    if shipping_mode == "'":
+    shipping_mode = await tui_select(
+        "Resource Transport Manager",
+        [
+            ("consolidate", "Consolidate / Single Shipments (Multiple cities -> One destination)"),
+            ("distribute", "Distribute (One city -> Multiple destinations)"),
+        ],
+        subtitle="Select shipping mode",
+    )
+    if shipping_mode is None:
         return None
 
-    if shipping_mode == 1:
-        # Existing consolidate mode
+    if shipping_mode == "consolidate":
         return await consolidateMode(session, telegram_enabled)
-    else:
-        # New distribute mode
-        return await distributeMode(session, telegram_enabled)
+    return await distributeMode(session, telegram_enabled)
+
+
+async def _configure_schedule_and_notify(telegram_enabled, title_prefix):
+    """Prompt for notification mode (when Telegram is configured) and interval in hours."""
+    fields = []
+    if telegram_enabled is not None:
+        fields.append(
+            Field(
+                key="notify",
+                label="Notifications",
+                kind="select",
+                default="start",
+                required=True,
+                choices=[
+                    ("start", "Partial — when each scheduled round starts"),
+                    ("all", "All — every individual shipment"),
+                    ("none", "None — no notifications"),
+                ],
+            )
+        )
+    fields.append(
+        Field(
+            key="interval_hours",
+            label="Interval (hours)",
+            kind="int",
+            default=0,
+            min_val=0,
+            required=True,
+            help_text="0 = one-time shipment; >= 1 = recurring every N hours",
+        )
+    )
+    sched = await tui_form(
+        f"{title_prefix} — Schedule & Notifications",
+        fields,
+        submit_label="Review Summary",
+    )
+    if sched is None:
+        return None
+    interval_hours = int(sched["interval_hours"])
+    if telegram_enabled is None:
+        return interval_hours, None, False
+    notif = sched["notify"]
+    if notif == "start":
+        return interval_hours, None, True
+    if notif == "all":
+        return interval_hours, True, True
+    return interval_hours, None, False
+
 
 async def consolidateMode(session, telegram_enabled):
     """
-    Multiple source cities → Single destination city
+    Multiple source cities -> Single destination city
     """
     try:
-        print_module_banner("Ship Type Selection")
-        
-        # Choose ship type
-        print("What type of ships do you want to use?")
-        print("(1) Merchant ships")
-        print("(2) Freighters")
-        print("(') Back to main menu")
-        shiptype = read(min=1, max=2, digit=True, additionalValues=["'"])
-        if shiptype == "'":
+        useFreighters = await tui_select(
+            "Resource Transport Manager — Ship Type",
+            [
+                (False, "Merchant ships"),
+                (True, "Freighters"),
+            ],
+            subtitle="What type of ships do you want to use?",
+        )
+        if useFreighters is None:
             return None
-        useFreighters = (shiptype == 2)
-        
-        print_module_banner("Source City Selection")
-        
-        # Get and choose source city/cities
-        print("Select source city option:")
-        print("(1) Single city")
-        print("(2) Multiple cities")
-        print("(') Back to main menu")
-        source_option = read(min=1, max=2, digit=True, additionalValues=["'"])
-        if source_option == "'":
+
+        source_option = await tui_select(
+            "Resource Transport Manager — Source Cities",
+            [
+                ("single", "Single city"),
+                ("multiple", "Multiple cities"),
+            ],
+            subtitle="Select source city option",
+        )
+        if source_option is None:
             return None
-        
+
         origin_cities = []
-        if source_option == 1:
-            # Single city
-            print_module_banner("Single Source City")
-            print("Select source city:")
-            print("Island Luxury: (W) Wine | (M) Marble | (C) Crystal | (S) Sulfur")
-            print("")
-            origin_city = await chooseCity(session)
+        if source_option == "single":
+            origin_city = await chooseCity(
+                session,
+                title="Resource Transport Manager — Source City",
+                allow_none=True,
+            )
+            if origin_city is None:
+                return None
             origin_cities.append(origin_city)
         else:
-            # Multiple cities
-            print_module_banner("Multiple Source Cities")
-            source_msg = 'Select source cities (cities to send resources from):'
-            source_city_ids, source_cities_dict = await ignoreCities(session, msg=source_msg)
-            
-            if not source_city_ids:
-                print("No cities selected!")
-                enter()
+            source_msg = "Toggle cities to EXCLUDE as sources (unchecked cities will send):"
+            ignored_res = await ignoreCities(
+                session,
+                msg=source_msg,
+                title="Resource Transport Manager — Source Cities",
+                allow_none=True,
+            )
+            if ignored_res is None:
                 return None
-            
-            # Get full city data for each selected city
+            source_city_ids, _source_cities_dict = ignored_res
+            if not source_city_ids:
+                await tui_message(
+                    "Resource Transport Manager",
+                    "No source cities selected.",
+                    level="warning",
+                )
+                return None
             for city_id in source_city_ids:
                 html = await session.get(city_url + city_id)
-                city = getCity(html)
-                origin_cities.append(city)
-        
-        print_module_banner("Sending Mode Selection")
-        
-        # Create source cities summary
+                origin_cities.append(getCity(html))
+
         if len(origin_cities) == 1:
-            source_cities_summary = origin_cities[0]['name']
+            source_cities_summary = origin_cities[0]["name"]
         else:
-            source_cities_summary = ', '.join([city['name'] for city in origin_cities])
-        
-        print(f"Source cities: {source_cities_summary}")
-        print("")
-        print("Choose sending mode:")
-        print("(1) Send ALL resources EXCEPT a reserve amount (keep X, send rest)")
-        print("(2) Send SPECIFIC amounts (send exactly X)")
-        print("(') Back to main menu")
-        send_mode = read(min=1, max=2, digit=True, additionalValues=["'"])
-        if send_mode == "'":
+            source_cities_summary = ", ".join(city["name"] for city in origin_cities)
+
+        send_mode = await tui_select(
+            "Resource Transport Manager — Sending Mode",
+            [
+                (1, "Keep reserve — send ALL resources EXCEPT reserve amount"),
+                (2, "Send specific — send EXACT specified amounts"),
+            ],
+            subtitle=f"Source cities: {source_cities_summary}",
+        )
+        if send_mode is None:
             return None
-        
-        print_module_banner("Resource Configuration")
-        print(f"Source cities: {source_cities_summary}")
-        print("")
-        
+
+        info_lines = [f"Source cities: {source_cities_summary}"]
         if send_mode == 1:
-            print("Configure resource reserves (KEEP mode):")
-            print("(Enter a number to keep that amount in reserve)")
-            print("(Enter 0 to send ALL of that resource)")
-            print("(Leave blank to IGNORE that resource - won't send it)")
-            print("(You can type with or without commas - e.g., 6000 or 6,000)")
-            print("(Press '=' to restart resource configuration from beginning)")
-            print("(Press ' to return to main menu)")
-            print("")
+            info_lines.append("Blank = IGNORE resource | 0 = send ALL | >0 = keep reserve")
         else:
-            print("Configure resource amounts to send (SEND mode):")
-            print("(Enter a number to send that specific amount)")
-            print("(Enter 0 or leave blank to NOT send that resource)")
-            print("(You can type with or without commas - e.g., 6000 or 6,000)")
-            print("(Press '=' to restart resource configuration from beginning)")
-            print("(Press ' to return to main menu)")
-            print("")
-            
-            # Show available resources for single source city
+            info_lines.append("0 or blank = do NOT send | >0 = send exact amount")
             if len(origin_cities) == 1:
-                html = await session.get(city_url + str(origin_cities[0]['id']))
+                html = await session.get(city_url + str(origin_cities[0]["id"]))
                 single_city_data = getCity(html)
-                print(f"Available resources in {origin_cities[0]['name']}:")
-                # Header row with resource names
-                header = "  "
-                for resource in materials_names:
-                    header += f"{resource:>12}  "
-                print(header)
-                # Separator row
-                separator = "  "
-                for _ in materials_names:
-                    separator += f"{'-'*12}  "
-                print(separator)
-                # Amount row
-                amounts = "  "
-                for i in range(len(materials_names)):
-                    amount = single_city_data['availableResources'][i]
-                    amounts += f"{addThousandSeparator(amount):>12}  "
-                print(amounts)
-                print("")
-        
-        # Get resource reserves or send amounts (with restart support)
-        resource_config_complete = False
-        while not resource_config_complete:
-            resource_config = []
-            restart = False
-            
-            for i, resource in enumerate(materials_names):
-                amount = readResourceAmount(resource)
-                
-                if amount == 'EXIT':
-                    return None
-                
-                # Check if user wants to restart
-                if amount == 'RESTART':
-                    print("\nRestarting resource configuration...\n")
-                    restart = True
-                    break
-                
-                resource_config.append(amount)
-            
-            if not restart:
-                resource_config_complete = True
-        
-        banner()
-        print(f"Source cities: {source_cities_summary}")
-        print("")
-        print("Resource configuration:")
-        if send_mode == 1:
-            for i, resource in enumerate(materials_names):
-                if resource_config[i] is None:
-                    print(f"  {resource}: IGNORED (won't send)")
-                elif resource_config[i] == 0:
-                    print(f"  {resource}: Send ALL")
-                else:
-                    print(f"  {resource}: Keep {addThousandSeparator(resource_config[i])}, send excess")
-        else:
-            for i, resource in enumerate(materials_names):
-                if resource_config[i] is None or resource_config[i] == 0:
-                    print(f"  {resource}: NOT sending")
-                else:
-                    print(f"  {resource}: Send {addThousandSeparator(resource_config[i])}")
-        print("")
-        
-        print_module_banner("Destination Selection")
-        
-        print(f"Source cities: {source_cities_summary}")
-        print("")
-        print("Select destination type:")
-        print("(1) Internal city (choose from your cities)")
-        print("(2) External city (enter island coordinates)")
-        print("(') Back to main menu")
-        destination_type = read(min=1, max=2, digit=True, additionalValues=["'"])
-        if destination_type == "'":
+                avail_str = " | ".join(
+                    f"{materials_names[i]}: {addThousandSeparator(single_city_data['availableResources'][i])}"
+                    for i in range(len(materials_names))
+                )
+                info_lines.append(f"Available in {origin_cities[0]['name']}: {avail_str}")
+
+        while True:
+            fields = [
+                Field(
+                    key=RESOURCE_KEYS[i],
+                    label=materials_names[i],
+                    kind="int",
+                    default="" if send_mode == 1 else 0,
+                    min_val=0,
+                    allow_empty=True,
+                    help_text=(
+                        "Blank = ignore, 0 = send all"
+                        if send_mode == 1
+                        else "0 or blank = don't send"
+                    ),
+                )
+                for i in range(len(materials_names))
+            ]
+            form_vals = await tui_form(
+                "Resource Transport Manager — Resources",
+                fields,
+                subtitle="Keep reserve mode" if send_mode == 1 else "Send specific amounts",
+                info="\n".join(info_lines),
+                submit_label="Choose Destination",
+            )
+            if form_vals is None:
+                return None
+
+            if send_mode == 1:
+                resource_config = [form_vals[k] for k in RESOURCE_KEYS]
+                has_any = any(a is not None for a in resource_config)
+            else:
+                resource_config = [
+                    0 if form_vals[k] is None else int(form_vals[k])
+                    for k in RESOURCE_KEYS
+                ]
+                has_any = any(a > 0 for a in resource_config)
+
+            if not has_any:
+                await tui_message(
+                    "Resource Transport Manager",
+                    "Configure at least one resource to send.",
+                    level="warning",
+                )
+                continue
+            break
+
+        destination_type = await tui_select(
+            "Resource Transport Manager — Destination Type",
+            [
+                ("internal", "Internal city (choose from your cities)"),
+                ("external", "External city (enter island coordinates)"),
+            ],
+            subtitle=f"Source cities: {source_cities_summary}",
+        )
+        if destination_type is None:
             return None
-        
-        if destination_type == 2:
-            # External city - get island coordinates (with restart support)
-            coords_complete = False
-            while not coords_complete:
-                print_module_banner("Island Coordinates & City Selection")
-                print("Enter destination island coordinates:")
-                print("(Press '=' to restart coordinate entry)")
-                print("(Press ' at any prompt to return to main menu)")
-                
-                x_coord = read(msg="X coordinate: ", digit=True, additionalValues=["'", "="])
-                if x_coord == "'":
+
+        if destination_type == "external":
+            while True:
+                coords = await tui_form(
+                    "Resource Transport Manager — Island Coordinates",
+                    [
+                        Field("x", "X coordinate", kind="int", min_val=0, max_val=100, required=True),
+                        Field("y", "Y coordinate", kind="int", min_val=0, max_val=100, required=True),
+                    ],
+                    subtitle="Enter destination island coordinates [X:Y]",
+                    submit_label="Find Island",
+                )
+                if coords is None:
                     return None
-                
-                if x_coord == "=":
-                    print("\nRestarting coordinate entry...\n")
+
+                x_coord, y_coord = coords["x"], coords["y"]
+                html = await session.get(f"view=island&xcoord={x_coord}&ycoord={y_coord}")
+                try:
+                    island = getIsland(html)
+                except Exception:
+                    await tui_message(
+                        "Resource Transport Manager",
+                        f"Could not find island at [{x_coord}:{y_coord}].",
+                        level="error",
+                    )
                     continue
-                
-                y_coord = read(msg="Y coordinate: ", digit=True, additionalValues=["'", "="])
-                if y_coord == "'":
-                    return None
-                
-                if y_coord == "=":
-                    print("\nRestarting coordinate entry...\n")
+
+                cities_on_island = [c for c in island["cities"] if c["type"] == "city"]
+                if not cities_on_island:
+                    await tui_message(
+                        "Resource Transport Manager",
+                        f"Island [{x_coord}:{y_coord}] has no cities.",
+                        level="warning",
+                    )
                     continue
-                
-                island_coords = f"xcoord={x_coord}&ycoord={y_coord}"
-                html = await session.get(f"view=island&{island_coords}")
-                island = getIsland(html)
-                
-                # Get all cities on the island
-                cities_on_island = [city for city in island["cities"] if city["type"] == "city"]
-                
-                if len(cities_on_island) == 0:
-                    print(f"Island {x_coord}:{y_coord} has no cities!")
-                    enter()
-                    # Don't exit, let them try again
+
+                city_choices = [
+                    (
+                        c,
+                        f"{decodeUnicodeEscape(c.get('name', 'Unknown'))} ({decodeUnicodeEscape(c.get('Name', 'Unknown'))})",
+                    )
+                    for c in cities_on_island
+                ]
+                destination_city_data = await tui_select(
+                    "Resource Transport Manager — Select External City",
+                    city_choices,
+                    subtitle=(
+                        f"Island: {island['name']} [{island['x']}:{island['y']}] "
+                        f"({materials_names[int(island['tradegood'])]})"
+                    ),
+                    cancel_label="Re-enter Coords",
+                )
+                if destination_city_data is None:
                     continue
-                
-                print("")
-                print(f"Island: {island['name']} [{island['x']}:{island['y']}]")
-                print(f"Resource: {materials_names[int(island['tradegood'])]}")
-                print("")
-                print("Select destination city:")
-                print("(0) Exit")
-                print("(=) Restart coordinate entry")
-                print("(') Back to main menu")
-                print("")
-                
-                # Print table header
-                print(f"    {'City Name':<20} {'Player':<15}")
-                print(f"    {'-'*20} {'-'*15}")
-                
-                for i, city in enumerate(cities_on_island):
-                    city_num = i + 1
-                    player_name = city.get('Name', 'Unknown')
-                    city_name = city.get('name', 'Unknown')
-                    
-                    # Truncate city name to 20 characters
-                    if len(city_name) > 20:
-                        city_name_display = city_name[:17] + "..."
-                    else:
-                        city_name_display = city_name
-                    
-                    # Truncate player name to 15 characters
-                    if len(player_name) > 15:
-                        player_name_display = player_name[:12] + "..."
-                    else:
-                        player_name_display = player_name
-                    
-                    # Format: (1) CityName           PlayerName
-                    print(f"({city_num:>2}) {city_name_display:<20} {player_name_display:<15}")
-                
-                print("")
-                city_choice = read(min=0, max=len(cities_on_island), additionalValues=["'", "="])
-                
-                if city_choice == 0 or city_choice == "'":
-                    return None
-                
-                if city_choice == "=":
-                    print("\nRestarting coordinate entry...\n")
-                    continue  # Go back to start of loop
-                
-                # Get the selected city (subtract 1 for 0-based index)
-                destination_city_data = cities_on_island[city_choice - 1]
+
                 destination_city_id = destination_city_data["id"]
                 is_own_city = (
                     destination_city_data.get("state", "") == ""
                     and destination_city_data.get("Name", "") == session.username
                 )
-
-                # Only own cities can be opened via view=city; foreign ids render our own active city
                 if is_own_city:
                     html = await session.get(city_url + str(destination_city_id))
                     destination_city = getCity(html)
@@ -843,192 +780,126 @@ async def consolidateMode(session, telegram_enabled):
                         "islandId": str(island["id"]),
                     }
                 destination_city["isOwnCity"] = is_own_city
-                
-                # Confirm city selection
-                print("")
-                print(f"Selected: {destination_city['name']}")
-                print(f"Player: {destination_city_data.get('Name', 'Unknown')}")
-                print(f"Island: {island['name']} [{island['x']}:{island['y']}]")
-                print("")
-                print("Confirm this destination? [Y/n]")
-                print("(Press '=' to restart coordinate entry)")
-                confirm = read(values=["y", "Y", "n", "N", "", "="])
-                
-                if confirm == "=":
-                    print("\nRestarting coordinate entry...\n")
-                    continue
-                
-                if confirm.lower() == "n":
-                    print("\nReselecting city...\n")
-                    continue  # Stay in the city selection loop
-                
-                # Successfully selected and confirmed, exit loop
-                coords_complete = True
-            
+
+                confirm_dest = await tui_confirm(
+                    "Confirm Destination",
+                    (
+                        f"Selected: {destination_city['name']}\n"
+                        f"Player:   {destination_city_data.get('Name', 'Unknown')}\n"
+                        f"Island:   {island['name']} [{island['x']}:{island['y']}]"
+                    ),
+                    default=True,
+                    yes_label="Confirm",
+                    no_label="Re-select",
+                )
+                if confirm_dest is None:
+                    return None
+                if confirm_dest:
+                    break
         else:
-            # Internal city - choose from user's cities
-            print_module_banner("Internal City Selection")
-            print("Select destination city from your cities:")
-            print("Island Luxury: (W) Wine | (M) Marble | (C) Crystal | (S) Sulfur")
-            print("")
-            destination_city = await chooseCity(session)
-            
-            # Get the island data for this city
-            html = await session.get(city_url + str(destination_city['id']))
+            destination_city = await chooseCity(
+                session,
+                title="Resource Transport Manager — Destination City",
+                allow_none=True,
+            )
+            if destination_city is None:
+                return None
+            html = await session.get(city_url + str(destination_city["id"]))
             destination_city = getCity(html)
-            island_id = destination_city['islandId']
-            
-            # Get island information
+            island_id = destination_city["islandId"]
             html = await session.get(island_url + island_id)
             island = getIsland(html)
-            
             destination_city["isOwnCity"] = True
-        
-        # Display destination info
-        if destination_type == 2:
-            # External city - use destination_city_data for player name
-            player_name = destination_city_data.get('Name', 'Unknown')
-        else:
-            # Internal city - it's your own city
-            player_name = session.username
-        
-        print(f"Destination city: {destination_city['name']} (Player: {player_name})")
-        print(f"Island: {island['name']} [{island['x']}:{island['y']}]")
-        print("")
-        
+
         # AUTOMATICALLY EXCLUDE destination city from origin cities if present
-        original_count = len(origin_cities)
-        origin_cities = [city for city in origin_cities if city['id'] != destination_city['id']]
-        excluded_count = original_count - len(origin_cities)
-        
-        if excluded_count > 0:
-            print(f"⚠️  Automatically excluded destination city '{destination_city['name']}' from source cities")
-            print("")
-        
-        # Check if we still have source cities
+        origin_cities = [
+            city for city in origin_cities if str(city["id"]) != str(destination_city["id"])
+        ]
         if len(origin_cities) == 0:
-            print("Error: No source cities remaining after excluding destination!")
-            print("The destination city was your only source city.")
-            enter()
+            await tui_message(
+                "Resource Transport Manager",
+                "No source cities remaining after excluding the destination city.",
+                level="error",
+            )
             return None
-        
-        # Ask about notifications BEFORE schedule (only if telegram is configured)
-        if telegram_enabled is None:
-            # User already declined telegram at the start, skip notification preferences
-            notify_on_start = False
-        else:
-            print_module_banner("Notification Preferences")
-            print("When do you want to receive Telegram notifications?")
-            print("(1) Partial - When new scheduled shipment is dispatched - Total Resources to be sent")
-            print("(2) All - Every Individual Shipment - can get cluttered")
-            print("(3) None - No notifications")
-            print("(') Back to main menu")
-            notif_choice = read(min=1, max=3, digit=True, additionalValues=["'"])
-            if notif_choice == "'":
-                return None
-            
-            # Set notification mode
-            if notif_choice == 1:
-                telegram_enabled = None  # No regular notifications
-                notify_on_start = True  # Only start notifications
-            elif notif_choice == 2:
-                telegram_enabled = True  # All notifications
-                notify_on_start = True
-            else:  # notif_choice == 3
-                telegram_enabled = None  # No notifications
-                notify_on_start = False
-        
-        print_module_banner("Schedule Configuration")
-        
-        # Ask for interval
-        print("How often should resources be sent (in hours)?")
-        print("(0 for one-time shipment, or minimum every (1) hour for recurring)")
-        print("(Press ' to return to main menu)")
-        interval_hours = read(min=0, digit=True, additionalValues=["'"])
-        if interval_hours == "'":
+
+        sched_res = await _configure_schedule_and_notify(
+            telegram_enabled, "Resource Transport Manager"
+        )
+        if sched_res is None:
             return None
-        
-        print_module_banner("Configuration Summary")
-        
+        interval_hours, telegram_enabled, notify_on_start = sched_res
+
         # Calculate total resources to be sent from all cities
         total_resources_to_send = [0] * len(materials_names)
         grand_total = 0
-        
         for origin_city in origin_cities:
-            html = await session.get(city_url + str(origin_city['id']))
+            html = await session.get(city_url + str(origin_city["id"]))
             origin_city_data = getCity(html)
-            
-            for i, resource in enumerate(materials_names):
+            for i in range(len(materials_names)):
                 if resource_config[i] is None:
                     continue
-                
-                available = origin_city_data['availableResources'][i]
-                
+                available = origin_city_data["availableResources"][i]
                 if send_mode == 1:
-                    if resource_config[i] == 0:
-                        sendable = available
-                    else:
-                        sendable = max(0, available - resource_config[i])
+                    sendable = (
+                        available
+                        if resource_config[i] == 0
+                        else max(0, available - resource_config[i])
+                    )
                 else:
-                    if resource_config[i] == 0:
-                        sendable = 0
-                    else:
-                        sendable = min(resource_config[i], available)
-                
+                    sendable = (
+                        0
+                        if resource_config[i] == 0
+                        else min(resource_config[i], available)
+                    )
                 total_resources_to_send[i] += sendable
                 grand_total += sendable
-        
-        print(f"Configuration:")
-        print(f"  Ship type: {'Freighters' if useFreighters else 'Merchant ships'}")
-        print(f"  Mode: {'Send all except reserves' if send_mode == 1 else 'Send specific amounts'}")
-        print(f"")
-        print(f"  Source cities ({len(origin_cities)}):")
-        for city in origin_cities:
-            print(f"    - {city['name']}")
-        print(f"")
-        print(f"  Destination:")
-        print(f"    - {destination_city['name']} on island {island['x']}:{island['y']}")
-        print(f"")
-        print(f"  Resource Configuration:")
-        if send_mode == 1:
-            for i, resource in enumerate(materials_names):
-                if resource_config[i] is None:
-                    print(f"    {resource:<10} IGNORED")
-                elif resource_config[i] == 0:
-                    print(f"    {resource:<10} Send ALL")
-                else:
-                    print(f"    {resource:<10} Keep {addThousandSeparator(resource_config[i])}")
-        else:
-            for i, resource in enumerate(materials_names):
-                if resource_config[i] is None or resource_config[i] == 0:
-                    print(f"    {resource:<10} NOT sending")
-                else:
-                    print(f"    {resource:<10} Send {addThousandSeparator(resource_config[i])}")
-        
-        print(f"")
-        print(f"  Total Resources to Send:")
-        print(f"    {'Resource':<10} {'Amount':>15}")
-        print(f"    {'-'*10} {'-'*15}")
+
+        summary_lines = [
+            f"Ship type:   {'Freighters' if useFreighters else 'Merchant ships'}",
+            f"Mode:        {'Keep reserve' if send_mode == 1 else 'Send specific amounts'}",
+            f"Sources ({len(origin_cities)}): {', '.join(c['name'] for c in origin_cities)}",
+            f"Destination: {destination_city['name']} [{island['x']}:{island['y']}]",
+            f"Schedule:    {f'Every {interval_hours} hour(s)' if interval_hours > 0 else 'One-time shipment'}",
+            "",
+            "Resource Configuration:",
+        ]
         for i, resource in enumerate(materials_names):
-            if total_resources_to_send[i] > 0:
-                print(f"    {resource:<10} {addThousandSeparator(total_resources_to_send[i]):>15}")
-        print(f"    {'-'*10} {'-'*15}")
-        print(f"    {'TOTAL':<10} {addThousandSeparator(grand_total):>15}")
-        
-        print(f"")
-        print(f"  Interval: {interval_hours} hour(s)" if interval_hours > 0 else "  Mode: One-time shipment")
-        
-        print("")
-        print("Proceed? [Y/n]")
-        rta = read(values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "n":
+            if send_mode == 1:
+                if resource_config[i] is None:
+                    summary_lines.append(f"  {resource:<10} IGNORED")
+                elif resource_config[i] == 0:
+                    summary_lines.append(f"  {resource:<10} Send ALL")
+                else:
+                    summary_lines.append(
+                        f"  {resource:<10} Keep {addThousandSeparator(resource_config[i])}"
+                    )
+            else:
+                if resource_config[i] is None or resource_config[i] == 0:
+                    summary_lines.append(f"  {resource:<10} NOT sending")
+                else:
+                    summary_lines.append(
+                        f"  {resource:<10} Send {addThousandSeparator(resource_config[i])}"
+                    )
+
+        summary_lines.append("")
+        summary_lines.append(
+            f"Estimated total to send now: {addThousandSeparator(grand_total)}"
+        )
+
+        proceed = await tui_confirm(
+            "Confirm Consolidation Schedule",
+            "\n".join(summary_lines),
+            default=True,
+            yes_label="Start Task",
+            no_label="Cancel",
+        )
+        if not proceed:
             return None
-        
-        enter()
-        
+
     except KeyboardInterrupt:
         return None
-    
+
     # the task reads the cities and the island again: the config only holds their ids
     config = {
         "session": session,
@@ -1048,184 +919,137 @@ async def consolidateMode(session, telegram_enabled):
 
 async def distributeMode(session, telegram_enabled):
     """
-    Single source city → Multiple destination cities
+    Single source city -> Multiple destination cities
     """
     try:
-        print_module_banner("Ship Type Selection")
-        
-        # Choose ship type
-        print("What type of ships do you want to use?")
-        print("(1) Merchant ships")
-        print("(2) Freighters")
-        print("(') Back to main menu")
-        shiptype = read(min=1, max=2, digit=True, additionalValues=["'"])
-        if shiptype == "'":
+        useFreighters = await tui_select(
+            "Resource Transport Manager — Ship Type",
+            [
+                (False, "Merchant ships"),
+                (True, "Freighters"),
+            ],
+            subtitle="What type of ships do you want to use?",
+        )
+        if useFreighters is None:
             return None
-        useFreighters = (shiptype == 2)
-        
-        print_module_banner("Source City Selection")
-        
-        # Get source city
-        print("Select source city:")
-        print("Island Luxury: (W) Wine | (M) Marble | (C) Crystal | (S) Sulfur")
-        print("")
-        origin_city = await chooseCity(session)
-        
-        banner()
-        
-        # Get destination cities (source city will be automatically excluded)
-        print(f"Source city: {origin_city['name']}")
-        print("")
-        print("Note: Source city will be automatically excluded from destinations")
-        print("")
-        dest_msg = 'Select destination cities (cities to receive resources):'
-        destination_city_ids, destination_cities_dict = await ignoreCities(session, msg=dest_msg)
-        
-        # Remove source city from destinations if it was selected
-        source_city_id = str(origin_city['id'])
-        if source_city_id in destination_city_ids:
-            destination_city_ids.remove(source_city_id)
-            print(f"Removed {origin_city['name']} from destinations (source city cannot send to itself)")
-        
+
+        origin_city = await chooseCity(
+            session,
+            title="Resource Transport Manager — Source City",
+            allow_none=True,
+        )
+        if origin_city is None:
+            return None
+
+        dest_msg = (
+            f"Toggle cities to EXCLUDE as destinations "
+            f"({origin_city['name']} is excluded automatically):"
+        )
+        ignored_res = await ignoreCities(
+            session,
+            msg=dest_msg,
+            title="Resource Transport Manager — Destination Cities",
+            allow_none=True,
+        )
+        if ignored_res is None:
+            return None
+        destination_city_ids, _destination_cities_dict = ignored_res
+
+        source_city_id = str(origin_city["id"])
+        destination_city_ids = [
+            str(cid) for cid in destination_city_ids if str(cid) != source_city_id
+        ]
         if not destination_city_ids:
-            print("No valid destination cities selected!")
-            enter()
+            await tui_message(
+                "Resource Transport Manager",
+                "No valid destination cities selected.",
+                level="warning",
+            )
             return None
-        
-        # Get full city data for each destination
+
         destination_cities = []
         for city_id in destination_city_ids:
             html = await session.get(city_url + city_id)
-            city = getCity(html)
-            destination_cities.append(city)
-        
-        banner()
-        
-        # Create destination cities summary
-        dest_cities_summary = ', '.join([city['name'] for city in destination_cities])
-        
-        print(f"Source city: {origin_city['name']}")
-        print(f"Destination cities: {dest_cities_summary}")
-        print("")
-        print("Configure resources to send to EACH destination city:")
-        print("(Enter amount to send to each city)")
-        print("(Enter 0 or leave blank to NOT send that resource)")
-        print("(Press '=' to restart resource configuration from beginning)")
-        print("(Press ' to return to main menu)")
-        print("")
-        
-        # Get resource amounts to send (with restart support)
-        resource_config_complete = False
-        while not resource_config_complete:
-            resource_config = []
-            restart = False
-            
-            for i, resource in enumerate(materials_names):
-                amount = readResourceAmount(resource)
-                
-                if amount == 'EXIT':
-                    return None
-                
-                # Check if user wants to restart
-                if amount == 'RESTART':
-                    print("\nRestarting resource configuration...\n")
-                    restart = True
-                    break
-                
-                # Convert None to 0 for distribute mode (simpler)
-                resource_config.append(amount if amount is not None else 0)
-            
-            if not restart:
-                resource_config_complete = True
-        
-        banner()
-        
-        # Calculate total resources needed
-        total_resources_needed = [amount * len(destination_cities) for amount in resource_config]
+            destination_cities.append(getCity(html))
+
+        dest_cities_summary = ", ".join(city["name"] for city in destination_cities)
+        while True:
+            fields = [
+                Field(
+                    key=RESOURCE_KEYS[i],
+                    label=materials_names[i],
+                    kind="int",
+                    default=0,
+                    min_val=0,
+                    allow_empty=True,
+                    help_text="Amount to send to EACH destination (0 or blank = skip)",
+                )
+                for i in range(len(materials_names))
+            ]
+            form_vals = await tui_form(
+                "Resource Transport Manager — Resources per City",
+                fields,
+                subtitle=f"From {origin_city['name']} -> {dest_cities_summary}",
+                submit_label="Configure Schedule",
+            )
+            if form_vals is None:
+                return None
+
+            resource_config = [
+                0 if form_vals[k] is None else int(form_vals[k])
+                for k in RESOURCE_KEYS
+            ]
+            if not any(resource_config):
+                await tui_message(
+                    "Resource Transport Manager",
+                    "Enter at least one resource amount greater than 0.",
+                    level="warning",
+                )
+                continue
+            break
+
+        sched_res = await _configure_schedule_and_notify(
+            telegram_enabled, "Resource Transport Manager"
+        )
+        if sched_res is None:
+            return None
+        interval_hours, telegram_enabled, notify_on_start = sched_res
+
+        total_resources_needed = [
+            amount * len(destination_cities) for amount in resource_config
+        ]
         grand_total = sum(total_resources_needed)
-        
-        print(f"Configuration:")
-        print(f"  Ship type: {'Freighters' if useFreighters else 'Merchant ships'}")
-        print(f"  Source city: {origin_city['name']}")
-        print(f"  Destination cities ({len(destination_cities)}): {dest_cities_summary}")
-        print(f"")
-        print(f"  Resources per destination:")
+
+        summary_lines = [
+            f"Ship type:    {'Freighters' if useFreighters else 'Merchant ships'}",
+            f"Source city:  {origin_city['name']}",
+            f"Destinations ({len(destination_cities)}): {dest_cities_summary}",
+            f"Schedule:     {f'Every {interval_hours} hour(s)' if interval_hours > 0 else 'One-time shipment'}",
+            "",
+            "Resources per destination:",
+        ]
         for i, resource in enumerate(materials_names):
             if resource_config[i] > 0:
-                print(f"    {resource:<10} {addThousandSeparator(resource_config[i]):>15}")
-        
-        print(f"")
-        print(f"  Total Resources Needed:")
-        print(f"    {'Resource':<10} {'Amount':>15}")
-        print(f"    {'-'*10} {'-'*15}")
-        for i, resource in enumerate(materials_names):
-            if total_resources_needed[i] > 0:
-                print(f"    {resource:<10} {addThousandSeparator(total_resources_needed[i]):>15}")
-        print(f"    {'-'*10} {'-'*15}")
-        print(f"    {'TOTAL':<10} {addThousandSeparator(grand_total):>15}")
-        
-        print("")
-        
-        # Ask about notifications BEFORE schedule (only if telegram is configured)
-        if telegram_enabled is None:
-            # User already declined telegram at the start, skip notification preferences
-            notify_on_start = False
-        else:
-            print_module_banner("Notification Preferences")
-            print("When do you want to receive Telegram notifications?")
-            print("(1) Partial - When new scheduled shipment is dispatched - Total Resources to be sent")
-            print("(2) All - Every Individual Shipment - can get cluttered")
-            print("(3) None - No notifications")
-            print("(') Back to main menu")
-            notif_choice = read(min=1, max=3, digit=True, additionalValues=["'"])
-            if notif_choice == "'":
-                return None
-            
-            # Set notification mode
-            if notif_choice == 1:
-                telegram_enabled = None  # No regular notifications
-                notify_on_start = True  # Only start notifications
-            elif notif_choice == 2:
-                telegram_enabled = True  # All notifications
-                notify_on_start = True
-            else:  # notif_choice == 3
-                telegram_enabled = None  # No notifications
-                notify_on_start = False
-        
-        print_module_banner("Schedule Configuration")
-        
-        # Ask for interval
-        print("How often should resources be sent (in hours)?")
-        print("(0 for one-time shipment, or minimum every (1) hour for recurring)")
-        print("(Press ' to return to main menu)")
-        interval_hours = read(min=0, digit=True, additionalValues=["'"])
-        if interval_hours == "'":
+                summary_lines.append(
+                    f"  {resource:<10} {addThousandSeparator(resource_config[i])} "
+                    f"(total: {addThousandSeparator(total_resources_needed[i])})"
+                )
+        summary_lines.append("")
+        summary_lines.append(f"Grand total needed: {addThousandSeparator(grand_total)}")
+
+        proceed = await tui_confirm(
+            "Confirm Distribution Schedule",
+            "\n".join(summary_lines),
+            default=True,
+            yes_label="Start Task",
+            no_label="Cancel",
+        )
+        if not proceed:
             return None
-        
-        print_module_banner("Configuration Summary")
-        
-        print(f"Configuration summary:")
-        print(f"")
-        print(f"  Source city:")
-        print(f"    - {origin_city['name']}")
-        print(f"")
-        print(f"  Destination cities ({len(destination_cities)}):")
-        for city in destination_cities:
-            print(f"    - {city['name']}")
-        print(f"")
-        print(f"  Total resources needed: {addThousandSeparator(grand_total)}")
-        print(f"  Interval: {interval_hours} hour(s)" if interval_hours > 0 else "  Mode: One-time shipment")
-        print("")
-        print("Proceed? [Y/n]")
-        rta = read(values=["y", "Y", "n", "N", ""])
-        if rta.lower() == "n":
-            return None
-        
-        enter()
-        
+
     except KeyboardInterrupt:
         return None
-    
+
     # the task reads the cities again: the config only holds their ids
     return {
         "session": session,

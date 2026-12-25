@@ -7,9 +7,14 @@ import re
 
 from ikabot.config import *
 from ikabot.helpers.getJson import *
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.resources import *
+from ikabot.helpers.tui import (
+    tui_input,
+    tui_message,
+    tui_multi_select,
+    tui_select,
+)
 from ikabot.helpers.varios import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
@@ -222,50 +227,69 @@ async def activateShrine(session, event, stdin_fd, predetermined_input):
     stdin_fd : int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-    godids = []
-    selected_gods = ""
     wait_time = WAIT_TIME
 
-    while True:
-        print(
-            """Which God(s) would you like to activate autonomously? 
-    (0) Continue
-    (1) Pan (Wood)
-    (2) Dionysus (Wine)
-    (3) Tyche (Marble)
-    (4) Plutus (Gold)
-    (5) Theia (Crystal)
-    (6) Hephaestus (Sulphur)
-    """
-        )
-        god = read(min=0, max=6, digit=True)
-        if god == 0:
-            if len(godids) == 0:
-                return None
-            named_gods = [gods(godid) for godid in godids]
-            gods_str = ", ".join(named_gods) if len(named_gods) > 1 else named_gods[0]
-            selected_gods = gods_str
-            break
-        else:
-            godids.append(god)
-            continue
-
-    print("")
-    print(
-        """Would you like to activate the selected God(s) a specific amount of times or autonomously every 70 hours?
-(1) Specific amount of times in a row
-(2) Autonomously every 70 hours
-(3) Both
-"""
+    god_choices = [
+        (1, "Pan (Wood)"),
+        (2, "Dionysus (Wine)"),
+        (3, "Tyche (Marble)"),
+        (4, "Plutus (Gold)"),
+        (5, "Theia (Crystal)"),
+        (6, "Hephaestus (Sulphur)"),
+    ]
+    godids = await tui_multi_select(
+        "Activate Shrine of Olympus — Select God(s)",
+        god_choices,
+        subtitle="Toggle one or more gods with [Space], then press [Enter]",
+        allow_cancel=True,
+        require_one=True,
+        confirm_label="Continue",
     )
-    mode = read(min=1, max=3, digit=True)
-    if mode == 1 or mode == 3:
-        print("How many times would you like to activate the selected God(s)?")
-        times = read(min=1, max=10, digit=True)
-    if mode == 2:
-        mode = 2
+    if not godids:
+        return None
+
+    named_gods = [gods(godid) for godid in godids]
+    selected_gods = ", ".join(named_gods)
+
+    mode = await tui_select(
+        "Activate Shrine of Olympus — Activation Mode",
+        [
+            (1, "Specific number of times in a row"),
+            (2, "Autonomously every 70 hours"),
+            (3, "Both (run N times now, then every 70 hours)"),
+        ],
+        subtitle=f"Selected God(s): {selected_gods}",
+        allow_cancel=True,
+        cancel_label="Cancel",
+    )
+    if mode is None:
+        return None
+
+    if mode in (1, 3):
+        times = await tui_input(
+            "Activate Shrine of Olympus — Activation Count",
+            "Number of times to activate (1-10)",
+            subtitle=f"Selected God(s): {selected_gods}",
+            default=1,
+            digit=True,
+            min_val=1,
+            max_val=10,
+        )
+        if times is None:
+            return None
+    else:
         times = 0
+
+    mode_desc = {
+        1: f"{times} time(s) in a row",
+        2: "autonomously every 70 hours",
+        3: f"{times} time(s) now, then every 70 hours",
+    }[mode]
+    await tui_message(
+        "Shrine Activation Scheduled",
+        f"God(s): {selected_gods}\nSchedule: {mode_desc}",
+        level="success",
+    )
 
     return {
         "session": session,

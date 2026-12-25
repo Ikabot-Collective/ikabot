@@ -1,13 +1,8 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import sys
-
-from ikabot.config import *
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import read
-from ikabot.helpers.process import run
 from ikabot.helpers.decorators import configurator
+from ikabot.helpers.tui import tui_message
 
 
 @configurator
@@ -20,6 +15,11 @@ async def update(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    print("To update ikabot run:")
-    print("python3 -m pip install --user --upgrade ikabot")
-    enter()
+    await tui_message(
+        "Update Ikabot",
+        "To update Ikabot, run the following command in your terminal:\n\n"
+        "  python3 -m pip install --user --upgrade ikabot",
+        level="info",
+    )
+    event.set()
+    return None

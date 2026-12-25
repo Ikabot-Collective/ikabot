@@ -52,7 +52,7 @@ class TestPrepareDumpWorld(unittest.IsolatedAsyncioTestCase):
 
 @patch("ikabot.function.dumpWorld.setInfoSignal")
 @patch("ikabot.function.dumpWorld.sendToBot", new_callable=AsyncMock)
-@patch("ikabot.function.dumpWorld.enter")
+@patch("ikabot.function.dumpWorld.tui_message", new_callable=AsyncMock)
 @patch(
     "ikabot.function.dumpWorld.do_it",
     new_callable=AsyncMock,
@@ -60,21 +60,21 @@ class TestPrepareDumpWorld(unittest.IsolatedAsyncioTestCase):
 )
 class TestDumpWorldTask(unittest.IsolatedAsyncioTestCase):
     async def test_without_a_console_reports_the_file_and_does_not_wait_for_enter(
-        self, _mock_do_it, mock_enter, mock_bot, _mock_info
+        self, _mock_do_it, mock_tui_msg, mock_bot, _mock_info
     ):
         session = MagicMock()
         await do_dumpWorld.__wrapped__(session, shallow=True)
-        mock_enter.assert_not_called()
+        mock_tui_msg.assert_not_awaited()
         # the user gets the dump's path via status and bot notification
         self.assertIn("dump.json.gz", session.setStatus.call_args.args[0])
         self.assertIn("dump.json.gz", mock_bot.await_args.args[1])
 
     async def test_even_with_legacy_show_progress_flag_uses_setStatus_and_no_enter(
-        self, _mock_do_it, mock_enter, mock_bot, _mock_info
+        self, _mock_do_it, mock_tui_msg, mock_bot, _mock_info
     ):
         session = MagicMock()
         await do_dumpWorld.__wrapped__(session, shallow=True, show_progress=True)
-        mock_enter.assert_not_called()
+        mock_tui_msg.assert_not_awaited()
         session.setStatus.assert_called_once()
         mock_bot.assert_awaited_once()
 
@@ -88,6 +88,7 @@ class TestDumpWorldAsyncDetails(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(getattr(dumpWorld, "_blocking", False))
         self.assertTrue(inspect.iscoroutinefunction(do_it))
         self.assertTrue(inspect.iscoroutinefunction(dump_islands))
+        self.assertTrue(inspect.iscoroutinefunction(dumpWorldMod.view_dump))
         self.assertFalse(hasattr(dumpWorldMod, "update_terminal"))
         self.assertFalse(hasattr(dumpWorldMod, "update_task_status"))
 
@@ -153,6 +154,205 @@ class TestDumpWorldAsyncDetails(unittest.IsolatedAsyncioTestCase):
         src = inspect.getsource(dumpWorldMod.filter_on_condition)
         self.assertNotIn("ast.Num", src)
         self.assertIn("ast.Constant", src)
+
+
+class TestDumpWorldConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_configurator_cancel_at_each_step_returns_none(self):
+        session = MagicMock()
+
+        # Cancel at main menu
+        with patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await dumpWorld(session, None, None, []))
+
+        # Decline privacy warning
+        with (
+            patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
+            patch("ikabot.function.dumpWorld.tui_confirm", new_callable=AsyncMock, return_value=False),
+        ):
+            self.assertIsNone(await dumpWorld(session, None, None, []))
+
+        # Cancel settings form
+        with (
+            patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
+            patch("ikabot.function.dumpWorld.tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch("ikabot.function.dumpWorld.tui_form", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await dumpWorld(session, None, None, []))
+
+        # Cancel scope confirm
+        with (
+            patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
+            patch(
+                "ikabot.function.dumpWorld.tui_confirm",
+                new_callable=AsyncMock,
+                side_effect=[True, None],
+            ),
+            patch(
+                "ikabot.function.dumpWorld.tui_form",
+                new_callable=AsyncMock,
+                return_value={"waiting_ms": 1500, "shallow": False},
+            ),
+        ):
+            self.assertIsNone(await dumpWorld(session, None, None, []))
+
+    async def test_configurator_shallow_dump_round_trips_through_prepare(self):
+        session = MagicMock()
+        with (
+            patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
+            patch("ikabot.function.dumpWorld.tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch(
+                "ikabot.function.dumpWorld.tui_form",
+                new_callable=AsyncMock,
+                return_value={"waiting_ms": 500, "shallow": True},
+            ),
+            patch("ikabot.function.dumpWorld.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await dumpWorld(session, None, None, [])
+
+        self.assertEqual(
+            cfg,
+            {
+                "session": session,
+                "waiting_time": 0.5,
+                "coords": None,
+                "radius": None,
+                "shallow": True,
+                "non_empty_islands": False,
+            },
+        )
+        mock_msg.assert_awaited_once()
+        prepared = await prepare_dumpWorld(
+            session, **{k: v for k, v in cfg.items() if k != "session"}
+        )
+        self.assertEqual(
+            prepared,
+            {
+                "waiting_time": 0.5,
+                "coords": None,
+                "radius": None,
+                "shallow": True,
+                "non_empty_islands": False,
+            },
+        )
+
+    async def test_configurator_partial_dump_retry_and_prepare_round_trip(self):
+        session = MagicMock()
+        with (
+            patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
+            patch(
+                "ikabot.function.dumpWorld.tui_confirm",
+                new_callable=AsyncMock,
+                side_effect=[True, True],
+            ),
+            patch(
+                "ikabot.function.dumpWorld.tui_form",
+                new_callable=AsyncMock,
+                side_effect=[
+                    {"waiting_ms": 1500, "shallow": False},
+                    {"x": 50, "y": None, "radius": 15, "non_empty_islands": False},
+                    {"x": 50, "y": 60, "radius": 10, "non_empty_islands": True},
+                ],
+            ),
+            patch("ikabot.function.dumpWorld.tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            cfg = await dumpWorld(session, None, None, [])
+
+        self.assertEqual(
+            cfg,
+            {
+                "session": session,
+                "waiting_time": 1.5,
+                "coords": (50, 60),
+                "radius": 10,
+                "shallow": False,
+                "non_empty_islands": True,
+            },
+        )
+        self.assertEqual(mock_msg.await_count, 2)
+        self.assertEqual(mock_msg.await_args_list[0].kwargs.get("level"), "warning")
+        self.assertEqual(mock_msg.await_args_list[1].kwargs.get("level"), "success")
+
+        prepared = await prepare_dumpWorld(
+            session, **{k: v for k, v in cfg.items() if k != "session"}
+        )
+        self.assertEqual(
+            prepared,
+            {
+                "waiting_time": 1.5,
+                "coords": [50, 60],
+                "radius": 10,
+                "shallow": False,
+                "non_empty_islands": True,
+            },
+        )
+
+    async def test_view_dump_uses_tui_view_for_map_alliance_and_coords(self):
+        session = MagicMock()
+        sample_dump = {
+            "name": "s301-en",
+            "shallow": False,
+            "islands": [
+                {
+                    "id": "58",
+                    "x": 10,
+                    "y": 20,
+                    "name": "Phytios",
+                    "tradegood": 1,
+                    "wonder": "5",
+                    "wonderLevel": 5,
+                    "resourceLevel": 12,
+                    "tradegoodLevel": 10,
+                    "avatarScores": {"100": {"building_score_main": "123,400"}},
+                    "cities": [
+                        {
+                            "type": "city",
+                            "Name": "Alice",
+                            "Id": "100",
+                            "state": "",
+                            "AllyTag": "ALLY",
+                        }
+                    ],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dump_dir = os.path.join(tmpdir, "ikabot_world_dumps", "s301-en")
+            os.makedirs(dump_dir, exist_ok=True)
+            dump_file = os.path.join(dump_dir, "2026_01_01.json.gz").replace("\\", "/")
+            with gzip.open(dump_file, "wb") as fh:
+                fh.write(json.dumps(sample_dump).encode("utf-8"))
+
+            with (
+                patch.dict(os.environ, {dumpWorldMod.home: tmpdir}),
+                patch(
+                    "ikabot.function.dumpWorld.tui_select",
+                    new_callable=AsyncMock,
+                    side_effect=["view", dump_file, "map", "alliance", "coords", None],
+                ),
+                patch(
+                    "ikabot.function.dumpWorld.tui_input",
+                    new_callable=AsyncMock,
+                    return_value="ALLY",
+                ),
+                patch(
+                    "ikabot.function.dumpWorld.tui_form",
+                    new_callable=AsyncMock,
+                    return_value={"x": 10, "y": 20},
+                ),
+                patch(
+                    "ikabot.function.dumpWorld.tui_confirm",
+                    new_callable=AsyncMock,
+                    side_effect=[False, False],
+                ),
+                patch("ikabot.function.dumpWorld.tui_view", new_callable=AsyncMock) as mock_view,
+            ):
+                res = await dumpWorld(session, None, None, [])
+
+        self.assertIsNone(res)
+        self.assertEqual(mock_view.await_count, 3)
+        self.assertIn("Selected islands", mock_view.await_args_list[0].args[1])
+        self.assertIn("Alice", mock_view.await_args_list[1].args[1])
+        self.assertIn("Phytios", mock_view.await_args_list[2].args[1])
 
 
 if __name__ == "__main__":

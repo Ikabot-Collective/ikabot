@@ -24,6 +24,7 @@ from ikabot.helpers.varios import *
 from ikabot.helpers.pedirInfo import getShipCapacity
 
 from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
+from ikabot.helpers.tui import tui_confirm, tui_message, tui_select
 from ikabot.function.activateMiracle import obtainMiraclesAvailable
 from ikabot.function.sendResources import get_island
 from ikabot.function.attackBarbarians import (
@@ -166,46 +167,41 @@ async def choose_island(session):
         island = getIsland(html)
         islands.append(island)
 
+    if not islands:
+        await tui_message("Auto Barbarians", "No islands found.", level="warning")
+        return None
+
     if len(islands) == 1:
         return islands[0]
 
     islands.sort(key=lambda island: island["id"])
 
-    longest_island_name_length = 0
-    for island in islands:
-        longest_island_name_length = max(
-            len(island["name"]), longest_island_name_length
-        )
+    longest_island_name_length = max(len(island["name"]) for island in islands)
 
     def pad(island_name):
         return " " * (longest_island_name_length - len(island_name)) + island_name
 
-    print("In which island do you want to attack the barbarians?")
-    print(" 0) Exit")
-    for i, island in enumerate(islands):
-        num = " " + str(i + 1) if i < 9 else str(i + 1)
-        if island["barbarians"]["destroyed"] == 1:
-            warn = "(currently destroyed)"
-        else:
-            warn = ""
-        print(
-            "{}) [{}:{}] {} ({}) : barbarians lv: {} ({}) {}".format(
-                num,
-                island["x"],
-                island["y"],
-                pad(island["name"]),
-                materials_names[int(island["tradegood"])][0].upper(),
-                island["barbarians"]["level"],
-                island["barbarians"]["city"],
-                warn,
-            )
+    choices = []
+    for island in islands:
+        warn = " (currently destroyed)" if island["barbarians"]["destroyed"] == 1 else ""
+        label = "[{}:{}] {} ({}) : barbarians lv: {} ({}){}".format(
+            island["x"],
+            island["y"],
+            pad(island["name"]),
+            materials_names[int(island["tradegood"])][0].upper(),
+            island["barbarians"]["level"],
+            island["barbarians"]["city"],
+            warn,
         )
+        choices.append((island, label))
 
-    index = read(min=0, max=len(islands))
-    if index == 0:
-        return None
-    else:
-        return islands[index - 1]
+    return await tui_select(
+        "Auto Barbarians — Select Island",
+        choices,
+        subtitle="In which island do you want to attack the barbarians?",
+        allow_cancel=True,
+        cancel_label="Back",
+    )
 
 
 def is_hephaestus_max(islands):
@@ -215,16 +211,14 @@ def is_hephaestus_max(islands):
     return False
 
 
-def choose_schematic():
-    print("Select what type of attack sequence you will do:")
-    print("(0) Exit")
-    print("(1) Default")
-    print("(2) Custom")
-    selected = read(min=0, max=2, digit=True)
-    if selected == 0:
-        return
-
-    return selected
+async def choose_schematic():
+    return await tui_select(
+        "Auto Barbarians — Attack Sequence",
+        [(1, "Default"), (2, "Custom")],
+        subtitle="Select what type of attack sequence you will do",
+        allow_cancel=True,
+        cancel_label="Back",
+    )
 
 
 def check_need_float_city(schematic):
@@ -247,37 +241,35 @@ async def choose_float_city(session, island):
         html = await session.get(city_url + str(city["id"]))
         city = getCity(html)
 
-        if island["id"] == city["islandId"]:
+        if str(island["id"]) == str(city["islandId"]):
             inslands_cities[city_id] = city
+
+    if not inslands_cities:
+        await tui_message(
+            "Auto Barbarians",
+            "No city found on the selected island for the float.",
+            level="warning",
+        )
+        return None
 
     if len(inslands_cities) == 1:
         return next(iter(inslands_cities.values()))
 
-    print("Select the city where the float will be located:\n")
-    menu_cities = ""
-    longest_city_name_length = 0
-    for city_id in inslands_cities:
-        length = len(cities[city_id]["name"])
-        if length > longest_city_name_length:
-            longest_city_name_length = length
-
-    def pad(city_name):
-        return " " * (longest_city_name_length - len(city_name) + 2)
-
-    i = 0
-    cities_options = {}
+    choices = []
     for city_id in ids:
         city = inslands_cities.get(city_id)
         if city is None:
             continue
-        i += 1
-        cities_options[i] = city_id
         city_name = decodeUnicodeEscape(cities[city_id]["name"])
-        menu_cities += "{: >2}: {}{}\n".format(i, city_name, pad(city_name))
-    menu_cities = menu_cities[:-1]
-    print(menu_cities)
-    cities_options_index = read(min=1, max=len(cities_options))
-    return inslands_cities.get(cities_options[cities_options_index])
+        choices.append((city, city_name))
+
+    return await tui_select(
+        "Auto Barbarians — Float City",
+        choices,
+        subtitle="Select the city where the float will be located",
+        allow_cancel=True,
+        cancel_label="Cancel",
+    )
 
 
 def get_max_schematics_units(schematic):
@@ -356,14 +348,16 @@ async def get_schematic_information(
     # return all(main_city_units.get(unit_id, {'amount': 0})['amount'] >= amount for unit_id, amount in schematic_units.items()),units_data,schematic_units,main_city_units,schematic_ships
 
 
-def print_grid_units(schematic_units, city_units, schematic_ships, ships_available):
+def format_grid_units(schematic_units, city_units, schematic_ships, ships_available):
     header = ["Unit", "Required", "Available", "Missing"]
     table = []
 
     for unit_id, required in schematic_units.items():
-        available = city_units.get(unit_id, 0)
-        missing = max(0, required - available["amount"])
-        table.append([available["name"], required, available["amount"], missing])
+        available = city_units.get(unit_id) or {"name": f"Unit {unit_id}", "amount": 0}
+        avail_amt = available["amount"] if isinstance(available, dict) else int(available)
+        unit_name = available["name"] if isinstance(available, dict) else f"Unit {unit_id}"
+        missing = max(0, required - avail_amt)
+        table.append([unit_name, required, avail_amt, missing])
 
     col_widths = [
         max(len(str(row[i])) for row in table + [header]) for i in range(len(header))
@@ -379,20 +373,23 @@ def print_grid_units(schematic_units, city_units, schematic_ships, ships_availab
             + " |"
         )
 
-    print(separator)
-    print(format_row(header))
-    print(separator)
+    lines = [separator, format_row(header), separator]
     for row in table:
-        print(format_row(row))
-    print(separator)
+        lines.append(format_row(row))
+    lines.append(separator)
     footer = [
         "ships",
         str(schematic_ships),
         str(ships_available),
         max(0, int(schematic_ships) - int(ships_available)),
     ]
-    print(format_row(footer))
-    print(separator)
+    lines.append(format_row(footer))
+    lines.append(separator)
+    return "\n".join(lines)
+
+
+def print_grid_units(schematic_units, city_units, schematic_ships, ships_available):
+    print(format_grid_units(schematic_units, city_units, schematic_ships, ships_available))
 
 
 def get_barbarians_attack_plan(barbarians_info, schematic):
@@ -1114,88 +1111,80 @@ async def wait_for_looting(session, city, island):
 
 @configurator
 async def autoBarbarians(session, event, stdin_fd, predetermined_input):
-    ship_capacity, freighter_capacity = await getShipCapacity(session)
-    banner()
-    print(
-        
-            "{}⚠️ BEWARE - THE BARBARIAN GRIND TO BE CARRIED OUT MORE EFFICIENTLY REQUIRES THE FOLLOWING RESOURCES ⚠️{}\n".format(
-                bcolors.WARNING, bcolors.ENDC
-            )
-        
+    ship_capacity, _freighter_capacity = await getShipCapacity(session)
+    warning_msg = (
+        "{}BEWARE — THE BARBARIAN GRIND REQUIRES THE FOLLOWING RESOURCES:{}\n\n"
+        "- Leave at least 3 merchant ships available.\n"
+        "- Leave 2 extra battering rams available in the city of origin.\n"
+        "- Avoid using merchant ships during the grind for maximum efficiency.\n\n"
+        "Do you agree that failure to comply with these rules may result in losing out on resources?"
+    ).format(bcolors.WARNING, bcolors.ENDC)
+    agreed = await tui_confirm(
+        "Auto Barbarians — Requirements",
+        warning_msg,
+        default=False,
+        yes_label="Agree & Continue",
+        no_label="Cancel",
     )
-    print(
-        "- You need to leave at least 3 merchant ships available.",
-        "- You leave 2 extra rams available in the city of origin.",
-        "- It is not recommended that merchant ships be used during the grind, as maximizing their use increases the efficiency and effectiveness of attacks.",
-        sep="\n",
-    )
-    print(
-        
-            "\nDo you agree that failure to comply with these rules will result in you losing out on resources? [y/N]"
-        
-    )
-    if read(values=["y", "Y", "n", "N"], default="n") in ["n", "N"]:
+    if not agreed:
         return None
 
-    banner()
     island = await choose_island(session)
     if island is None:
         return None
 
-    banner()
-    print("From which city do you want to attack?")
-    city = await chooseCity(session)
+    city = await chooseCity(
+        session,
+        title="Auto Barbarians — Origin City",
+        allow_none=True,
+    )
     if city is None:
         return None
 
     has_rams = await has_units_in_city(session, city, {"307": 1})
     if has_rams is False:
-        print(
-            
-                "\nYou do not have 2 or more battering rams in this city, the lack of them may prevent you from collecting all the resources present in the barbarian village, are you sure you want to continue anyway? [y/N]"
-            
+        cont_rams = await tui_confirm(
+            "Auto Barbarians — Missing Battering Rams",
+            "You do not have 2 or more battering rams in this city. Without them, "
+            "you may not be able to collect all resources from the barbarian village.\n\n"
+            "Are you sure you want to continue anyway?",
+            default=False,
         )
-        if read(values=["y", "Y", "n", "N"], default="n") in ["n", "N"]:
+        if not cont_rams:
             return None
 
-    banner()
+    auto_activate_hephaestus = False
     if DEVELOPMENT is True:
         islands = await obtainMiraclesAvailable(session)
         hephaestus_max = is_hephaestus_max(islands)
-        auto_activate_hephaestus = False
         if hephaestus_max:
-            print(
-                
-                    "Do you want to keep activating your Hephaestus to maximize the grind? [Y/n]"
-                
+            hep_choice = await tui_confirm(
+                "Auto Barbarians — Hephaestus",
+                "Do you want to keep activating your Hephaestus to maximize the grind?",
+                default=True,
             )
-            activate_miracle_input = read(values=["y", "Y", "n", "N", ""])
-            auto_activate_hephaestus = (
-                True if activate_miracle_input in ("y", "Y") else False
-            )
+            if hep_choice is None:
+                return None
+            auto_activate_hephaestus = bool(hep_choice)
 
     schematic = DEFAULT_SCHEMATICS["WITHOUT_HEPHAESTUS"]
     if DEVELOPMENT is True:
-        banner()
-        schematic_option = choose_schematic()
+        schematic_option = await choose_schematic()
         if schematic_option is None:
             return None
 
-        if schematic_option == 1:
-            if auto_activate_hephaestus:
-                schematic = DEFAULT_SCHEMATICS["WITH_HEPHAESTUS"]
-            pass
+        if schematic_option == 1 and auto_activate_hephaestus:
+            schematic = DEFAULT_SCHEMATICS["WITH_HEPHAESTUS"]
         elif schematic_option == 2:
-            # TODO do the part where the user can select a custom structure
+            # TODO custom structure builder
             pass
 
-    banner()
     success, schematic_informations = await get_schematic_information(
         session,
         city,
         schematic,
         ship_capacity,
-        is_in_island=True if city["islandId"] == island["id"] else False,
+        is_in_island=(str(city["islandId"]) == str(island["id"])),
     )
     schematic_units = schematic_informations["schematic_units"]
     main_city_units = schematic_informations["main_city_units"]
@@ -1204,22 +1193,29 @@ async def autoBarbarians(session, event, stdin_fd, predetermined_input):
     # just read the current count here; waitForArrival() would block the menu in
     # silence until a fleet returns, and do_it() already waits for real ships later
     ships_available = await getAvailableShips(session)
-    print(
-        "For this sequence of attacks you need to have the following troops:\n"
-    )
-    print_grid_units(
+    grid_text = format_grid_units(
         schematic_units["total"], main_city_units, schematic_ships, ships_available
     )
     if success is False:
-        print(
-            
-                "\nYou do not have all the units needed to start this attack sequence, you want to continue executing the attack only as far as possible? [Y/n]"
-            
+        cont_units = await tui_confirm(
+            "Auto Barbarians — Unit Requirements",
+            "Required troops & ships:\n\n{}\n\n"
+            "You do not have all the units needed to start this attack sequence. "
+            "Continue executing the attack only as far as possible?".format(grid_text),
+            default=True,
         )
-        if read(values=["y", "Y", "n", "N"], default="y") in ["n", "N"]:
+        if not cont_units:
+            return None
+    else:
+        cont_units = await tui_confirm(
+            "Auto Barbarians — Unit Requirements",
+            "Required troops & ships:\n\n{}\n\n"
+            "All required units are available. Proceed?".format(grid_text),
+            default=True,
+        )
+        if not cont_units:
             return None
 
-    banner()
     need_float_city = check_need_float_city(schematic)
     float_city = None
     if need_float_city is True:
@@ -1227,9 +1223,21 @@ async def autoBarbarians(session, event, stdin_fd, predetermined_input):
         if float_city is None:
             return None
 
-    banner()
-    print("Do you want to receive Telegram/Discord notifications for this grind? [Y/n]")
-    send_notifications = read(values=["y", "Y", "n", "N"], default="y") not in ["n", "N"]
+    send_notifications = await tui_confirm(
+        "Auto Barbarians — Notifications",
+        "Do you want to receive Telegram/Discord notifications for this grind?",
+        default=True,
+    )
+    if send_notifications is None:
+        return None
+
+    await tui_message(
+        "Auto Barbarians",
+        "Auto-grinding barbarians on [{}:{}] from {}.".format(
+            island["x"], island["y"], city.get("name", city["id"])
+        ),
+        level="success",
+    )
 
     # the task reads the island, the cities and the units' data again: the config keeps ids
     return {

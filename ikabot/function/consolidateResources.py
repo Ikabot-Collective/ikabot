@@ -8,15 +8,20 @@ import datetime
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import banner
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
 from ikabot.helpers.planRoutes import executeRoutes, splitCargoBetweenFleets
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.resources import *
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asInt, requireOwnCity
-from ikabot.helpers.varios import addThousandSeparator
-from ikabot.helpers.varios import getDateTime
+from ikabot.helpers.tui import (
+    Field,
+    tui_confirm,
+    tui_form,
+    tui_message,
+    tui_multi_select,
+)
+from ikabot.helpers.varios import addThousandSeparator, getDateTime
 
 SHIP_TYPE_TRADE_SHIPS = 1
 SHIP_TYPE_FREIGHTERS = 2
@@ -174,83 +179,174 @@ async def consolidateResources(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
+    try:
+        citiesIds, all_cities = await getIdsOfCities(session)
+        if len(citiesIds) == 0:
+            return None
 
-    citiesIds, __ = await getIdsOfCities(session)
-    if len(citiesIds) == 0:
+        if len(citiesIds) == 1:
+            await tui_message(
+                "Consolidate Resources",
+                "You need at least two cities to consolidate resources.",
+                level="warning",
+            )
+            return None
+
+        destinationCity = await chooseCity(
+            session,
+            title="Consolidate Resources — Destination City",
+            allow_none=True,
+        )
+        if destinationCity is None:
+            return None
+
+        destination_id_str = str(destinationCity["id"])
+        source_choices = []
+        for cid in citiesIds:
+            if str(cid) == destination_id_str:
+                continue
+            city_data = all_cities.get(cid, {})
+            cname = city_data.get("name", str(cid))
+            tg = str(city_data.get("tradegood", ""))
+            tg_label = (
+                materials_names[int(tg)]
+                if tg.isdigit() and 0 <= int(tg) < len(materials_names)
+                else ""
+            )
+            coords = str(city_data.get("coords", "") or "").strip()
+            meta = " ".join(part for part in (tg_label, coords) if part)
+            label = f"{cname} ({meta})" if meta else cname
+            source_choices.append((str(cid), label, True))
+
+        if not source_choices:
+            await tui_message(
+                "Consolidate Resources",
+                "No source cities available other than the destination.",
+                level="warning",
+            )
+            return None
+
+        selected_sources = await tui_multi_select(
+            "Consolidate Resources — Source Cities",
+            source_choices,
+            subtitle="Select source cities to send excess resources to {}".format(
+                destinationCity["name"]
+            ),
+            require_one=True,
+            confirm_label="Continue",
+        )
+        if not selected_sources:
+            return None
+
+        selected_sources = [
+            str(cid) for cid in selected_sources if str(cid) != destination_id_str
+        ]
+        if not selected_sources:
+            await tui_message(
+                "Consolidate Resources",
+                "No source cities selected (other than the destination).",
+                level="warning",
+            )
+            return None
+
+        resource_keys = ("wood", "wine", "marble", "crystal", "sulfur")
+        form_fields = [
+            Field(
+                key=resource_keys[i],
+                label="Keep {}".format(materials_names[i]),
+                kind="int",
+                default="",
+                min_val=-1,
+                allow_empty=True,
+                help_text="Blank or -1 = keep all (ignore); 0 = send all",
+            )
+            for i in range(len(materials_names))
+        ]
+        form_fields.extend([
+            Field(
+                key="intervalInHours",
+                label="Interval (hours)",
+                kind="int",
+                default=1,
+                min_val=1,
+                required=True,
+                help_text="Run every N hours (min 1)",
+            ),
+            Field(
+                key="shipType",
+                label="Ship type",
+                kind="select",
+                default=SHIP_TYPE_TRADE_SHIPS,
+                required=True,
+                choices=[
+                    (SHIP_TYPE_TRADE_SHIPS, SHIP_TYPE_NAMES[SHIP_TYPE_TRADE_SHIPS]),
+                    (SHIP_TYPE_FREIGHTERS, SHIP_TYPE_NAMES[SHIP_TYPE_FREIGHTERS]),
+                    (SHIP_TYPE_BOTH, SHIP_TYPE_NAMES[SHIP_TYPE_BOTH]),
+                ],
+            ),
+        ])
+
+        form_vals = await tui_form(
+            "Consolidate Resources — Limits & Schedule",
+            form_fields,
+            subtitle="Destination: {}".format(destinationCity["name"]),
+            submit_label="Review Plan",
+        )
+        if form_vals is None:
+            return None
+
+        limits = [
+            -1 if form_vals[k] is None else int(form_vals[k])
+            for k in resource_keys
+        ]
+        intervalInHours = int(form_vals["intervalInHours"])
+        shipType = int(form_vals["shipType"])
+
+        summary_lines = [
+            "The process will transfer everything above these limits:",
+            "",
+        ]
+        for i, resource in enumerate(materials_names):
+            if limits[i] < 0:
+                summary_lines.append("  - Keep all {} (ignored)".format(resource))
+            elif limits[i] == 0:
+                summary_lines.append("  - Send all {}".format(resource))
+            else:
+                summary_lines.append(
+                    "  - Keep up to {} {} and send excess".format(
+                        addThousandSeparator(limits[i]), resource
+                    )
+                )
+
+        source_city_names_str = ", ".join(
+            all_cities.get(cid, {}).get("name", cid) for cid in selected_sources
+        )
+        summary_lines.extend([
+            "",
+            "From:     {}".format(source_city_names_str),
+            "To:       {}".format(destinationCity["name"]),
+            "Interval: Every {} hour(s)".format(intervalInHours),
+            "Ships:    {}".format(SHIP_TYPE_NAMES[shipType]),
+        ])
+
+        proceed = await tui_confirm(
+            "Confirm Resource Consolidation",
+            "\n".join(summary_lines),
+            default=True,
+            yes_label="Start Consolidation",
+            no_label="Cancel",
+        )
+        if not proceed:
+            return None
+    except KeyboardInterrupt:
         return None
 
-    if len(citiesIds) == 1:
-        print('You need at least two cities to consolidate resources.')
-        return None
-
-    banner()
-    print('What type of ships do you want to use? (Default: Trade ships)')
-    print('(1) Trade ships')
-    print('(2) Freighters')
-    print('(3) Both')
-    shipType = read(min=1, max=3, digit=True, empty=True)
-    if shipType == '':
-        shipType = SHIP_TYPE_TRADE_SHIPS
-
-    banner()
-    source_msg = 'Select source cities to send resources from:'
-    sourceCities, sourceCitiesDict = await ignoreCities(session, msg=source_msg)
-    
-    if sourceCities is None:
-        return None
-
-    banner()
-    print('Select destination cities to receive resources:')
-    destinationCity = await chooseCity(session)
-
-    if destinationCity is None:
-        return None
-    
-    destination_id_str = str(destinationCity['id'])
-    if destination_id_str in sourceCities:
-        sourceCities.remove(destination_id_str)
-        del sourceCitiesDict[destination_id_str]
-    if not sourceCitiesDict:
-        print('No source cities selected (other than the destination).')
-        enter()
-        return None
-
-    banner()
-    print('Define resource limits to keep:')
-    
-    limits = []
-    
-    for i, resource in enumerate(materials_names):
-        prompt = 'Enter maximum {} to keep (skip to keep everything): '.format(resource)
-        resourceLimit = read(msg=prompt, min=-1, default=-1)
-        limits.append(resourceLimit)
-    
-    banner()
-    print('Define how often to execute the process in hours (min - 1 hour):')
-    intervalInHours = read(min=1, default=1)
-
-    banner()
-    print(('The process will transfer everything above specified limits:'))
-    for i, resource in enumerate(materials_names):
-        if limits[i] == -1:
-            print(('- Keep all {}').format(resource))
-        else:
-            print(('- Keep up to {} {} and send excess').format(addThousandSeparator(limits[i]), resource))
-    
-    source_city_names_str = ', '.join([city['name'] for city in sourceCitiesDict.values()])
-    print(('\nFrom {} to {} every {} hours').format(
-        source_city_names_str, 
-        destinationCity['name'], 
-        intervalInHours,
-    ))
-    print(('Using {}').format(SHIP_TYPE_NAMES[shipType].lower()))
-
-    print("\nProceed? [Y/n]")
-    rta = read(values=["y", "Y", "n", "N", ""])
-    if rta.lower() == "n":
-        return None
-
-    enter()
-    return {"session": session, "limits": limits, "sourceCityIds": list(sourceCitiesDict.keys()), "destinationCityId": destinationCity["id"], "intervalInHours": intervalInHours, "shipType": shipType}
+    return {
+        "session": session,
+        "limits": limits,
+        "sourceCityIds": selected_sources,
+        "destinationCityId": destinationCity["id"],
+        "intervalInHours": intervalInHours,
+        "shipType": shipType,
+    }
 
