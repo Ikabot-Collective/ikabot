@@ -48,12 +48,51 @@ def _get_session_proxies(sessionData):
     return None
 
 
+def _get_session_data_sync_safe(session):
+    """Read session data synchronously without leaking unawaited coroutines."""
+    getter = getattr(session, "getSessionData", None)
+    if getter is None:
+        return {}
+    if inspect.iscoroutinefunction(getter):
+        in_running_loop = False
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            pass
+        if not in_running_loop and getattr(session, "_executor_client", None) is None:
+            try:
+                return asyncio.run(getter())
+            except Exception:
+                pass
+        from ikabot.helpers.sessionStorage import get_session_data
+
+        try:
+            return get_session_data(session)
+        except Exception:
+            return {}
+    res = getter()
+    if inspect.isawaitable(res):
+        if inspect.iscoroutine(res):
+            res.close()
+        from ikabot.helpers.sessionStorage import get_session_data
+
+        try:
+            return get_session_data(session)
+        except Exception:
+            return {}
+    return res
+
+
 def _get_session_proxy_url(sessionData):
     """Extract a single httpx proxy URL from sessionData, or None."""
     proxies = _get_session_proxies(sessionData)
     if not proxies:
         return None
-    return proxies.get("https") or proxies.get("http") or None
+    url = (proxies.get("https") or proxies.get("http") or "").strip() or None
+    if url and "://" not in url:
+        url = "http://" + url
+    return url
 
 
 async def sendToDiscord(session, msg):
@@ -83,7 +122,16 @@ def discordDataIsValid(session):
     ----------
     session : ikabot.web.session.AsyncSession
     """
-    sessionData = session.getSessionData()
+    sessionData = _get_session_data_sync_safe(session)
+    try:
+        return len(sessionData["shared"]["discord"]["webhookUrl"]) > 0
+    except (KeyError, TypeError):
+        return False
+
+
+async def discordDataIsValidAsync(session):
+    """Async counterpart to ``discordDataIsValid`` supporting ``AsyncProxySession``."""
+    sessionData = await _get_session_data_async(session)
     try:
         return len(sessionData["shared"]["discord"]["webhookUrl"]) > 0
     except (KeyError, TypeError):
@@ -108,7 +156,7 @@ async def updateDiscordData(session, event=None, stdin_fd=None, predetermined_in
     print("To create a Discord webhook:")
     print("1. Open your Discord server settings > Integrations > Webhooks")
     print("2. Click 'New Webhook', choose a channel, and copy the webhook URL\n")
-    webhook_url = read(msg="Webhook URL: ").strip()
+    webhook_url = (read(msg="Webhook URL: ") or "").strip()
     if not webhook_url:
         if event is not None:
             event.set()
@@ -213,7 +261,7 @@ def telegramDataIsValid(session):
     valid : bool
         a boolean indicating whether or not there is any Telegram data stored in the .ikabot file
     """
-    sessionData = session.getSessionData()
+    sessionData = _get_session_data_sync_safe(session)
     try:
         return (
             len(sessionData["shared"]["telegram"]["botToken"]) > 0
@@ -223,7 +271,8 @@ def telegramDataIsValid(session):
         return False
 
 
-async def _telegram_data_is_valid_async(session):
+async def telegramDataIsValidAsync(session):
+    """Async counterpart to ``telegramDataIsValid`` supporting ``AsyncProxySession``."""
     sessionData = await _get_session_data_async(session)
     try:
         return (
@@ -232,6 +281,9 @@ async def _telegram_data_is_valid_async(session):
         )
     except (KeyError, TypeError):
         return False
+
+
+_telegram_data_is_valid_async = telegramDataIsValidAsync
 
 
 async def getUserResponse(session, fullResponse=False):
@@ -330,7 +382,13 @@ async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_i
     print("1. Just talk to @botfather in Telegram, send /newbot and then choose the bot's name.")
     print("2. Obtain your new bot's token")
     print("3. Remember to keep the token secret!\n")
-    botToken = read(msg="Bot's token: ")
+    botToken = (read(msg="Bot's token: ") or "").replace(" ", "").strip()
+    if not botToken:
+        print("Invalid Telegram bot, try again.")
+        enter()
+        if event is not None:
+            event.set()
+        return False
 
     async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
         updates = (
@@ -344,7 +402,7 @@ async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_i
         if "ok" not in updates or updates["ok"] is False:
             print("Invalid Telegram bot, try again.")
             enter()
-            if event is not None and stdin_fd is not None:
+            if event is not None:
                 event.set()
             return False
 
@@ -378,18 +436,18 @@ async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_i
                 print(" " * 100, end="\r")
                 if user_id:
                     break
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, asyncio.CancelledError):
             print(
                 f"{bcolors.RED}FAILURE!{bcolors.ENDC} Did not find command {bcolors.BLUE}/ikabot {rand}{bcolors.ENDC} among received messages!\n\n{str(updates)}"
             )
             enter()
-            if event is not None and stdin_fd is not None:
+            if event is not None:
                 event.set()
             return False
 
     telegram_data = {}
     telegram_data["telegram"] = {}
-    telegram_data["telegram"]["botToken"] = botToken.replace(" ", "")
+    telegram_data["telegram"]["botToken"] = botToken
     telegram_data["telegram"]["chatId"] = str(user_id)
     await _set_session_data_async(session, telegram_data, shared=True)
 
@@ -403,6 +461,6 @@ async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_i
     )
     enter()
 
-    if event is not None and stdin_fd is not None:
+    if event is not None:
         event.set()  # give main process control before exiting
     return True

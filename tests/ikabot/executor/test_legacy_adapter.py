@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import pickle
+import signal
 import socket
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -21,10 +23,17 @@ import requests
 from ikabot.client import AsyncExecutorClient, ExecutorClient
 from ikabot.executor.context import current_task_id
 from ikabot.executor.legacy_adapter import (
+    _BOOTSTRAP_TOKEN_ENV,
+    _LEGACY_CHILDREN,
     _detach_after_event,
+    _has_real_windows_console,
+    _run_legacy_child,
     inspect_custom_module,
+    reap_legacy_children,
     run_custom_module,
+    spawn_legacy_custom_module,
 )
+from ikabot.executor.protocol import sync_read_message, sync_write_message
 from ikabot.executor.server import ExecutorServer
 from ikabot.function import (
     importExportCookie,
@@ -431,10 +440,12 @@ def test_loadCustomModule_routes_through_legacy_adapter_for_proxy_session(tmp_pa
 
     with (
         patch.object(loadCustomModule, "banner"),
+        patch.object(loadCustomModule, "enter") as mock_enter,
         patch.object(loadCustomModule, "read", return_value=3),
         patch.object(
             loadCustomModule,
-            "run_custom_module",
+            "run_custom_module_async",
+            new_callable=AsyncMock,
             return_value={"mode": "modern_task", "task_id": 42, "blocking": False},
         ) as mock_run,
     ):
@@ -445,6 +456,7 @@ def test_loadCustomModule_routes_through_legacy_adapter_for_proxy_session(tmp_pa
     assert mock_run.call_args.args[0] is proxy_session
     assert mock_run.call_args.args[1] == str(mod_file)
     assert mock_run.call_args.kwargs["name"] == "demo_mod"
+    mock_enter.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -1098,3 +1110,233 @@ def test_multi_account_concurrent_webServers_isolated(tmp_path, monkeypatch):
             await server.stop()
 
     asyncio.run(_run())
+
+
+def test_windows_detach_after_event_checks_console_mode_and_redirects_streams(monkeypatch):
+    monkeypatch.setattr("ikabot.executor.legacy_adapter.os.name", "nt")
+
+    # Case 1: GetConsoleMode returns 0 (NUL/pipe where isatty() may be True) -> FreeConsole NOT called
+    fake_k32_no_con = SimpleNamespace(
+        GetStdHandle=MagicMock(return_value=123),
+        GetConsoleMode=MagicMock(return_value=0),
+        FreeConsole=MagicMock(),
+    )
+    fake_windll_no_con = SimpleNamespace(kernel32=fake_k32_no_con)
+    monkeypatch.setattr("ikabot.executor.legacy_adapter.ctypes.windll", fake_windll_no_con, raising=False)
+    assert _has_real_windows_console() is False
+    _detach_after_event()
+    fake_k32_no_con.FreeConsole.assert_not_called()
+
+    # Case 2: Real Windows console -> redirects stdin/stdout/stderr to os.devnull AND calls FreeConsole
+    fake_k32_real = SimpleNamespace(
+        GetStdHandle=MagicMock(return_value=456),
+        GetConsoleMode=MagicMock(return_value=1),
+        FreeConsole=MagicMock(),
+    )
+    fake_windll_real = SimpleNamespace(kernel32=fake_k32_real)
+    monkeypatch.setattr("ikabot.executor.legacy_adapter.ctypes.windll", fake_windll_real, raising=False)
+
+    orig_in, orig_out, orig_err = sys.stdin, sys.stdout, sys.stderr
+    try:
+        assert _has_real_windows_console() is True
+        _detach_after_event()
+        fake_k32_real.FreeConsole.assert_called_once()
+        # Standard streams were replaced with valid os.devnull streams; printing works cleanly
+        assert sys.stdin is not orig_in
+        assert sys.stdout is not orig_out
+        assert sys.stderr is not orig_err
+        print("post-FreeConsole print must not raise [WinError 6]", flush=True)
+    finally:
+        new_in, new_out, new_err = sys.stdin, sys.stdout, sys.stderr
+        sys.stdin, sys.stdout, sys.stderr = orig_in, orig_out, orig_err
+        for st in (new_in, new_out, new_err):
+            if st not in (orig_in, orig_out, orig_err):
+                try:
+                    st.close()
+                except Exception:
+                    pass
+
+
+def test_frozen_spawn_legacy_uses_popen_legacy_child_subcommand_and_tracks_child(tmp_path, monkeypatch):
+    mod_file = tmp_path / "frozen_mod.py"
+    mod_file.write_text("def frozen_mod(s, e, fd, p): e.set()\n", encoding="utf-8")
+
+    captured = {}
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["env"] = dict(kwargs.get("env") or {})
+            self.pid = 91919
+            self.returncode = None
+            self._exited = threading.Event()
+            # Connect back to the bootstrap socket from a background thread
+            port = int(cmd[cmd.index("--bootstrap-port") + 1])
+            token = captured["env"][_BOOTSTRAP_TOKEN_ENV]
+
+            def _handshake():
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                    sync_write_message(sock, {"token": token, "pid": self.pid})
+                    with sock.makefile("rb") as rf:
+                        payload = sync_read_message(rf)
+                        captured["payload"] = payload
+                    sync_write_message(sock, {"type": "registered", "task_id": 77, "os_pid": self.pid})
+                    sync_write_message(sock, {"type": "event_set", "task_id": 77, "remaining_input": []})
+
+            threading.Thread(target=_handshake, daemon=True).start()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self._exited.wait(timeout=timeout)
+            return self.returncode
+
+    fake_session = SimpleNamespace(
+        mail="f@example.com",
+        username="FrozenHero",
+        mundo="1",
+        servidor="en",
+        word="Alpha",
+        host="s1-en.ikariam.gameforge.com",
+        _executor_client=SimpleNamespace(
+            _data_dir=str(tmp_path),
+            _host="127.0.0.1",
+            _port=54321,
+            _authkey="k" * 64,
+        ),
+    )
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    fake_proc_holder = []
+
+    def _make_popen(cmd, **kwargs):
+        p = _FakePopen(cmd, **kwargs)
+        fake_proc_holder.append(p)
+        return p
+
+    with (
+        patch("ikabot.executor.legacy_adapter.subprocess.Popen", side_effect=_make_popen),
+        patch("ikabot.executor.legacy_adapter.multiprocessing.get_context") as mock_mp,
+    ):
+        res = spawn_legacy_custom_module(fake_session, str(mod_file), event_timeout=5.0)
+
+    mock_mp.assert_not_called()
+    assert captured["cmd"][:3] == [sys.executable, "_legacy-child", "--bootstrap-port"]
+    assert res["task_id"] == 77
+    assert res["os_pid"] == 91919
+
+    # Verify spawned handle is tracked and cleanly reaped once exited
+    fake_proc = fake_proc_holder[0]
+    assert 91919 in _LEGACY_CHILDREN
+    fake_proc.returncode = 0
+    fake_proc._exited.set()
+    deadline = time.monotonic() + 2.0
+    while 91919 in _LEGACY_CHILDREN and time.monotonic() < deadline:
+        reap_legacy_children()
+        time.sleep(0.02)
+    assert 91919 not in _LEGACY_CHILDREN
+
+
+def test_legacy_sigterm_handler_performs_no_rpc_in_signal_frame(tmp_path):
+    """Verify _on_sigterm only sets a flag + raises SystemExit(0) without doing socket RPC
+    inside the signal handler, and cancellation RPC happens safely in except SystemExit after close().
+    """
+    mod_file = tmp_path / "sigterm_mod.py"
+    mod_file.write_text(
+        "def sigterm_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    event.set()\n"
+        "    raise RuntimeError('should be interrupted by sigterm')\n",
+        encoding="utf-8",
+    )
+
+    installed_handlers = {}
+    rpc_calls_during_handler = []
+    rpc_events = []
+
+    def fake_signal(sig, handler):
+        installed_handlers[sig] = handler
+
+    fake_sync_client = MagicMock()
+    fake_sync_client.register_legacy_task.return_value = {"task_id": 55}
+    fake_sync_client.proxy_session.return_value = SimpleNamespace(
+        username="SigHero",
+        account_key=("s@e.com", "SigHero", "1", "en"),
+        setStatus=MagicMock(),
+    )
+    fake_sync_client.close.side_effect = lambda: rpc_events.append("close")
+    fake_sync_client.update_legacy_task.side_effect = (
+        lambda tid, **kw: rpc_events.append(("update", tid, kw))
+    )
+
+    fake_async_client = MagicMock()
+    fake_async_client.connect = AsyncMock()
+    fake_async_client.close = AsyncMock()
+    fake_async_client.proxy_session.return_value = SimpleNamespace(setStatus=MagicMock())
+
+    # Bootstrap server socket sending launch payload
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _serve_bootstrap():
+        conn, _ = srv.accept()
+        with conn:
+            with conn.makefile("rb") as rf:
+                sync_read_message(rf)
+            sync_write_message(
+                conn,
+                {
+                    "filepath": str(mod_file),
+                    "name": "sigterm_mod",
+                    "action": "lcm_sigterm_mod",
+                    "account_key": ["s@e.com", "SigHero", "1", "en"],
+                    "word": "Alpha",
+                    "session_host": "s1-en.ikariam.gameforge.com",
+                    "executor_host": "127.0.0.1",
+                    "executor_port": 54321,
+                    "executor_authkey": "k" * 64,
+                    "data_dir": str(tmp_path),
+                    "predetermined_input": [],
+                },
+            )
+            try:
+                conn.recv(4096)
+            except Exception:
+                pass
+        srv.close()
+
+    t = threading.Thread(target=_serve_bootstrap, daemon=True)
+    t.start()
+
+    def _fake_load_module(filepath, name):
+        def _entry(session, event, stdin_fd, pred):
+            # Invoke the installed SIGTERM handler directly to verify zero RPC inside handler
+            handler = installed_handlers[signal.SIGTERM]
+            before_calls = len(rpc_events)
+            try:
+                handler(signal.SIGTERM, None)
+            except SystemExit:
+                rpc_calls_during_handler.extend(rpc_events[before_calls:])
+                raise
+
+        return name, SimpleNamespace(**{name: _entry})
+
+    with (
+        patch("ikabot.executor.legacy_adapter.signal.signal", side_effect=fake_signal),
+        patch("ikabot.executor.legacy_adapter.ExecutorClient", return_value=fake_sync_client),
+        patch("ikabot.executor.legacy_adapter.AsyncExecutorClient", return_value=fake_async_client),
+        patch("ikabot.executor.legacy_adapter._load_module_file", side_effect=_fake_load_module),
+        patch("ikabot.executor.legacy_adapter._install_legacy_async_shims"),
+        patch("ikabot.executor.legacy_adapter.setLoggedInPlayer"),
+    ):
+        rc = _run_legacy_child(port, "tok-sig")
+
+    t.join(timeout=2.0)
+    assert rc == 0
+    # Zero RPC or close calls occurred inside the signal handler itself
+    assert rpc_calls_during_handler == []
+    # Outside the signal handler (except SystemExit), client.close() ran BEFORE update_legacy_task(cancelled)
+    assert ("update", 55, {"state": "cancelled"}) in rpc_events
+    assert rpc_events.index("close") < rpc_events.index(("update", 55, {"state": "cancelled"}))

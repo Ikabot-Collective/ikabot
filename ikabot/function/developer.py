@@ -6,6 +6,7 @@ import sys
 import ikabot
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.dns import getAddress
+from ikabot.helpers.gui import enter
 
 
 @configurator
@@ -38,5 +39,5 @@ async def developer(session, event, stdin_fd, *args):
     print("\nCookies:")
     print("ikariam:", cookies.get("ikariam", "Not set"))
     print("gf-token-production:", cookies.get("gf-token-production", "Not set"))
-    input("\nPress enter to return...")
+    enter()
     return None

@@ -15,7 +15,7 @@ from ikabot.helpers.gui import *
 from ikabot.helpers.market import getGold
 from ikabot.helpers.pedirInfo import *
 from ikabot.helpers.signals import setInfoSignal
-from ikabot.helpers.taskConfig import asInt, requireOwnCity
+from ikabot.helpers.taskConfig import asBool, asInt, requireOwnCity
 from ikabot.helpers.varios import *
 
 CRYSTAL = 3  # index of crystal in the 5 resource list
@@ -346,7 +346,9 @@ class SpyTrainer:
                         ),
                     }
                 )
-            except Exception:
+            except Exception as e:
+                if type(e).__name__ == "SessionExpiredError":
+                    raise
                 results.append(
                     {
                         "name": name,
@@ -397,7 +399,9 @@ class SpyTrainer:
                             "note": "The game refused the order",
                         }
                     )
-            except Exception:
+            except Exception as e:
+                if type(e).__name__ == "SessionExpiredError":
+                    raise
                 results.append(
                     {
                         "name": order["name"],
@@ -528,11 +532,14 @@ async def prepare_trainSpies(
             for key, default in DEFAULT_SETTINGS.items()
         }
 
+    check_now = True if check_now is None else asBool(check_now, "check_now")
+
     return {
         "run_hours": run_hours,
         "cities_ids": cities_ids,
         "settings": checked_settings,
         "notification_mode": notification_mode,
+        "check_now": check_now,
     }
 
 
@@ -563,7 +570,9 @@ async def do_trainSpies(
                 ids = [str(cid) for cid in cities_ids if str(cid) in own_cities]
             if ids:
                 await trainer.run_pass(ids, own_cities)
-        except Exception:
+        except Exception as e:
+            if type(e).__name__ == "SessionExpiredError":
+                raise
             if notification_mode in (1, 2):
                 await sendToBot(session, "❌ Train spies\n{}".format(traceback.format_exc()))
         session.setStatus("Spies checked @{}".format(getDateTime()))

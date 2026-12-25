@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from urllib.parse import unquote_plus, parse_qs
 
@@ -364,7 +364,7 @@ async def do_webServer(session, port=None, local_network_ip=None):
                 # Convert the bytes data to a BytesIO object that Flask can send
                 image_io = BytesIO(image_data)
                 image_io.seek(0)
-                expires = datetime.utcnow() + timedelta(days=1)
+                expires = datetime.now(timezone.utc) + timedelta(days=1)
                 headers = dict()
                 headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
                 headers["Cache-Control"] = "public, max-age=86400"
@@ -384,7 +384,7 @@ async def do_webServer(session, port=None, local_network_ip=None):
             
             if is_image:
                 # add caching for images
-                expires = datetime.utcnow() + timedelta(days=1)
+                expires = datetime.now(timezone.utc) + timedelta(days=1)
                 headers = dict()
                 headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
                 headers["Cache-Control"] = "public, max-age=86400"
@@ -445,7 +445,7 @@ async def do_webServer(session, port=None, local_network_ip=None):
                 
                 # only images: an error page would be served from the cache as the image from then on
                 if resp.status_code == 200 and not original_content_type.startswith("text/"):
-                    expires = datetime.utcnow() + timedelta(days=1)
+                    expires = datetime.now(timezone.utc) + timedelta(days=1)
                     response.headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
                     response.headers["Cache-Control"] = "public, max-age=86400"
                     with _web_cache_lock:
@@ -525,7 +525,13 @@ async def do_webServer(session, port=None, local_network_ip=None):
                 server.server_close()
             except Exception:
                 pass
-        _save_web_cache(web_cache)
+        try:
+            await asyncio.to_thread(_save_web_cache, web_cache)
+        except BaseException:
+            try:
+                _save_web_cache(web_cache)
+            except Exception:
+                pass
 
 
 @configurator

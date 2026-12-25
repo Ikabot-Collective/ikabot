@@ -327,6 +327,109 @@ class TestConstructionAsyncHelpers(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await construction.checkhash("https://cdn.example/wood.png"), "wood")
             self.assertEqual(await construction.checkhash("https://cdn.example/wood.png"), "wood")
             self.assertEqual(mock_client.call_count, 1)
+            self.assertIs(mock_client.call_args.kwargs.get("follow_redirects"), True)
+
+    async def test_checkhash_raises_value_error_on_unmatched_hash(self):
+        construction._hash_cache.clear()
+        self.addCleanup(construction._hash_cache.clear)
+
+        async def fake_aiter_bytes(_size):
+            yield b"unknown-bytes"
+
+        fake_resp = MagicMock()
+        fake_resp.aiter_bytes = fake_aiter_bytes
+        stream_cm = AsyncMock()
+        stream_cm.__aenter__.return_value = fake_resp
+        client = MagicMock()
+        client.stream.return_value = stream_cm
+        client_cm = AsyncMock()
+        client_cm.__aenter__.return_value = client
+
+        with (
+            patch.object(construction.config, "material_img_hash", ["0", "1", "2", "3", "4"]),
+            patch.object(construction.httpx, "AsyncClient", return_value=client_cm),
+        ):
+            with self.assertRaisesRegex(ValueError, "Unknown material image hash"):
+                await construction.checkhash("https://cdn.example/unknown.png")
+
+    async def test_configurator_filters_empty_origin_lists_for_prepare(self):
+        city = {
+            "id": "100",
+            "name": "Capital",
+            "endUpgradeTime": 0,
+            "availableResources": [0, 0, 0, 0, 0],
+            "position": [
+                {"position": 0, "building": "townHall", "name": "Town Hall", "level": 1, "isBusy": False, "isMaxLevel": False, "canUpgrade": True},
+            ],
+        }
+        target = {
+            "position": 0, "building": "townHall", "name": "Town Hall",
+            "new": False, "level": 1, "upgradeTo": 2, "item": 0, "transport": None,
+        }
+        plan_result = {
+            "targets": [{"upgradeTo": 2, "requested": 2, "costs": [100, 0, 50, 0, 0], "missing": [100, 0, 50, 0, 0], "times": [60]}],
+            "steps": [{"time": 60}],
+        }
+        session = MagicMock()
+
+        # Partial empty origins: wood has provider 101, marble is empty []
+        reads = iter(["y", 1, "y"])
+        with (
+            patch.object(construction, "banner"),
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(target)])),
+            patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
+            patch.object(construction, "sendResourcesMenu", new_callable=AsyncMock, return_value=({0: [{"id": "101"}], 2: []}, True)),
+            patch.object(construction, "read", side_effect=lambda *a, **k: next(reads)),
+        ):
+            cfg = await construction.constructionList(session, None, None, [])
+
+        self.assertEqual(cfg["buildings"][0]["transport"]["origins"], {"wood": ["101"]})
+        self.assertNotIn("marble", cfg["buildings"][0]["transport"]["origins"])
+
+        # Round-trip through prepare_constructionList succeeds!
+        own = (["100", "101"], {"100": {"name": "Capital"}, "101": {"name": "WoodCity"}})
+        clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+        with (
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(construction, "getCityById", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
+        ):
+            prepared = await construction.prepare_constructionList(session, **clean_cfg)
+        self.assertEqual(prepared["buildings"][0]["transport"]["origins"], {"wood": ["101"]})
+
+        # All-empty origins: transport key must be omitted completely
+        reads2 = iter(["y", 1, "y"])
+        with (
+            patch.object(construction, "banner"),
+            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(target)])),
+            patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
+            patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
+            patch.object(construction, "sendResourcesMenu", new_callable=AsyncMock, return_value=({0: [], 2: []}, True)),
+            patch.object(construction, "read", side_effect=lambda *a, **k: next(reads2)),
+        ):
+            cfg2 = await construction.constructionList(session, None, None, [])
+        self.assertNotIn("transport", cfg2["buildings"][0])
+
+    async def test_session_expired_reraises_without_sending_bot_alert(self):
+        from ikabot.web.session import SessionExpiredError
+
+        session = MagicMock()
+        session.get = AsyncMock(side_effect=SessionExpiredError("expired"))
+        with patch.object(construction, "sendToBot", new_callable=AsyncMock) as mock_bot:
+            with self.assertRaises(SessionExpiredError):
+                await construction.sendResourcesNeeded(
+                    session, "100", [100, 0, 0, 0, 0], {0: [{"id": "101"}]}
+                )
+            with self.assertRaises(SessionExpiredError):
+                await construction.do_it(
+                    session,
+                    city_id="100",
+                    buildings=[{"position": 0, "building": "townHall", "upgradeTo": 2}],
+                )
+        mock_bot.assert_not_awaited()
 
     async def test_research_cost_factor_supports_sync_and_async_session_data(self):
         studies = {

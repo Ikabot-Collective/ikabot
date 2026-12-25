@@ -34,7 +34,7 @@ One Executor hosts any number of Ikariam accounts concurrently — across differ
 | `ikabot accounts list [--json]` | List currently attached Executor sessions and saved accounts on disk. (`ikabot sessions list` is an alias.) |
 | `ikabot accounts add --token=<gf-token> [--email=...] [--world=...] [--player=...] [--attach-all] [--json]` | Validate and persist a `gf-token-production` lobby token, list its game accounts, and optionally attach one matching account or `--attach-all` worlds at once. |
 | `ikabot accounts attach [--email=...] [--world=...] [--server=...] [--player=...] [--json]` | Attach a saved account into the running Executor without starting a task yet. |
-| `ikabot accounts detach [--email=...] [--world=...] [--server=...] [--player=...] [--stop-tasks] [--json]` | Detach an account from the Executor (optionally stopping only that account's tasks; all other accounts keep running untouched). |
+| `ikabot accounts detach --world=... --player=... [--email=...] [--server=...] [--stop-tasks] [--json]` | Detach an account from the Executor (optionally stopping only that account's tasks; all other accounts keep running untouched). |
 
 ### Example: Add a lobby token and attach all worlds
 

@@ -173,7 +173,7 @@ async def chooseCity(session, foreign=False):
     ak = _account_cache_key(session)
     (ids, cities) = await getIdsOfCities(session)
     with _cache_lock:
-        if menu_cities == "":
+        if not menu_cities:
             _menu_cities_by_account.pop(ak, None)
         cached_menu = _menu_cities_by_account.get(ak, "")
     if not cached_menu:
@@ -206,7 +206,7 @@ async def chooseCity(session, foreign=False):
         cached_menu = "\n".join(lines)
         with _cache_lock:
             _menu_cities_by_account[ak] = cached_menu
-            menu_cities = _menu_cities_by_account
+            menu_cities = cached_menu
     if foreign:
         print(" 0: foreign city")
     else:

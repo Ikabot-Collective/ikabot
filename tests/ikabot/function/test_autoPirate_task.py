@@ -168,6 +168,34 @@ class TestAutoPirateAsyncHelpers(unittest.IsolatedAsyncioTestCase):
         session.post = AsyncMock(return_value=r'{\"capturePoints\":\"1234\",\"completeCrewPoints\":56}')
         self.assertEqual(await getPirateFortressPoints(session, 101), (1234, 56))
 
+    async def test_do_it_reraises_session_expired_without_sending_bot_alert(self):
+        from ikabot.web.session import SessionExpiredError
+
+        session = MagicMock()
+        session.post = AsyncMock(side_effect=SessionExpiredError("expired"))
+        with (
+            patch.object(autoPirate_mod, "getPiracyCityById", new_callable=AsyncMock, return_value={"id": "101"}),
+            patch.object(autoPirate_mod, "sendToBot", new_callable=AsyncMock) as mock_bot,
+        ):
+            with self.assertRaises(SessionExpiredError):
+                await autoPirate_mod.do_pirate_missions.__wrapped__(
+                    session,
+                    pirateCount=1,
+                    pirateSchedule=False,
+                    pirateMissionChoice=1,
+                    pirateMissionDayChoice=None,
+                    pirateMissionNightChoice=None,
+                    dayStart=None,
+                    dayEnd=None,
+                    nightStart=None,
+                    nightEnd=None,
+                    autoConvert="n",
+                    convertPerMission=0,
+                    maxRandomWaitingTime=0,
+                    piracyCities=[{"id": "101"}],
+                )
+        mock_bot.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ load_dotenv()
 
 from ikabot import config
 from ikabot.config import *
-from ikabot.client import ExecutorClient
+from ikabot.client import AsyncExecutorClient, ExecutorClient
 from ikabot.executor.daemon import ensure_executor_running
 from ikabot.executor.protocol import session_account_key
 from ikabot.function.activateMiracle import activateMiracle
@@ -472,14 +472,123 @@ def init():
     init_storage()
 
 
+def _extract_session_cookies(session):
+    """Best-effort extraction of session cookies without direct session.s.* syntax."""
+    cookies = {}
+    http_s = getattr(session, "s", None)
+    if http_s is not None and hasattr(http_s, "cookies"):
+        cookies = _cookie_dict(http_s.cookies)
+    if not cookies:
+        try:
+            cookies = dict((session.getSessionData() or {}).get("cookies") or {})
+        except Exception:
+            cookies = {}
+    return cookies
+
+
+async def _attach_non_tty_session(session, loop, *, data_dir=None):
+    """Attach a logged-in non-TTY session to the background Executor once and return
+    ``(sync_proxy, async_client, sync_client)``.
+
+    Falls back cleanly to ``(None, None, None)`` if the Executor cannot be started
+    or the session cannot be attached.
+    """
+    async_client = None
+    sync_client = None
+    try:
+        info = await asyncio.to_thread(ensure_executor_running, data_dir=data_dir)
+        host = str(info["host"])
+        port = int(info["port"])
+        authkey = str(info["authkey"])
+
+        async_client = AsyncExecutorClient(
+            data_dir=data_dir,
+            host=host,
+            port=port,
+            authkey=authkey,
+            client_name="non-tty-menu",
+            auto_start=False,
+        )
+        await async_client.connect()
+
+        cookies = _extract_session_cookies(session)
+        attach_kwargs = {
+            "email": getattr(session, "mail", "") or "",
+            "world": f"s{session.mundo}-{session.servidor}",
+            "server": session.servidor,
+            "player": session.username,
+            "user_agent": getattr(session, "user_agent", None),
+            "locale": getattr(session, "locale", None),
+            "gf_lang": getattr(session, "gf_lang", None),
+            "timezone_id": getattr(session, "timezone_id", None),
+            "account": getattr(session, "account", None),
+            "login_servidor": getattr(session, "login_servidor", None),
+            "account_group": getattr(session, "account_group", None),
+            "word": getattr(session, "word", None),
+            "verify": False,
+        }
+        if cookies:
+            attach_kwargs["cookies"] = cookies
+
+        sess_summary = await async_client.attach_session(**attach_kwargs)
+
+        sync_client = ExecutorClient(
+            data_dir=data_dir,
+            host=host,
+            port=port,
+            authkey=authkey,
+            client_name="non-tty-menu-sync",
+            auto_start=False,
+        )
+        await asyncio.to_thread(sync_client.connect)
+
+        word = sess_summary.get("word") or getattr(session, "word", None)
+        sess_host = sess_summary.get("host") or getattr(session, "host", None)
+        proxy_info = sess_summary.get("proxy")
+
+        async_proxy = async_client.proxy_session(sess_summary, word=word, host=sess_host)
+        async_proxy._proxy_info = proxy_info
+
+        sync_proxy = sync_client.proxy_session(sess_summary, word=word, host=sess_host)
+        sync_proxy._proxy_info = proxy_info
+        sync_proxy._async_session = async_proxy
+        sync_proxy._loop = loop
+        return sync_proxy, async_client, sync_client
+    except Exception:
+        if sync_client is not None:
+            try:
+                await asyncio.to_thread(sync_client.close)
+            except Exception:
+                pass
+        if async_client is not None:
+            try:
+                await async_client.close()
+            except Exception:
+                pass
+        return None, None, None
+
+
 async def _run_non_tty_session():
     session = await AsyncSession.interactive_login()
     loop = asyncio.get_running_loop()
-    bridge = SyncSessionBridge(session, loop)
+    sync_proxy, async_client, sync_client = await _attach_non_tty_session(session, loop)
+    menu_session = (
+        sync_proxy if sync_proxy is not None else SyncSessionBridge(session, loop)
+    )
     try:
-        await asyncio.to_thread(menu, bridge)
+        await asyncio.to_thread(menu, menu_session)
     finally:
         set_active_session(None)
+        if sync_client is not None:
+            try:
+                await asyncio.to_thread(sync_client.close)
+            except Exception:
+                pass
+        if async_client is not None:
+            try:
+                await async_client.close()
+            except Exception:
+                pass
         await session.aclose()
         clear()
 

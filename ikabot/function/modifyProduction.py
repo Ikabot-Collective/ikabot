@@ -242,6 +242,18 @@ async def building_workers(session, cities_ids, building, show_results):
     return found, skipped
 
 
+async def _filter_cities_with_building(session, city_ids, building):
+    """Filter a subset of city ids down to those that actually have ``building``."""
+    kept = []
+    for city_id in city_ids:
+        city = await getCityById(session, city_id)
+        if findBuildingPosition(city, building) is not None:
+            kept.append(str(city_id))
+        else:
+            print(f"No {building} in {city['name']}, skipping.")
+    return kept
+
+
 async def require_building(session, cities_ids, building):
     """The cities listed must have the building; with null, at least one of the player's"""
     with_building = 0
@@ -332,10 +344,17 @@ async def modifyAcademyWorkers(session, event, stdin_fd, predetermined_input):
 
     if not city_ids:
         return None
+    selected = await cities_from_menu(session, city_ids)
+    if selected is not None:
+        selected = await _filter_cities_with_building(session, selected, "academy")
+        if not selected:
+            print("None of the selected cities has an academy.")
+            enter()
+            return None
     # the task sets the scientists while the menu waits and shows each city
     return {
         "session": session,
-        "cities_ids": await cities_from_menu(session, city_ids),
+        "cities_ids": selected,
         "percentage": percentageWorkers,
         "show_results": True,
     }
@@ -418,10 +437,17 @@ async def modifyTempleWorkers(session, event, stdin_fd, predetermined_input):
 
     if not city_ids:
         return None
+    selected = await cities_from_menu(session, city_ids)
+    if selected is not None:
+        selected = await _filter_cities_with_building(session, selected, "temple")
+        if not selected:
+            print("None of the selected cities has a temple.")
+            enter()
+            return None
     # the task sets the priests while the menu waits and shows each city
     return {
         "session": session,
-        "cities_ids": await cities_from_menu(session, city_ids),
+        "cities_ids": selected,
         "percentage": percentageWorkers,
         "show_results": True,
     }

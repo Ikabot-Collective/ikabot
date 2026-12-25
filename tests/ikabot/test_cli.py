@@ -959,3 +959,162 @@ def test_executor_stop_force_and_autostart_on_demand(tmp_path, monkeypatch):
         assert is_executor_running(data_dir=tmp_path) is not None
     finally:
         stop_executor(data_dir=tmp_path, force=True, timeout=3.0)
+
+
+def test_leading_common_flags_and_internal_legacy_child(tmp_path):
+    # Leading --data-dir and --json before subcommands MUST pass is_cli_invocation & dispatch cleanly
+    assert is_cli_invocation(["ikabot", "--data-dir", str(tmp_path), "executor", "status"])
+    assert is_cli_invocation(["ikabot", f"--data-dir={tmp_path}", "executor", "status"])
+    assert is_cli_invocation(["ikabot", "--json", "executor", "status"])
+    assert is_cli_invocation(["ikabot", "--data-dir", str(tmp_path), "--json", "tasks", "list"])
+    assert is_cli_invocation(["ikabot", "--json", f"--data-dir={tmp_path}", "accounts", "list"])
+
+    code, out, err = _invoke_cli(["--data-dir", str(tmp_path), "--json", "executor", "status"])
+    assert code == 0, err
+    assert json.loads(out) == {"status": "ok", "running": False}
+
+    code, out, err = _invoke_cli([f"--data-dir={tmp_path}", "executor", "status", "--json"])
+    assert code == 0, err
+    assert json.loads(out) == {"status": "ok", "running": False}
+
+    # Internal _legacy-child subcommand for frozen PyInstaller binaries
+    assert is_cli_invocation(["ikabot", "_legacy-child", "--bootstrap-port", "12345"])
+    assert not is_cli_invocation(["ikabot", "email@example.com", "_legacy-child"])
+
+    with patch("ikabot.executor.legacy_adapter._main_bootstrap", return_value=0) as mock_boot:
+        code = run_cli(["_legacy-child", "--bootstrap-port", "43210"])
+    assert code == 0
+    mock_boot.assert_called_once_with(43210)
+
+
+def test_tasks_logs_filters_email_player_task_id_and_friendly_world(tmp_path, monkeypatch):
+    @task("_test_cli_log_filter")
+    async def log_filter_task(session, marker):
+        getLogger("test.cli.filter").warning(f"log-{marker}")
+        await wait(60)
+
+    try:
+        with _running_executor(tmp_path, monkeypatch) as (server, data_dir, loop):
+            _attach_fake_account(server, loop, email="a@example.com", world="s1-en", player="Alice", word="Alpha")
+            _attach_fake_account(server, loop, email="b@example.com", world="s2-de", player="Bob", word="Beta")
+
+            c1, o1, _ = _invoke_cli(
+                [
+                    "--email=a@example.com",
+                    "--world=s1-en",
+                    "--player=Alice",
+                    "--task=_test_cli_log_filter",
+                    '--config={"marker": "alice-1"}',
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            c2, o2, _ = _invoke_cli(
+                [
+                    "--email=b@example.com",
+                    "--world=s2-de",
+                    "--player=Bob",
+                    "--task=_test_cli_log_filter",
+                    '--config={"marker": "bob-2"}',
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            assert c1 == 0 and c2 == 0
+            tid_a = json.loads(o1)["task_id"]
+            tid_b = json.loads(o2)["task_id"]
+            time.sleep(0.15)
+
+            # 1. Filter logs by --player
+            code, out, err = _invoke_cli(
+                ["tasks", "logs", "--player=Alice", "--tail", "10", "--data-dir", str(data_dir), "--json"]
+            )
+            assert code == 0, err
+            recs_a = json.loads(out)["records"]
+            assert any(r["raw_message"] == "log-alice-1" for r in recs_a)
+            assert not any(r["raw_message"] == "log-bob-2" for r in recs_a)
+
+            # 2. Filter logs by --email
+            code, out, err = _invoke_cli(
+                ["tasks", "logs", "--email=b@example.com", "--tail", "10", "--data-dir", str(data_dir), "--json"]
+            )
+            assert code == 0, err
+            recs_b = json.loads(out)["records"]
+            assert any(r["raw_message"] == "log-bob-2" for r in recs_b)
+            assert not any(r["raw_message"] == "log-alice-1" for r in recs_b)
+
+            # 3. Filter logs by --task-id
+            code, out, err = _invoke_cli(
+                ["tasks", "logs", f"--task-id={tid_a}", "--tail", "10", "--data-dir", str(data_dir), "--json"]
+            )
+            assert code == 0, err
+            recs_tid = json.loads(out)["records"]
+            assert recs_tid and all(r["task_id"] == tid_a for r in recs_tid)
+            assert any(r["raw_message"] == "log-alice-1" for r in recs_tid)
+
+            # 4. Friendly world name filtering in `tasks list` and `tasks stop --all --world=Alpha`
+            code, out, err = _invoke_cli(
+                ["tasks", "list", "--world=Alpha", "--data-dir", str(data_dir), "--json"]
+            )
+            assert code == 0, err
+            assert [t["task_id"] for t in json.loads(out)["tasks"]] == [tid_a]
+
+            code, out, err = _invoke_cli(
+                ["tasks", "stop", "--all", "--world=Alpha", "--data-dir", str(data_dir), "--json"]
+            )
+            assert code == 0, err
+            assert json.loads(out)["stopped"] == [tid_a]
+
+            # Bob's task on Beta is still running
+            code, out, err = _invoke_cli(
+                ["tasks", "list", "--world=Beta", "--data-dir", str(data_dir), "--json"]
+            )
+            assert code == 0, err
+            assert [t["task_id"] for t in json.loads(out)["tasks"]] == [tid_b]
+
+            # 5. Live --follow with --player filter only emits matching player records
+            from ikabot.executor.context import current_account_key, current_player
+
+            def _emit_filtered_and_stop():
+                time.sleep(0.2)
+                t_p = current_player.set("Bob")
+                t_ak = current_account_key.set(("b@example.com", "Bob", "2", "de"))
+                try:
+                    getLogger("test.cli.follow.filt").warning("follow-bob-skip")
+                finally:
+                    current_account_key.reset(t_ak)
+                    current_player.reset(t_p)
+
+                t_p = current_player.set("Alice")
+                t_ak = current_account_key.set(("a@example.com", "Alice", "1", "en"))
+                try:
+                    getLogger("test.cli.follow.filt").warning("follow-alice-keep")
+                finally:
+                    current_account_key.reset(t_ak)
+                    current_player.reset(t_p)
+
+                time.sleep(0.15)
+                loop.call_soon_threadsafe(server.request_shutdown)
+
+            bg = threading.Thread(target=_emit_filtered_and_stop, daemon=True)
+            bg.start()
+            code, out, err = _invoke_cli(
+                [
+                    "tasks",
+                    "logs",
+                    "--tail",
+                    "0",
+                    "--follow",
+                    "--player=Alice",
+                    "--json",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            bg.join(timeout=3.0)
+            assert code == 0, err
+            live_recs = [json.loads(line) for line in out.splitlines() if line.strip()]
+            assert any(r["raw_message"] == "follow-alice-keep" for r in live_recs)
+            assert not any(r["raw_message"] == "follow-bob-skip" for r in live_recs)
+    finally:
+        _TASK_REGISTRY.pop("_test_cli_log_filter", None)

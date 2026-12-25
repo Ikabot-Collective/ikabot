@@ -143,6 +143,17 @@ class TestDumpWorldAsyncDetails(unittest.IsolatedAsyncioTestCase):
         mock_sleep.assert_awaited_once_with(0.5)
         session.setStatus.assert_called_once()
 
+    def test_filter_on_condition_uses_ast_constant_for_python_314(self):
+        island = {"wood_lvl": 12, "luxury_lvl": 8, "players": 5, "x": 50, "y": 50}
+        self.assertTrue(dumpWorldMod.filter_on_condition(island, "wood_lvl > 10 and luxury_lvl < 10 and players == 5"))
+        self.assertFalse(dumpWorldMod.filter_on_condition(island, "wood_lvl > 20"))
+        self.assertFalse(dumpWorldMod.filter_on_condition(island, "luxury_lvl < 5"))
+        self.assertFalse(dumpWorldMod.filter_on_condition(island, "players == 3"))
+        # Verify source has no Python-3.14-removed ast.Num references
+        src = inspect.getsource(dumpWorldMod.filter_on_condition)
+        self.assertNotIn("ast.Num", src)
+        self.assertIn("ast.Constant", src)
+
 
 if __name__ == "__main__":
     unittest.main()

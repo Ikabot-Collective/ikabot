@@ -15,6 +15,11 @@ from typing import Any, Dict, Optional, Set
 import uuid
 
 from ikabot import config
+from ikabot.executor.context import (
+    current_account_key,
+    current_player,
+    current_task_manager,
+)
 from ikabot.executor.protocol import (
     ERR_BAD_REQUEST,
     ERR_INTERNAL,
@@ -34,6 +39,7 @@ from ikabot.executor.protocol import (
     make_ok_response,
     normalize_account_key,
     remove_executor_info,
+    session_account_key,
     write_executor_info,
 )
 from ikabot.executor.sessions import SessionManager
@@ -44,6 +50,11 @@ from ikabot.web.session import SessionExpiredError
 logger = getLogger(__name__)
 
 _TRADEGOODS = ("wood", "wine", "marble", "crystal", "sulfur")
+
+
+def _current_log_level_name() -> str:
+    """Return the Executor root logger's current effective level name (e.g. 'INFO')."""
+    return str(logging.getLevelName(logging.getLogger().getEffectiveLevel()))
 
 
 @dataclass
@@ -94,6 +105,7 @@ class ExecutorServer:
         self.event_bus = EventBus()
         self.task_manager = TaskManager(self.event_bus, reaper_interval=reaper_interval)
         self.session_manager = SessionManager(self.task_manager, self.event_bus)
+        self.task_manager.set_word_lookup(self.session_manager.get_word_for_account)
 
         self._log_handler = ExecutorLogHandler(
             max_records=log_buffer_size,
@@ -181,21 +193,31 @@ class ExecutorServer:
         self.event_bus.emit("executor_stopping", {"executor_pid": os.getpid()})
         await asyncio.sleep(0.05)
 
-        if self._server is not None:
-            self._server.close()
-            try:
-                await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
-            except Exception:
-                pass
-            self._server = None
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
 
         await self.task_manager.stop_all(timeout=timeout)
         await self.session_manager.aclose_all()
 
-        # Close all client connections
+        # Close all client connections BEFORE awaiting server.wait_closed()
+        # (Python 3.12+ wait_closed() blocks until active client transports close).
         for conn in list(self._clients.values()):
             await self._cleanup_connection(conn)
         self._clients.clear()
+
+        if server is not None:
+            close_clients = getattr(server, "close_clients", None)
+            if callable(close_clients):
+                try:
+                    close_clients()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+            except Exception:
+                pass
 
         if self._log_handler_installed:
             try:
@@ -315,7 +337,7 @@ class ExecutorServer:
                         continue
                     # One-shot request carrying valid authkey: execute inline and continue (client closes after reading)
                     resp = await self._execute_rpc(conn, action, params, req_id)
-                    await conn.send(resp)
+                    await self._send_reply_and_post_hooks(conn, action, params, resp)
                     continue
 
                 # Authenticated persistent connection
@@ -353,6 +375,17 @@ class ExecutorServer:
             self._clients.pop(conn.conn_id, None)
             await self._cleanup_connection(conn)
 
+    async def _send_reply_and_post_hooks(
+        self,
+        conn: _ClientConnection,
+        action: str,
+        params: Dict[str, Any],
+        resp: Dict[str, Any],
+    ) -> None:
+        await conn.send(resp)
+        if action == "shutdown" and resp.get("status") == "ok":
+            self.request_shutdown(bool(params.get("force", False)))
+
     async def _dispatch_and_reply(
         self,
         conn: _ClientConnection,
@@ -361,7 +394,7 @@ class ExecutorServer:
         req_id: Any,
     ) -> None:
         resp = await self._execute_rpc(conn, action, params, req_id)
-        await conn.send(resp)
+        await self._send_reply_and_post_hooks(conn, action, params, resp)
 
     async def _execute_rpc(
         self,
@@ -409,13 +442,13 @@ class ExecutorServer:
                 "task_count": self.task_manager.count_running(),
                 "session_count": len(self.session_manager.active_sessions()),
                 "client_count": len(self._clients),
+                "log_level": _current_log_level_name(),
             }
 
         if action == "shutdown":
             force = bool(params.get("force", False))
-            # Schedule shutdown just after the response is flushed
-            loop = asyncio.get_running_loop()
-            loop.call_soon(self.request_shutdown, force)
+            # request_shutdown(force) is triggered in _send_reply_and_post_hooks
+            # only AFTER conn.send(resp) finishes draining the shutdown ACK.
             return {"stopping": True, "executor_pid": os.getpid(), "force": force}
 
         # --- Multi-Account & Sessions ---
@@ -456,6 +489,7 @@ class ExecutorServer:
                 account_group=params.get("account_group"),
                 word=params.get("word"),
                 verify=bool(params.get("verify", False)),
+                force_refresh=bool(params.get("force_refresh", False)),
             )
 
         if action == "detach_session":
@@ -623,6 +657,7 @@ class ExecutorServer:
                 "records": records,
                 "tail": tail_text,
                 "log_file": config.LOGS_DIRECTORY_FILE,
+                "log_level": _current_log_level_name(),
             }
 
         if action == "subscribe":
@@ -657,7 +692,8 @@ class ExecutorServer:
         ak = params.get("account_key")
         if ak is None:
             raise ValueError("'account_key' is required.")
-        sess = self.session_manager.get_session(ak)
+        norm_ak = normalize_account_key(ak)
+        sess = self.session_manager.get_session(norm_ak)
         method = str(params.get("method") or "GET").upper()
         url = str(params.get("url") or "")
         q_params = params.get("params") or {}
@@ -673,42 +709,50 @@ class ExecutorServer:
         if has_allow_redirects:
             extra_kwargs["allow_redirects"] = allow_redirects
 
-        if raw:
-            resp = sess.raw_request(
-                method,
-                url,
-                params=q_params if q_params else None,
-                payload=payload if payload else None,
-                allow_redirects=allow_redirects,
-                noIndex=no_index,
-                noQuery=no_query,
-            )
-        elif method == "GET":
-            resp = sess.get(
-                url=url,
-                params=q_params,
-                ignoreExpire=ignore_expire,
-                noIndex=no_index,
-                fullResponse=True,
-                noQuery=no_query,
-                **extra_kwargs,
-            )
-        elif method == "POST":
-            resp = sess.post(
-                url=url,
-                payloadPost=payload,
-                params=q_params,
-                ignoreExpire=ignore_expire,
-                noIndex=no_index,
-                fullResponse=True,
-                noQuery=no_query,
-                **extra_kwargs,
-            )
-        else:
-            raise ValueError(f"Unsupported HTTP method: {method!r}")
+        tok_player = current_player.set(getattr(sess, "username", None))
+        tok_ak = current_account_key.set(norm_ak)
+        tok_tm = current_task_manager.set(self.task_manager)
+        try:
+            if raw:
+                resp = sess.raw_request(
+                    method,
+                    url,
+                    params=q_params if q_params else None,
+                    payload=payload if payload else None,
+                    allow_redirects=allow_redirects,
+                    noIndex=no_index,
+                    noQuery=no_query,
+                )
+            elif method == "GET":
+                resp = sess.get(
+                    url=url,
+                    params=q_params,
+                    ignoreExpire=ignore_expire,
+                    noIndex=no_index,
+                    fullResponse=True,
+                    noQuery=no_query,
+                    **extra_kwargs,
+                )
+            elif method == "POST":
+                resp = sess.post(
+                    url=url,
+                    payloadPost=payload,
+                    params=q_params,
+                    ignoreExpire=ignore_expire,
+                    noIndex=no_index,
+                    fullResponse=True,
+                    noQuery=no_query,
+                    **extra_kwargs,
+                )
+            else:
+                raise ValueError(f"Unsupported HTTP method: {method!r}")
 
-        if inspect.isawaitable(resp):
-            resp = await resp
+            if inspect.isawaitable(resp):
+                resp = await resp
+        finally:
+            current_task_manager.reset(tok_tm)
+            current_account_key.reset(tok_ak)
+            current_player.reset(tok_player)
         headers_dict = dict(getattr(resp, "headers", {}) or {})
         content_type = str(headers_dict.get("Content-Type") or headers_dict.get("content-type") or "").lower()
         include_b64 = (
@@ -740,9 +784,18 @@ class ExecutorServer:
         from ikabot.helpers import pedirInfo
         from ikabot.helpers.varios import decodeUnicodeEscape
 
-        pedirInfo.clear_city_cache(sess)
-        res = pedirInfo.getIdsOfCities(sess)
-        ids, cities = await res if inspect.isawaitable(res) else res
+        ak = session_account_key(sess)
+        tok_player = current_player.set(getattr(sess, "username", None))
+        tok_ak = current_account_key.set(ak)
+        tok_tm = current_task_manager.set(self.task_manager)
+        try:
+            pedirInfo.clear_city_cache(sess)
+            res = pedirInfo.getIdsOfCities(sess)
+            ids, cities = await res if inspect.isawaitable(res) else res
+        finally:
+            current_task_manager.reset(tok_tm)
+            current_account_key.reset(tok_ak)
+            current_player.reset(tok_player)
         city_list = [
             {
                 "id": city_id,
@@ -756,12 +809,7 @@ class ExecutorServer:
             "email": getattr(sess, "mail", "") or "",
             "world": f"s{sess.mundo}-{sess.servidor}",
             "username": getattr(sess, "username", ""),
-            "account_key": list(normalize_account_key((
-                getattr(sess, "mail", "") or "",
-                getattr(sess, "username", "") or "",
-                str(getattr(sess, "mundo", "")),
-                getattr(sess, "servidor", "") or "",
-            ))),
+            "account_key": list(ak),
             "cities": city_list,
         }
 

@@ -50,6 +50,7 @@ from ikabot.executor.protocol import (
     session_account_key,
     sync_read_message,
     sync_write_message,
+    track_child_process,
 )
 from ikabot.helpers.decorators import _TASK_REGISTRY
 from ikabot.helpers.logging import getLogger, setLoggedInPlayer
@@ -57,6 +58,62 @@ from ikabot.helpers.logging import getLogger, setLoggedInPlayer
 logger = getLogger(__name__)
 
 _BOOTSTRAP_TOKEN_ENV = "IKABOT_LEGACY_BOOTSTRAP_TOKEN"
+
+_LEGACY_CHILDREN_LOCK = threading.Lock()
+_LEGACY_CHILDREN: Dict[int, subprocess.Popen] = {}
+
+
+def _track_legacy_child(proc: subprocess.Popen) -> None:
+    """Track a spawned legacy custom-module ``Popen`` handle and reap it in the
+    background as soon as it exits so POSIX never accumulates ``<defunct>`` zombies.
+    """
+    track_child_process(proc)
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+
+    with _LEGACY_CHILDREN_LOCK:
+        _LEGACY_CHILDREN[proc.pid] = proc
+
+    def _wait_and_reap(p: subprocess.Popen) -> None:
+        try:
+            p.wait()
+        except Exception:
+            pass
+        finally:
+            with _LEGACY_CHILDREN_LOCK:
+                if _LEGACY_CHILDREN.get(p.pid) is p:
+                    _LEGACY_CHILDREN.pop(p.pid, None)
+
+    reaper = threading.Thread(
+        target=_wait_and_reap,
+        args=(proc,),
+        name=f"ikabot-legacy-reap-{proc.pid}",
+        daemon=True,
+    )
+    reaper.start()
+
+
+def reap_legacy_children() -> List[int]:
+    """Poll all tracked legacy child processes and return PIDs that have exited."""
+    reaped: List[int] = []
+    with _LEGACY_CHILDREN_LOCK:
+        items = list(_LEGACY_CHILDREN.items())
+    for pid, proc in items:
+        try:
+            if proc.poll() is not None:
+                with _LEGACY_CHILDREN_LOCK:
+                    if _LEGACY_CHILDREN.get(pid) is proc:
+                        _LEGACY_CHILDREN.pop(pid, None)
+                reaped.append(pid)
+        except Exception:
+            with _LEGACY_CHILDREN_LOCK:
+                if _LEGACY_CHILDREN.get(pid) is proc:
+                    _LEGACY_CHILDREN.pop(pid, None)
+            reaped.append(pid)
+    return reaped
 
 # Phase 3 hook: guards sync wrappers around async I/O helpers inside the
 # isolated legacy subprocess so nested async helper calls do not recurse.
@@ -361,24 +418,24 @@ def spawn_legacy_custom_module(
     srv_sock.listen(1)
     bootstrap_port = srv_sock.getsockname()[1]
 
-    mp_proc = None
-    sub_proc = None
+    sub_proc: Optional[subprocess.Popen] = None
     try:
+        env = os.environ.copy()
+        env[_BOOTSTRAP_TOKEN_ENV] = token
+        if data_dir is not None:
+            env[IKABOT_EXECUTOR_DIR_ENV] = data_dir
+
         if getattr(sys, "frozen", False):
-            ctx = multiprocessing.get_context("spawn")
-            mp_proc = ctx.Process(
-                target=_legacy_mp_entry,
-                args=(bootstrap_port, token),
-                name=f"ikabot-legacy-{mod_name}",
-            )
-            mp_proc.start()
-            child_pid = mp_proc.pid
-            child_alive = mp_proc.is_alive
+            # Spawn the frozen binary via our internal CLI entrypoint so the
+            # child inherits real terminal stdin/stdout (unlike multiprocessing
+            # 'spawn', which unconditionally replaces sys.stdin with os.devnull).
+            cmd = [
+                sys.executable,
+                "_legacy-child",
+                "--bootstrap-port",
+                str(bootstrap_port),
+            ]
         else:
-            env = os.environ.copy()
-            env[_BOOTSTRAP_TOKEN_ENV] = token
-            if data_dir is not None:
-                env[IKABOT_EXECUTOR_DIR_ENV] = data_dir
             pkg_root = os.path.dirname(
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             )
@@ -394,14 +451,15 @@ def spawn_legacy_custom_module(
                 "--bootstrap-port",
                 str(bootstrap_port),
             ]
-            popen_kwargs: Dict[str, Any] = {"env": env}
-            if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(
-                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-                )
-            sub_proc = subprocess.Popen(cmd, **popen_kwargs)
-            child_pid = sub_proc.pid
-            child_alive = lambda: sub_proc.poll() is None
+
+        popen_kwargs: Dict[str, Any] = {"env": env}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        sub_proc = subprocess.Popen(cmd, **popen_kwargs)
+        child_pid = sub_proc.pid
+        child_alive = lambda: sub_proc.poll() is None
 
         # Wait for subprocess to connect to the one-shot bootstrap socket
         srv_sock.settimeout(0.1)
@@ -413,7 +471,7 @@ def spawn_legacy_custom_module(
                 break
             except socket.timeout:
                 if not child_alive():
-                    rc = sub_proc.returncode if sub_proc is not None else (mp_proc.exitcode if mp_proc else None)
+                    rc = sub_proc.returncode
                     raise RuntimeError(
                         f"Legacy custom module subprocess exited prematurely (code={rc})."
                     )
@@ -486,13 +544,8 @@ def spawn_legacy_custom_module(
             srv_sock.close()
         except Exception:
             pass
-        if mp_proc is not None:
-            # Detach from multiprocessing's atexit joiner so parent exit never
-            # waits for or kills the background legacy custom module.
-            try:
-                multiprocessing.process._children.discard(mp_proc)
-            except Exception:
-                pass
+        if sub_proc is not None:
+            _track_legacy_child(sub_proc)
 
 
 def run_custom_module(
@@ -716,6 +769,29 @@ def _get_child_stdin_fd() -> int:
     return os.open(os.devnull, os.O_RDONLY)
 
 
+def _has_real_windows_console() -> bool:
+    """Return True iff the process has a real attached Windows console handle.
+
+    On Windows ``open(os.devnull).isatty()`` returns ``True`` because ``NUL`` is
+    a character device; ``GetConsoleMode`` distinguishes real consoles from NUL
+    and pipes.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        mode = ctypes.c_uint32(0)
+        # STD_INPUT_HANDLE = -10, STD_OUTPUT_HANDLE = -11
+        for std_id in (-10, -11):
+            handle = kernel32.GetStdHandle(std_id)
+            if handle and handle not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+                if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def _detach_after_event() -> None:
     """Detach the legacy subprocess from the client's controlling terminal once
     interactive configuration finishes (``event.set()``).
@@ -737,14 +813,22 @@ def _detach_after_event() -> None:
             except Exception:
                 pass
     else:
-        # Detach from parent console only when attached to an interactive TTY
+        # Detach from parent console only when attached to a real Windows console,
+        # and redirect standard streams to os.devnull so subsequent print()/tracebacks
+        # never raise OSError [WinError 6] after FreeConsole().
         try:
-            if (
-                sys.stdin is not None
-                and sys.stdin.isatty()
-                and sys.stdout is not None
-                and sys.stdout.isatty()
-            ):
+            if _has_real_windows_console():
+                for stream_name, mode in (("stdin", "r"), ("stdout", "w"), ("stderr", "w")):
+                    try:
+                        old_stream = getattr(sys, stream_name, None)
+                        if mode == "w" and old_stream is not None and hasattr(old_stream, "flush"):
+                            try:
+                                old_stream.flush()
+                            except Exception:
+                                pass
+                        setattr(sys, stream_name, open(os.devnull, mode, encoding="utf-8", errors="replace"))
+                    except Exception:
+                        pass
                 ctypes.windll.kernel32.FreeConsole()
         except Exception:
             pass
@@ -758,6 +842,7 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
     task_id: Optional[int] = None
     cancelled_by_signal = False
     event_sent = False
+    ctx_tokens: List[Tuple[Any, Any]] = []
 
     def _send_notify(msg: Dict[str, Any]) -> None:
         nonlocal notify_sock
@@ -836,22 +921,21 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
         async_proxy.setStatus = proxy_session.setStatus
         proxy_session._async_proxy = async_proxy
 
-        current_task_id.set(task_id)
-        current_player.set(proxy_session.username)
-        current_account_key.set(proxy_session.account_key)
-        current_task_manager.set(_LegacyTaskManagerProxy(client, task_id))
+        ctx_tokens.append((current_task_id, current_task_id.set(task_id)))
+        ctx_tokens.append((current_player, current_player.set(proxy_session.username)))
+        ctx_tokens.append((current_account_key, current_account_key.set(proxy_session.account_key)))
+        ctx_tokens.append(
+            (current_task_manager, current_task_manager.set(_LegacyTaskManagerProxy(client, task_id)))
+        )
         setLoggedInPlayer(proxy_session.username)
 
         config.predetermined_input = list(payload.get("predetermined_input") or [])
 
         def _on_sigterm(_signum, _frame):
             nonlocal cancelled_by_signal
+            # Never perform socket RPC inside a signal handler (non-reentrant);
+            # set the cancel flag and let except SystemExit / finally clean up.
             cancelled_by_signal = True
-            if client is not None and task_id is not None:
-                try:
-                    client.update_legacy_task(task_id, state="cancelled")
-                except Exception:
-                    pass
             raise SystemExit(0)
 
         try:
@@ -894,15 +978,20 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
                 }
             )
             _close_notify()
-        if client is not None and task_id is not None and not cancelled_by_signal:
-            code = exc.code if isinstance(exc.code, int) else 0
+        if client is not None and task_id is not None:
             try:
-                if code == 0:
-                    client.update_legacy_task(task_id, state="finished")
+                if cancelled_by_signal:
+                    # Drop any socket interrupted mid-frame by SIGTERM and reconnect cleanly
+                    client.close()
+                    client.update_legacy_task(task_id, state="cancelled")
                 else:
-                    client.update_legacy_task(
-                        task_id, state="failed", error=f"Exited with code {exc.code}"
-                    )
+                    code = exc.code if isinstance(exc.code, int) else 0
+                    if code == 0:
+                        client.update_legacy_task(task_id, state="finished")
+                    else:
+                        client.update_legacy_task(
+                            task_id, state="failed", error=f"Exited with code {exc.code}"
+                        )
             except Exception:
                 pass
         return exc.code if isinstance(exc.code, int) else 0
@@ -934,6 +1023,11 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
                 pass
         return 1
     finally:
+        for var, tok in reversed(ctx_tokens):
+            try:
+                var.reset(tok)
+            except Exception:
+                pass
         _close_notify()
         if async_client is not None and legacy_loop is not None and not legacy_loop.is_closed():
             try:
@@ -957,6 +1051,14 @@ def _legacy_mp_entry(bootstrap_port: int, token: str) -> None:
     raise SystemExit(_run_legacy_child(bootstrap_port, token))
 
 
+def _main_bootstrap(bootstrap_port: int) -> int:
+    """Internal entrypoint for ``ikabot _legacy-child --bootstrap-port <port>``."""
+    token = os.environ.pop(_BOOTSTRAP_TOKEN_ENV, "")
+    if not token:
+        return 2
+    return _run_legacy_child(int(bootstrap_port), token)
+
+
 def _main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ikabot-legacy-adapter",
@@ -964,10 +1066,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--bootstrap-port", type=int, required=True)
     args = parser.parse_args(argv)
-    token = os.environ.pop(_BOOTSTRAP_TOKEN_ENV, "")
-    if not token:
-        return 2
-    return _run_legacy_child(args.bootstrap_port, token)
+    return _main_bootstrap(args.bootstrap_port)
 
 
 if __name__ == "__main__":

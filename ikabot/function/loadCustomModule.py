@@ -1,16 +1,16 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 import asyncio
+import importlib.util
 import inspect
 import os
 import sys
 import traceback
-from importlib.machinery import SourceFileLoader
 
 import httpx
 
 from ikabot.config import *
-from ikabot.executor.legacy_adapter import run_custom_module, run_custom_module_async
+from ikabot.executor.legacy_adapter import run_custom_module_async
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.gui import *
 from ikabot.helpers.pedirInfo import enter, read
@@ -134,24 +134,13 @@ async def loadCustomModule(session, event, stdin_fd, predetermined_input):
 
                 client = getattr(session, '_executor_client', None)
                 if client is not None and hasattr(client, 'start_task'):
-                    if inspect.iscoroutinefunction(client.start_task):
-                        result = await run_custom_module_async(
-                            session,
-                            path,
-                            name=name,
-                            stdin_fd=stdin_fd,
-                            predetermined_input=predetermined_input,
-                        )
-                    else:
-                        result = run_custom_module(
-                            session,
-                            path,
-                            name=name,
-                            stdin_fd=stdin_fd,
-                            predetermined_input=predetermined_input,
-                        )
-                        if inspect.isawaitable(result):
-                            result = await result
+                    result = await run_custom_module_async(
+                        session,
+                        path,
+                        name=name,
+                        stdin_fd=stdin_fd,
+                        predetermined_input=predetermined_input,
+                    )
                     tid = result.get('task_id')
                     if result.get('blocking') and tid is not None:
                         try:
@@ -163,7 +152,7 @@ async def loadCustomModule(session, event, stdin_fd, predetermined_input):
                                 if task_info.get('state') != 'running':
                                     break
                                 await asyncio.sleep(0.2)
-                        except KeyboardInterrupt:
+                        except (KeyboardInterrupt, asyncio.CancelledError):
                             try:
                                 stop_res = client.stop_task(task_id=tid)
                                 if inspect.isawaitable(stop_res):
@@ -172,6 +161,7 @@ async def loadCustomModule(session, event, stdin_fd, predetermined_input):
                                 pass
                     elif tid is not None:
                         print(f"Started custom module '{name}' (task_id={tid}).")
+                        enter()
                     return None
 
                 # Standalone fallback (outside Executor): rewrite our entry in
@@ -182,8 +172,12 @@ async def loadCustomModule(session, event, stdin_fd, predetermined_input):
                 except Exception:
                     pass
 
-                # Dynamic module loading
-                module = SourceFileLoader(name, path).load_module()
+                # Dynamic module loading (Python 3.12+ compatible)
+                spec = importlib.util.spec_from_file_location(name, path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Could not load custom module from {path}")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
 
                 # Execute the function (must match filename)
                 res = getattr(module, name)(session, event, stdin_fd, predetermined_input)

@@ -714,6 +714,8 @@ async def sendResourcesNeeded(session, destination_city_id, city_origins, missin
     except asyncio.CancelledError:
         raise
     except Exception as e:
+        if type(e).__name__ == "SessionExpiredError":
+            raise
         msg = "Error in:\n{}\nCause:\n{}".format(info, traceback.format_exc())
         await sendToBot(session, msg)
         # no s.logout() because this is a child task
@@ -842,9 +844,11 @@ async def checkhash(url):
     if url in _hash_cache:
         return _hash_cache[url]
     m = hashlib.md5()
+    material = None
     async with httpx.AsyncClient(
         verify=config.do_ssl_verify,
         timeout=httpx.Timeout(60.0, connect=30.0),
+        follow_redirects=True,
     ) as client:
         async with client.stream("GET", url) as r:
             async for data in r.aiter_bytes(8192):
@@ -862,6 +866,10 @@ async def checkhash(url):
                     material = "sulfur"
                 else:
                     continue
+    if material is None:
+        raise ValueError(
+            "Unknown material image hash {} for URL {!r}".format(m.hexdigest(), url)
+        )
     _hash_cache[url] = material
     return material
 
@@ -1558,6 +1566,8 @@ async def do_it(session, city_id=None, buildings=None, transport=None, expand=Tr
     except asyncio.CancelledError:
         raise
     except Exception as e:
+        if type(e).__name__ == "SessionExpiredError":
+            raise
         msg = "Error in:\n{}\nCause:\n{}".format(info, traceback.format_exc())
         await sendToBot(session, msg)
     finally:
@@ -1788,14 +1798,17 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
                     expand_overall = False
 
                 if origins:
-                    target["transport"] = {
-                        "origins": {
-                            RESOURCE_KEYS[int(resource)]: [str(origin["id"]) for origin in cities]
-                            for resource, cities in origins.items()
-                        },
-                        "useFreighters": useFreighters,
-                        "useRounding": useRounding,
+                    non_empty = {
+                        RESOURCE_KEYS[int(resource)]: [str(origin["id"]) for origin in cities]
+                        for resource, cities in origins.items()
+                        if cities
                     }
+                    if non_empty:
+                        target["transport"] = {
+                            "origins": non_empty,
+                            "useFreighters": useFreighters,
+                            "useRounding": useRounding,
+                        }
         else:
             _printUpgradeSummary(target, final_level, resourcesNeeded, summary["times"])
 

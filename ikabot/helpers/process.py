@@ -54,10 +54,16 @@ def updateProcessList(session, programprocesslist=None):
         programprocesslist = []
 
     client = getattr(session, "_executor_client", None)
-    if client is not None and hasattr(client, "list_tasks") and not inspect.iscoroutinefunction(client.list_tasks):
-        ak = getattr(session, "account_key", None)
-        res = client.list_tasks(account_key=ak, include_finished=False)
-        return list(res.get("tasks", []))
+    if client is not None and hasattr(client, "list_tasks"):
+        if not inspect.iscoroutinefunction(client.list_tasks):
+            ak = getattr(session, "account_key", None)
+            res = client.list_tasks(account_key=ak, include_finished=False)
+            if inspect.isawaitable(res):
+                if inspect.iscoroutine(res):
+                    res.close()
+                return []
+            return list(res.get("tasks", []))
+        return []
 
     tm = current_task_manager.get() or getattr(session, "_task_manager", None)
     if tm is not None:
@@ -69,8 +75,29 @@ def updateProcessList(session, programprocesslist=None):
         )
         return tm.list_tasks(account_key=ak, include_finished=False)
 
+    if inspect.iscoroutinefunction(
+        getattr(session, "getSessionData", None)
+    ) or inspect.iscoroutinefunction(getattr(session, "setSessionData", None)):
+        return []
+
     with session_data_lock():
         return _updateProcessList(session, programprocesslist)
+
+
+async def updateProcessListAsync(session, programprocesslist=None):
+    """Async counterpart to ``updateProcessList`` supporting ``AsyncProxySession``."""
+    if programprocesslist is None:
+        programprocesslist = []
+
+    client = getattr(session, "_executor_client", None)
+    if client is not None and hasattr(client, "list_tasks"):
+        ak = getattr(session, "account_key", None)
+        res = client.list_tasks(account_key=ak, include_finished=False)
+        if inspect.isawaitable(res):
+            res = await res
+        return list(res.get("tasks", []))
+
+    return updateProcessList(session, programprocesslist)
 
 
 def _updateProcessList(session, programprocesslist=[]):

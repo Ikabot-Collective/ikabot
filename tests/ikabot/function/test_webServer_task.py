@@ -110,6 +110,67 @@ class TestWebServerTask(unittest.IsolatedAsyncioTestCase):
         self.assertIn("already in use", await self.run_task(port=str(self.port)))
         self.assertIn("already in use", mock_send.call_args.args[1])
 
+    async def test_no_utcnow_deprecation_and_offloads_cache_save_to_thread(self, _mock_send):
+        import asyncio
+        import threading
+        import urllib.request
+        import warnings
+        from ikabot.function import webServer as ws_mod
+
+        # Find a free ephemeral port
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+        sock.close()
+
+        main_tid = threading.get_ident()
+        save_tids = []
+
+        def fake_save_cache(cache):
+            save_tids.append(threading.get_ident())
+
+        session = MagicMock()
+        session.mail = "test@example.com"
+        session.username = "Tester"
+        session.mundo = "1"
+        session.servidor = "en"
+        session.get = AsyncMock(return_value="<html>ok</html>")
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            patch.object(ws_mod, "_load_web_cache", return_value={}),
+            patch.object(ws_mod, "_save_web_cache", side_effect=fake_save_cache),
+        ):
+            warnings.simplefilter("always", DeprecationWarning)
+            task = asyncio.create_task(
+                do_webServer.__wrapped__(session, port=str(free_port), local_network_ip=None)
+            )
+            try:
+                # Wait briefly for Flask server to bind and hit the mayor image route
+                url = f"http://127.0.0.1:{free_port}/cdn/all/both/layout/advisors/mayor.png"
+                resp_status = None
+                for _ in range(40):
+                    try:
+                        resp_status = await asyncio.to_thread(
+                            lambda: urllib.request.urlopen(url, timeout=1.0).status
+                        )
+                        break
+                    except Exception:
+                        await asyncio.sleep(0.05)
+                self.assertEqual(resp_status, 200)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        utcnow_warnings = [w for w in caught if "utcnow" in str(w.message)]
+        self.assertEqual(utcnow_warnings, [])
+        self.assertTrue(save_tids, "_save_web_cache should be called on shutdown")
+        self.assertTrue(
+            any(tid != main_tid for tid in save_tids),
+            f"Expected _save_web_cache to run in worker thread, saw tids={save_tids} vs main={main_tid}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

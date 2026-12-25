@@ -29,6 +29,7 @@ from ikabot.executor.protocol import (
     account_key_to_list,
     normalize_account_key,
 )
+from ikabot.function.checkForUpdate import checkForUpdate
 from ikabot.helpers import gui
 from ikabot.helpers.gui import bcolors, clear
 from ikabot.helpers.logging import getLogger
@@ -590,9 +591,36 @@ class IkabotTUI:
         )
         self.state = TUIDashboardState()
         self._event_task: Optional[asyncio.Task] = None
+        self._update_task: Optional[asyncio.Task] = None
+        self._bg_tasks: set = set()
         self._active_app: Any = None
         self._task_waiters: Dict[int, List[asyncio.Event]] = {}
         self._connected = False
+
+    async def _run_update_check(self) -> None:
+        try:
+            await checkForUpdate()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+        msg = (getattr(config, "update_msg", "") or "").strip()
+        if msg and not self.state.executor_stopping:
+            self.state.notice = msg
+            self._notify_ui()
+
+    async def _safe_refresh(self) -> None:
+        try:
+            await self.refresh()
+            if self.state.notice == "Refreshing...":
+                self.state.notice = "Refreshed."
+                self._notify_ui()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.debug("Manual TUI refresh failed", exc_info=True)
+            self.state.notice = f"Refresh failed: {exc}"
+            self._notify_ui()
 
     async def connect(self) -> None:
         if self._connected:
@@ -605,20 +633,24 @@ class IkabotTUI:
         self._event_task = asyncio.create_task(
             self._consume_events(), name="ikabot-tui-events"
         )
+        self._update_task = asyncio.create_task(
+            self._run_update_check(), name="ikabot-tui-update-check"
+        )
         await self.refresh()
         self._connected = True
 
     async def close(self) -> None:
         """Disconnect TUI cleanly without stopping the Executor or logging out accounts."""
         self._connected = False
-        ev_task = self._event_task
+        bg_tasks = [t for t in (self._event_task, self._update_task, *list(self._bg_tasks)) if t is not None]
         self._event_task = None
-        if ev_task is not None and not ev_task.done():
-            ev_task.cancel()
-            try:
-                await ev_task
-            except asyncio.CancelledError:
-                pass
+        self._update_task = None
+        self._bg_tasks.clear()
+        for t in bg_tasks:
+            if not t.done():
+                t.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
         if self._owns_client:
             await self.client.close()
 
@@ -951,25 +983,28 @@ class IkabotTUI:
 
     async def add_account_wizard(self) -> List[Dict[str, Any]]:
         """Interactive 3-flow Add Account wizard."""
-        flow = await prompt_choice_async(
-            "Add Account — Choose authentication method:",
-            [
-                ("credentials", "Email & Password (supports 2FA / captcha / blackbox)"),
-                ("token", "gf-token-production token only (no password / lobby blackbox needed)"),
-                ("saved", "Saved account on disk (~/.ikabot/users/)"),
-            ],
-            allow_cancel=True,
-            cancel_label="Cancel",
-        )
-        if flow is None:
-            return []
         try:
+            flow = await prompt_choice_async(
+                "Add Account — Choose authentication method:",
+                [
+                    ("credentials", "Email & Password (supports 2FA / captcha / blackbox)"),
+                    ("token", "gf-token-production token only (no password / lobby blackbox needed)"),
+                    ("saved", "Saved account on disk (~/.ikabot/users/)"),
+                ],
+                allow_cancel=True,
+                cancel_label="Cancel",
+            )
+            if flow is None:
+                return []
             if flow == "credentials":
                 return await self.add_account_with_credentials()
             if flow == "token":
                 return await self.add_account_with_token()
             if flow == "saved":
                 return await self.add_account_from_saved()
+        except KeyboardInterrupt:
+            self.state.notice = "Cancelled adding account."
+            return []
         except RPCError as exc:
             print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
             await enter_async()
@@ -991,22 +1026,22 @@ class IkabotTUI:
         email, username, mundo, servidor = ak
         world_spec = f"s{mundo}-{servidor}"
 
-        if mode is None:
-            mode = await prompt_choice_async(
-                f"Re-authenticate {username} @ {world_spec}:",
-                [
-                    ("cookie", "Import browser 'ikariam' cookie"),
-                    ("token", "Provide fresh 'gf-token-production' token"),
-                    ("credentials", "Re-login with Email & Password"),
-                    ("retry", "Retry attach using saved lobby token"),
-                ],
-                allow_cancel=True,
-                cancel_label="Cancel",
-            )
-            if mode is None:
-                return False
-
         try:
+            if mode is None:
+                mode = await prompt_choice_async(
+                    f"Re-authenticate {username} @ {world_spec}:",
+                    [
+                        ("cookie", "Import browser 'ikariam' cookie"),
+                        ("token", "Provide fresh 'gf-token-production' token"),
+                        ("credentials", "Re-login with Email & Password"),
+                        ("retry", "Retry attach using saved lobby token"),
+                    ],
+                    allow_cancel=True,
+                    cancel_label="Cancel",
+                )
+                if mode is None:
+                    return False
+
             if mode == "cookie":
                 if cookie is None:
                     cookie = await prompt_text_async(
@@ -1037,6 +1072,7 @@ class IkabotTUI:
                     world=world_spec,
                     server=servidor,
                     player=username,
+                    force_refresh=True,
                 )
                 await self.refresh()
                 self.state.notice = f"Re-authenticated {username} @ {world_spec} via token."
@@ -1054,6 +1090,11 @@ class IkabotTUI:
                     world=world_spec,
                     server=servidor,
                     player=username,
+                    user_agent=login_res.get("user_agent"),
+                    locale=login_res.get("locale"),
+                    gf_lang=login_res.get("gf_lang"),
+                    timezone_id=login_res.get("timezone_id"),
+                    force_refresh=True,
                 )
                 await self.refresh()
                 self.state.notice = f"Re-authenticated {username} @ {world_spec}."
@@ -1065,10 +1106,14 @@ class IkabotTUI:
                     world=world_spec,
                     server=servidor,
                     player=username,
+                    force_refresh=True,
                 )
                 await self.refresh()
                 self.state.notice = f"Re-attached {username} @ {world_spec}."
                 return True
+        except KeyboardInterrupt:
+            self.state.notice = "Re-authentication cancelled."
+            return False
         except RPCError as exc:
             print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Re-authentication failed: {exc}")
             return False
@@ -1080,92 +1125,96 @@ class IkabotTUI:
         Returns True if an account is active (or user stays in TUI), False if user
         cancels out of startup with no accounts attached.
         """
-        while True:
-            await self.refresh()
-            sessions = list(self.state.sessions.items())
-            if startup and not sessions:
-                attached = await self.add_account_wizard()
-                if attached:
-                    return True
-                if not await prompt_confirm_async("No account attached. Try adding an account again?", default=True):
-                    return False
-                continue
+        try:
+            while True:
+                await self.refresh()
+                sessions = list(self.state.sessions.items())
+                if startup and not sessions:
+                    attached = await self.add_account_wizard()
+                    if attached:
+                        return True
+                    if not await prompt_confirm_async("No account attached. Try adding an account again?", default=True):
+                        return False
+                    continue
 
-            choices: List[Tuple[Any, str]] = []
-            for ak, sess in sessions:
-                marker = " [ACTIVE]" if ak == self.state.active_account_key else ""
-                state_tag = " [EXPIRED]" if sess.get("state") == "expired" else ""
-                tcount = sess.get("task_count", 0)
-                proxy_tag = f" | proxy: {format_proxy_label(sess.get('proxy'))}" if (sess.get("proxy") or {}).get("set") else ""
-                choices.append(
-                    (
-                        ("select", ak),
-                        f"{format_account_label(sess)}{marker}{state_tag} — {tcount} task(s){proxy_tag}",
-                    )
-                )
-            choices.append((("add", None), "+ Add Account (Email/Password, gf-token, or Saved)"))
-            if sessions:
-                choices.append((("detach", None), "- Detach an Account"))
-            if self.state.expired_accounts():
-                choices.append((("reauth", None), "! Re-authenticate Expired Account"))
-
-            title = (
-                "Select an attached account (zero re-login) or add a new account:"
-                if startup
-                else "Multi-Account Manager:"
-            )
-            picked = await prompt_choice_async(
-                title,
-                choices,
-                allow_cancel=True,
-                cancel_label="Exit TUI" if startup else "Back to Dashboard",
-            )
-            if picked is None:
-                return not startup or self.state.active_account_key is not None
-
-            kind, payload = picked
-            if kind == "select":
-                self.select_account(payload)
-                return True
-            if kind == "add":
-                attached = await self.add_account_wizard()
-                if attached and startup:
-                    return True
-            elif kind == "detach":
-                det_choices = [
-                    (ak, f"{format_account_label(sess)} ({sess.get('task_count', 0)} task(s))")
-                    for ak, sess in sessions
-                ]
-                target_ak = await prompt_choice_async(
-                    "Select account to detach:", det_choices, allow_cancel=True
-                )
-                if target_ak is not None:
-                    running_n = self.state.running_task_count(target_ak)
-                    stop_tasks = False
-                    if running_n > 0:
-                        stop_tasks = await prompt_confirm_async(
-                            f"Stop {running_n} running task(s) for this account too?",
-                            default=False,
+                choices: List[Tuple[Any, str]] = []
+                for ak, sess in sessions:
+                    marker = " [ACTIVE]" if ak == self.state.active_account_key else ""
+                    state_tag = " [EXPIRED]" if sess.get("state") == "expired" else ""
+                    tcount = sess.get("task_count", 0)
+                    proxy_tag = f" | proxy: {format_proxy_label(sess.get('proxy'))}" if (sess.get("proxy") or {}).get("set") else ""
+                    choices.append(
+                        (
+                            ("select", ak),
+                            f"{format_account_label(sess)}{marker}{state_tag} — {tcount} task(s){proxy_tag}",
                         )
-                    try:
-                        await self.detach_account(target_ak, stop_tasks=stop_tasks)
-                    except RPCError as exc:
-                        print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
-                        await enter_async()
-            elif kind == "reauth":
-                expired = self.state.expired_accounts()
-                if len(expired) == 1:
-                    await self.reauth_account(expired[0][0])
-                elif expired:
-                    ex_choices = [
-                        (ak, f"{format_account_label(sess)} ({reason})")
-                        for ak, sess, reason in expired
+                    )
+                choices.append((("add", None), "+ Add Account (Email/Password, gf-token, or Saved)"))
+                if sessions:
+                    choices.append((("detach", None), "- Detach an Account"))
+                if self.state.expired_accounts():
+                    choices.append((("reauth", None), "! Re-authenticate Expired Account"))
+
+                title = (
+                    "Select an attached account (zero re-login) or add a new account:"
+                    if startup
+                    else "Multi-Account Manager:"
+                )
+                picked = await prompt_choice_async(
+                    title,
+                    choices,
+                    allow_cancel=True,
+                    cancel_label="Exit TUI" if startup else "Back to Dashboard",
+                )
+                if picked is None:
+                    return not startup or self.state.active_account_key is not None
+
+                kind, payload = picked
+                if kind == "select":
+                    self.select_account(payload)
+                    return True
+                if kind == "add":
+                    attached = await self.add_account_wizard()
+                    if attached and startup:
+                        return True
+                elif kind == "detach":
+                    det_choices = [
+                        (ak, f"{format_account_label(sess)} ({sess.get('task_count', 0)} task(s))")
+                        for ak, sess in sessions
                     ]
                     target_ak = await prompt_choice_async(
-                        "Select expired account to re-authenticate:", ex_choices, allow_cancel=True
+                        "Select account to detach:", det_choices, allow_cancel=True
                     )
                     if target_ak is not None:
-                        await self.reauth_account(target_ak)
+                        running_n = self.state.running_task_count(target_ak)
+                        stop_tasks = False
+                        if running_n > 0:
+                            stop_tasks = await prompt_confirm_async(
+                                f"Stop {running_n} running task(s) for this account too?",
+                                default=False,
+                            )
+                        try:
+                            await self.detach_account(target_ak, stop_tasks=stop_tasks)
+                        except RPCError as exc:
+                            print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+                            await enter_async()
+                elif kind == "reauth":
+                    expired = self.state.expired_accounts()
+                    if len(expired) == 1:
+                        await self.reauth_account(expired[0][0])
+                    elif expired:
+                        ex_choices = [
+                            (ak, f"{format_account_label(sess)} ({reason})")
+                            for ak, sess, reason in expired
+                        ]
+                        target_ak = await prompt_choice_async(
+                            "Select expired account to re-authenticate:", ex_choices, allow_cancel=True
+                        )
+                        if target_ak is not None:
+                            await self.reauth_account(target_ak)
+        except KeyboardInterrupt:
+            self.state.notice = "Cancelled."
+            return not startup or self.state.active_account_key is not None
 
     # --- ProxySession & Configurator Host ---
 
@@ -1256,6 +1305,17 @@ class IkabotTUI:
         prev_banner_sess = gui.get_active_session()
         gui.set_active_session(proxy)
         pred = list(predetermined_input) if predetermined_input is not None else []
+        paused_events = False
+        if (
+            self._connected
+            and getattr(self.client, "connected", False)
+            and hasattr(self.client, "unsubscribe")
+        ):
+            try:
+                await self.client.unsubscribe()
+                paused_events = True
+            except Exception:
+                paused_events = False
         try:
             is_cfg = bool(getattr(fn, "_is_configurator", False))
             if is_cfg:
@@ -1277,13 +1337,35 @@ class IkabotTUI:
             print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
             await enter_async()
             return None
+        except Exception as exc:
+            logger.error(
+                "Configurator %s raised an unexpected error",
+                getattr(fn, "__name__", fn),
+                exc_info=True,
+            )
+            self.state.notice = f"Error in {getattr(fn, '__name__', 'action')}: {exc}"
+            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+            await enter_async()
+            return None
         finally:
             gui.set_active_session(prev_banner_sess)
             if sync_client is not None:
                 await asyncio.to_thread(sync_client.close)
+            if paused_events:
+                try:
+                    if getattr(self.client, "connected", False) and hasattr(self.client, "subscribe"):
+                        await self.client.subscribe(include_logs=False)
+                except Exception:
+                    logger.debug("Failed to re-subscribe push events after configurator", exc_info=True)
+                try:
+                    if getattr(self.client, "connected", False):
+                        await self.refresh()
+                except Exception:
+                    logger.debug("Failed to refresh state after configurator", exc_info=True)
 
         if not isinstance(result, dict):
-            await self.refresh()
+            if not paused_events:
+                await self.refresh()
             return None
 
         clean_config = {k: v for k, v in result.items() if k != "session"}
@@ -1347,22 +1429,32 @@ class IkabotTUI:
         started_at = time.monotonic()
 
         try:
+            use_ptk = (
+                (is_interactive_tty() or (input is not None and output is not None))
+                and detach_event is None
+                and cancel_event is None
+            )
+
             # Fetch initial snapshot in case the task already reached a terminal state
             try:
                 snap = (await self.client.get_task(tid)).get("task")
                 if isinstance(snap, dict):
                     self.state.tasks[tid] = snap
                     if snap.get("state") in TERMINAL_TASK_STATES:
-                        return str(snap["state"])
+                        state = str(snap["state"])
+                        print(
+                            f"\nTask #{tid} ({action or snap.get('action', '')}) "
+                            f"{state}: {snap.get('status', '')}"
+                        )
+                        if snap.get("error"):
+                            print(f"{bcolors.RED}Error:{bcolors.ENDC} {snap['error']}")
+                        if use_ptk and input is None and output is None:
+                            await enter_async()
+                        return state
             except RPCError:
                 pass
 
             # Programmatic / non-TTY watcher mode
-            use_ptk = (
-                (is_interactive_tty() or (input is not None and output is not None))
-                and detach_event is None
-                and cancel_event is None
-            )
             if not use_ptk:
                 while True:
                     rec = self.state.tasks.get(tid) or {}
@@ -1525,6 +1617,7 @@ class IkabotTUI:
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
         from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.layout.dimension import Dimension
         from prompt_toolkit.styles import Style
 
         selected_idx = 0
@@ -1617,7 +1710,12 @@ class IkabotTUI:
         @kb.add("r")
         def _refresh(event):
             self.state.notice = "Refreshing..."
-            asyncio.create_task(self.refresh())
+            event.app.invalidate()
+            task_ref = asyncio.create_task(
+                self._safe_refresh(), name="ikabot-tui-manual-refresh"
+            )
+            self._bg_tasks.add(task_ref)
+            task_ref.add_done_callback(self._bg_tasks.discard)
 
         @kb.add("a")
         def _accounts(event):
@@ -1652,7 +1750,11 @@ class IkabotTUI:
                         Window(FormattedTextControl(_render_notice), height=1, style="class:notice"),
                         filter=Condition(lambda: bool(self.state.notice)),
                     ),
-                    Window(FormattedTextControl(_render_tasks), dont_extend_height=True),
+                    Window(
+                        FormattedTextControl(_render_tasks),
+                        height=Dimension(max=6),
+                        dont_extend_height=True,
+                    ),
                     Window(height=1, char="-", style="class:divider"),
                     Window(FormattedTextControl(_render_menu), always_hide_cursor=True),
                     Window(FormattedTextControl(_render_footer), height=1, style="class:footer"),
@@ -1683,17 +1785,21 @@ class IkabotTUI:
 
     async def _resolve_menu_selection(self, item: Dict[str, Any]) -> Optional[Callable[..., Any]]:
         current = item
-        while "submenu" in current:
-            sub_choices = [(sub, sub["label"]) for sub in current["submenu"]]
-            picked = await prompt_choice_async(
-                current["label"],
-                sub_choices,
-                allow_cancel=True,
-                cancel_label="Back",
-            )
-            if picked is None:
-                return None
-            current = picked
+        try:
+            while "submenu" in current:
+                sub_choices = [(sub, sub["label"]) for sub in current["submenu"]]
+                picked = await prompt_choice_async(
+                    current["label"],
+                    sub_choices,
+                    allow_cancel=True,
+                    cancel_label="Back",
+                )
+                if picked is None:
+                    return None
+                current = picked
+        except KeyboardInterrupt:
+            self.state.notice = "Action cancelled."
+            return None
         target = current.get("target")
         if not target:
             return None
@@ -1714,9 +1820,12 @@ class IkabotTUI:
             )
             for ak, sess in sessions
         ]
-        picked = await prompt_choice_async(
-            "Switch Active Account (zero re-login):", choices, allow_cancel=True
-        )
+        try:
+            picked = await prompt_choice_async(
+                "Switch Active Account (zero re-login):", choices, allow_cancel=True
+            )
+        except KeyboardInterrupt:
+            return
         if picked is not None:
             self.select_account(picked)
 
@@ -1732,9 +1841,12 @@ class IkabotTUI:
             choices.append(
                 (int(t["task_id"]), f"#{t['task_id']} {t['action']}{acct_tag} — {t.get('status', '')}")
             )
-        picked = await prompt_choice_async(
-            "Select a running task to stop:", choices, allow_cancel=True
-        )
+        try:
+            picked = await prompt_choice_async(
+                "Select a running task to stop:", choices, allow_cancel=True
+            )
+        except KeyboardInterrupt:
+            return
         if picked is None:
             return
         try:

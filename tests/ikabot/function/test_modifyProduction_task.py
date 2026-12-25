@@ -56,5 +56,56 @@ class TestPrepare(unittest.IsolatedAsyncioTestCase):
                 await prepare_modifyAcademyWorkers(MagicMock())
 
 
+@patch("ikabot.function.modifyProduction.getCityById", new_callable=AsyncMock, side_effect=lambda session, city_id: city(city_id))
+@patch("ikabot.function.modifyProduction.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+@patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
+class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
+    async def test_academy_configurator_filters_subset_lacking_academy(self, *_):
+        from ikabot.function import modifyProduction as mod
+
+        session = MagicMock()
+        # User selects subset ["111", "333"] (333 has no academy)
+        with (
+            patch.object(mod, "banner"),
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "333"], {})),
+            patch.object(mod, "read", return_value=75),
+        ):
+            cfg = await mod.modifyAcademyWorkers(session, None, None, [])
+        self.assertEqual(cfg["cities_ids"], ["111"])
+        clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_modifyAcademyWorkers(session, **clean_cfg)
+        self.assertEqual(prepared, {"cities_ids": ["111"], "percentage": 75})
+
+    async def test_temple_configurator_filters_subset_lacking_temple(self, *_):
+        from ikabot.function import modifyProduction as mod
+
+        session = MagicMock()
+        # User selects subset ["111", "222"] (222 has no temple)
+        with (
+            patch.object(mod, "banner"),
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})),
+            patch.object(mod, "read", return_value=50),
+        ):
+            cfg = await mod.modifyTempleWorkers(session, None, None, [])
+        self.assertEqual(cfg["cities_ids"], ["111"])
+        clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_modifyTempleWorkers(session, **clean_cfg)
+        self.assertEqual(prepared, {"cities_ids": ["111"], "percentage": 50})
+
+    async def test_temple_configurator_returns_none_when_no_selected_city_has_temple(self, *_):
+        from ikabot.function import modifyProduction as mod
+
+        session = MagicMock()
+        with (
+            patch.object(mod, "banner"),
+            patch.object(mod, "enter") as mock_enter,
+            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["222", "333"], {})),
+            patch.object(mod, "read", return_value=50),
+        ):
+            cfg = await mod.modifyTempleWorkers(session, None, None, [])
+        self.assertIsNone(cfg)
+        mock_enter.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

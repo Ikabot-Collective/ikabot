@@ -11,7 +11,12 @@ returns as an error before the task starts.
 import re
 
 from ikabot.config import city_url
-from ikabot.helpers.botComm import discordDataIsValid, telegramDataIsValid
+from ikabot.helpers.botComm import (
+    discordDataIsValid,
+    discordDataIsValidAsync,
+    telegramDataIsValid,
+    telegramDataIsValidAsync,
+)
 from ikabot.helpers.getJson import getCity
 from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.varios import decodeUnicodeEscape
@@ -155,6 +160,17 @@ def requireNotifications(session):
     session : ikabot.web.session.Session
     """
     if not (telegramDataIsValid(session) or discordDataIsValid(session)):
+        raise ValueError(
+            "this task sends its results to Telegram or Discord, set one of them up first (Options > Notifications)"
+        )
+
+
+async def requireNotificationsAsync(session):
+    """Async counterpart to ``requireNotifications`` supporting ``AsyncProxySession``."""
+    if not (
+        await telegramDataIsValidAsync(session)
+        or await discordDataIsValidAsync(session)
+    ):
         raise ValueError(
             "this task sends its results to Telegram or Discord, set one of them up first (Options > Notifications)"
         )

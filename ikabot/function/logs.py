@@ -34,6 +34,24 @@ def _get_executor_client(session):
     return None
 
 
+async def _get_current_log_level(client):
+    """Return the active Executor log level if connected, else local root logger level."""
+    if client is not None:
+        for method_name, kwargs in (("ping", {}), ("get_logs", {"limit": 0})):
+            fn = getattr(client, method_name, None)
+            if fn is None:
+                continue
+            try:
+                res = fn(**kwargs)
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, dict) and res.get("log_level"):
+                    return str(res["log_level"])
+            except Exception:
+                continue
+    return logging.getLevelName(logging.getLogger().getEffectiveLevel())
+
+
 @configurator
 async def logs(session, event, stdin_fd, predetermined_input):
     """
@@ -57,11 +75,8 @@ async def logs(session, event, stdin_fd, predetermined_input):
                 return
             elif choice == 1:
                 banner()
-                print(
-                    "The current log level is: "
-                    + logging.getLevelName(logging.getLogger().getEffectiveLevel())
-                    + "\n"
-                )
+                current_level = await _get_current_log_level(client)
+                print("The current log level is: " + current_level + "\n")
                 print("0) DEBUG")
                 print("1) INFO")
                 print("2) WARN")

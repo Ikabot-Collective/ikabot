@@ -608,6 +608,19 @@ async def trainArmy(session, event, stdin_fd, predetermined_input):
         enter()
         return None
 
+    # Filter replicate_to to cities that actually have the required building
+    # (barracks for troops, shipyard for ships), matching do_trainArmy's skip
+    # semantics so "Replicate -> All cities" never fails prepare_trainArmy.
+    replicate_to = []
+    for cid in dict.fromkeys(str(c) for c in cityTrainings):
+        if cid == str(city["id"]):
+            continue
+        try:
+            await city_with_building(session, cid, trainTroops)
+            replicate_to.append(cid)
+        except ValueError as e:
+            print("Skipping {}: {}".format(cid, e))
+
     # the task reads the units and their costs from the building: the config keeps the
     # amounts the user chose
     return {
@@ -616,7 +629,7 @@ async def trainArmy(session, event, stdin_fd, predetermined_input):
         "type": "troops" if trainTroops else "ships",
         "rounds": rounds,
         "repeat": countRepeat,
-        "replicate_to": [str(c) for c in cityTrainings if str(c) != str(city["id"])] or None,
+        "replicate_to": replicate_to or None,
     }
 
 

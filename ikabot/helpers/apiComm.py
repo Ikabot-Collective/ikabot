@@ -22,11 +22,15 @@ async def getNewBlackBoxToken(session):
         blackbox token
     """
     address = (await asyncio.to_thread(getAddress, publicAPIServerDomain)) + "/v1/token"
-    user_agent = getattr(session, "api_user_agent", None) or session.user_agent
+    user_agent = (
+        getattr(session, "api_user_agent", None)
+        or getattr(session, "user_agent", None)
+        or user_agents[0]
+    )
     params = {
         "user_agent": user_agent,
-        "locale": session.locale,
-        "timezone_id": session.timezone_id,
+        "locale": getattr(session, "locale", None) or IKABOT_LOCALE,
+        "timezone_id": getattr(session, "timezone_id", None) or IKABOT_TIMEZONE_ID,
     }
     timeout = httpx.Timeout(
         float(blackboxTokenTimeout[1]),

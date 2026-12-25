@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from ikabot.executor.context import current_account_key, current_player, in_executor
 from ikabot.executor.sessions import SessionManager
 from ikabot.executor.tasks import EventBus, TaskManager
 from ikabot.helpers.decorators import _TASK_REGISTRY, task
@@ -534,5 +535,159 @@ def test_detach_session_leaves_other_accounts_intact(tmp_path, monkeypatch):
             assert remaining[0]["account_key"] == info2["account_key"]
         finally:
             await sm.aclose_all()
+
+    asyncio.run(_run())
+
+
+def test_attach_session_force_refresh_metadata_and_contextvars(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    calls = []
+
+    async def fake_from_saved(**kwargs):
+        calls.append(
+            {
+                "kwargs": dict(kwargs),
+                "player_ctx": current_player.get(),
+                "ak_ctx": current_account_key.get(),
+                "in_executor": in_executor(),
+            }
+        )
+        return await Session.from_cookies(
+            mail=kwargs.get("mail") or "meta@example.com",
+            username=kwargs.get("player") or "MetaHero",
+            mundo="3",
+            servidor="de",
+            cookies={"ikariam": f"ck-{len(calls)}", "PHPSESSID": f"php-{len(calls)}"},
+            user_agent=kwargs.get("user_agent"),
+            locale=kwargs.get("locale"),
+            gf_lang=kwargs.get("gf_lang"),
+            timezone_id=kwargs.get("timezone_id"),
+            word="Gamma",
+        )
+
+    async def _run():
+        bus = EventBus()
+        tm = TaskManager(bus)
+        sm = SessionManager(tm, bus)
+        try:
+            with patch.object(Session, "from_saved", side_effect=fake_from_saved):
+                # First attach calls from_saved with metadata & ContextVars bound
+                s1 = await sm.attach_session(
+                    email="meta@example.com",
+                    world="s3-de",
+                    player="MetaHero",
+                    user_agent="Custom-UA/1.0",
+                    locale="de-DE",
+                    gf_lang="de",
+                    timezone_id="Europe/Berlin",
+                )
+                assert len(calls) == 1
+                assert calls[0]["kwargs"]["user_agent"] == "Custom-UA/1.0"
+                assert calls[0]["kwargs"]["locale"] == "de-DE"
+                assert calls[0]["kwargs"]["gf_lang"] == "de"
+                assert calls[0]["kwargs"]["timezone_id"] == "Europe/Berlin"
+                assert calls[0]["player_ctx"] == "MetaHero"
+                assert calls[0]["ak_ctx"] == ("meta@example.com", "MetaHero", "3", "de")
+                assert calls[0]["in_executor"] is True
+                assert current_player.get() is None
+
+                # Second attach without force_refresh reuses active session
+                s2 = await sm.attach_session(
+                    email="meta@example.com",
+                    world="s3-de",
+                    player="MetaHero",
+                )
+                assert len(calls) == 1
+                assert s2["account_key"] == s1["account_key"]
+
+                # Third attach WITH force_refresh=True forces a fresh from_saved call
+                s3 = await sm.attach_session(
+                    email="meta@example.com",
+                    world="s3-de",
+                    player="MetaHero",
+                    force_refresh=True,
+                    user_agent="Refreshed-UA/2.0",
+                )
+                assert len(calls) == 2
+                assert calls[1]["kwargs"]["user_agent"] == "Refreshed-UA/2.0"
+                assert s3["account_key"] == s1["account_key"]
+        finally:
+            await sm.aclose_all()
+
+    asyncio.run(_run())
+
+
+def test_register_and_detach_defer_aclose_while_tasks_running(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    async def _run():
+        bus = EventBus()
+        tm = TaskManager(bus)
+        sm = SessionManager(tm, bus)
+        loop = asyncio.get_running_loop()
+        bus.bind_loop(loop)
+        tm.bind_loop(loop)
+        sm.bind_loop(loop)
+
+        release_ev = asyncio.Event()
+        started_ev = asyncio.Event()
+
+        sess1 = await Session.from_cookies(
+            mail="def@example.com",
+            username="DefUser",
+            mundo="1",
+            servidor="en",
+            cookies={"ikariam": "c1", "PHPSESSID": "p1"},
+        )
+        sess2 = await Session.from_cookies(
+            mail="def@example.com",
+            username="DefUser",
+            mundo="1",
+            servidor="en",
+            cookies={"ikariam": "c2", "PHPSESSID": "p2"},
+        )
+        orig_aclose1 = sess1.aclose
+        closed1 = False
+
+        async def tracked_aclose1():
+            nonlocal closed1
+            closed1 = True
+            await orig_aclose1()
+
+        sess1.aclose = tracked_aclose1
+
+        @task("_test_defer_close_task")
+        async def hold_sess(session):
+            started_ev.set()
+            await release_ev.wait()
+
+        try:
+            sm.register_session(sess1)
+            rec = await tm.start_task(sess1, hold_sess, action="_test_defer_close_task")
+            await asyncio.wait_for(started_ev.wait(), timeout=2.0)
+
+            # Replacing sess1 with sess2 while hold_sess is still running MUST defer aclose(sess1)
+            sm.register_session(sess2)
+            await asyncio.sleep(0.05)
+            assert closed1 is False
+            assert len(sm._bg_tasks) >= 1
+
+            # Once hold_sess finishes, deferred aclose(sess1) runs automatically!
+            release_ev.set()
+            await rec._asyncio_task
+            deadline = time.monotonic() + 2.0
+            while not closed1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert closed1 is True
+        finally:
+            release_ev.set()
+            await tm.stop_all()
+            await sm.aclose_all()
+            _TASK_REGISTRY.pop("_test_defer_close_task", None)
 
     asyncio.run(_run())

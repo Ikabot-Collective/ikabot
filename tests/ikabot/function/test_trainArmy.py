@@ -122,5 +122,50 @@ class TestPlanTrainings(unittest.IsolatedAsyncioTestCase):
         mock_bot.assert_not_called()
 
 
+class TestTrainArmyConfiguratorRoundTrip(unittest.IsolatedAsyncioTestCase):
+    async def test_replicate_all_cities_filters_cities_without_barracks_for_prepare(self):
+        from ikabot.function import trainArmy as mod
+
+        main_city = {
+            "id": "111",
+            "name": "Alpha",
+            "position": [{"building": "barracks", "position": 0}],
+            "availableResources": [10000, 0, 0, 0, 10000],
+            "freeCitizens": 500,
+        }
+        building_info = [
+            None,
+            None,
+            [
+                None,
+                {
+                    "js_barracksSlider1": {
+                        "slider": {"control_data": json.dumps(UNITS[0])}
+                    }
+                },
+            ],
+        ]
+        # Choices: 1 (troops), 10 (hoplites), "y" (proceed), "n" (no more), "y" (replicate), 6 (All City)
+        reads = iter([1, 10, "y", "n", "y", 6])
+        session = MagicMock()
+        with (
+            patch.object(mod, "banner"),
+            patch.object(mod, "enter"),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=dict(main_city)),
+            patch.object(mod, "getBuildingInfo", new_callable=AsyncMock, return_value=building_info),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "city_with_building", new_callable=AsyncMock, side_effect=lambda s, cid, t: city(cid, cid != "333")),
+            patch.object(mod, "building_units", new_callable=AsyncMock, return_value=UNITS),
+            patch.object(mod, "read", side_effect=lambda *a, **k: next(reads)),
+            patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+        ):
+            cfg = await mod.trainArmy(session, None, None, [])
+            self.assertIsNotNone(cfg)
+            self.assertEqual(cfg["replicate_to"], ["222"])
+            clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
+            prepared = await prepare_trainArmy(session, **clean_cfg)
+            self.assertEqual(prepared["replicate_to"], ["222"])
+
+
 if __name__ == "__main__":
     unittest.main()

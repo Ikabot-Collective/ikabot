@@ -324,6 +324,8 @@ class TavernManager:
                     result.update({'status': 'OK', 'note': 'Already optimal'})
 
             except Exception as e:
+                if type(e).__name__ == "SessionExpiredError":
+                    raise
                 result.update({'status': 'ERROR', 'note': str(e)})
                 if self.notification_mode in (1, 2):
                     await sendToBot(self.session, f"❌ Tavern Equilibrium Error\n{city['name']}: {str(e)}")
@@ -417,7 +419,7 @@ def _print_results_table(results):
 
 
 from ikabot.helpers.decorators import configurator, task
-from ikabot.helpers.taskConfig import asInt, requireOwnCity
+from ikabot.helpers.taskConfig import asBool, asInt, requireOwnCity
 
 
 async def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
@@ -434,7 +436,7 @@ async def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None
     notification_mode : int
         1 = every change, 2 = only errors, 3 = none
     check_now : bool
-        always on from the CLI
+        whether to run an equilibrium pass immediately on task start (default True)
 
     Returns
     -------
@@ -444,10 +446,12 @@ async def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None
         if not isinstance(cities_ids, (list, tuple)) or not cities_ids:
             raise ValueError("cities_ids must be a non-empty list of city ids or null, got {!r}".format(cities_ids))
         cities_ids = list(dict.fromkeys([await requireOwnCity(session, city_id, "cities_ids") for city_id in cities_ids]))
+    check_now = True if check_now is None else asBool(check_now, "check_now")
     return {
         "run_hours": asInt(run_hours, "run_hours", minimum=0, maximum=24),
         "cities_ids": cities_ids,
         "notification_mode": asInt(notification_mode, "notification_mode", minimum=1, maximum=3),
+        "check_now": check_now,
     }
 
 

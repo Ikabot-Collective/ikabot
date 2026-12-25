@@ -138,3 +138,26 @@ def test_worker_budget_is_released_when_seats_are_dropped():
     assert P._seated() == before + 1
     P._release_seats()
     assert P._seated() == before
+
+
+def test_select_mp_context_avoids_fork_when_multithreaded(monkeypatch):
+    """Multi-threaded processes must never request 'fork' (Python 3.14 DeprecationWarning & deadlock risk)."""
+    import multiprocessing as mp
+    import threading
+
+    requested = []
+    real_get_context = mp.get_context
+
+    def spy_get_context(method=None):
+        requested.append(method)
+        if method == "fork":
+            raise AssertionError("must not call mp.get_context('fork') when multi-threaded")
+        return real_get_context(method)
+
+    monkeypatch.setattr(threading, "active_count", lambda: 3)
+    monkeypatch.setattr(mp, "get_context", spy_get_context)
+
+    ctx, is_fork = P._select_mp_context()
+    assert is_fork is False
+    assert "fork" not in requested
+    assert ctx.get_start_method() in ("forkserver", "spawn")

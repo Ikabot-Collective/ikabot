@@ -291,7 +291,7 @@ async def donate(session, event, stdin_fd, predetermined_input):
         amount = woodAvailable
     elif amount == "half":
         amount = woodAvailable // 2
-    elif amount == 0:
+    if amount == 0:
         return None
     print("Will donate {} to the {}?".format(addThousandSeparator(amount), name))
     print("\nProceed? [Y/n]")

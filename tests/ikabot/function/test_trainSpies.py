@@ -439,7 +439,16 @@ class TestPrepareTrainSpies(unittest.IsolatedAsyncioTestCase):
             "cities_ids": ["111"],
             "settings": {"target": 10, "goldFloor": 0, "crystalFloor": 0, "maxPerPass": 100},
             "notification_mode": 2,
+            "check_now": False,
         })
+
+    async def test_defaults_check_now_true_and_validates(self, _mock_ids):
+        from ikabot.function.trainSpies import prepare_trainSpies
+
+        cfg = await prepare_trainSpies(Mock(), run_hours=4)
+        self.assertIs(cfg["check_now"], True)
+        with self.assertRaisesRegex(ValueError, "check_now must be true or false"):
+            await prepare_trainSpies(Mock(), run_hours=4, check_now="maybe")
 
     async def test_rejects_bad_values(self, _mock_ids):
         from ikabot.function.trainSpies import prepare_trainSpies
@@ -463,6 +472,35 @@ class TestDoTrainSpies(unittest.IsolatedAsyncioTestCase):
         await do_trainSpies.__wrapped__(session, run_hours=0, cities_ids=["111"], check_now=True)
         mock_run_pass.assert_awaited_once_with(["111"], {"111": {"name": "Alpha"}})
         session.setStatus.assert_called_once()
+
+    @patch("ikabot.function.trainSpies.setInfoSignal")
+    @patch("ikabot.function.trainSpies.getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}}))
+    @patch.object(SpyTrainer, "run_pass", new_callable=AsyncMock, return_value=[])
+    async def test_check_now_false_round_trip_skips_duplicate_immediate_pass(self, mock_run_pass, _ids, _sig):
+        from ikabot.function.trainSpies import do_trainSpies, prepare_trainSpies
+
+        session = Mock()
+        with patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})):
+            prepared = await prepare_trainSpies(session, run_hours=0, cities_ids=["111"], check_now=False)
+        self.assertIs(prepared["check_now"], False)
+        await do_trainSpies.__wrapped__(session, **prepared)
+        mock_run_pass.assert_not_awaited()
+
+    @patch("ikabot.function.trainSpies.setInfoSignal")
+    @patch("ikabot.function.trainSpies.getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}}))
+    @patch.object(SpyTrainer, "run_pass", new_callable=AsyncMock, return_value=[])
+    async def test_session_expired_reraises_without_sending_bot_alert(self, mock_run_pass, _ids, _sig):
+        from ikabot.function.trainSpies import do_trainSpies
+        from ikabot.web.session import SessionExpiredError
+
+        session = Mock()
+        mock_run_pass.side_effect = SessionExpiredError("expired")
+        with patch("ikabot.function.trainSpies.sendToBot", new_callable=AsyncMock) as mock_bot:
+            with self.assertRaises(SessionExpiredError):
+                await do_trainSpies.__wrapped__(
+                    session, run_hours=0, cities_ids=["111"], notification_mode=1, check_now=True
+                )
+        mock_bot.assert_not_awaited()
 
 
 if __name__ == "__main__":

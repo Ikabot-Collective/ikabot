@@ -98,6 +98,34 @@ class TestFixedBugs(unittest.IsolatedAsyncioTestCase):
         _, island, city = mock_loot.call_args.args[:3]
         self.assertEqual((island["id"], city["id"]), ("4415", "111"))
 
+    async def test_plan_attack_places_loot_round_after_later_battle_rounds(self):
+        from ikabot.function import attackBarbarians as mod
+
+        units = {
+            "303": {"name": "Hoplite", "amount": 100},
+        }
+        # Round 1: 20 hoplites, 0 ships, send another round ("y")
+        # Round 2 (user picks battle round 5): 20 hoplites, round=5, 0 ships, no more ("n"), loot round ("y")
+        # Loot round: 10 hoplites
+        reads = iter([20, 0, "y", 20, 5, 0, "n", "y", 10])
+        session = MagicMock()
+        with (
+            patch.object(mod, "banner"),
+            patch.object(mod, "get_units", new_callable=AsyncMock, return_value=units),
+            patch.object(mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
+            patch.object(mod, "read", side_effect=lambda *a, **k: next(reads)),
+        ):
+            plan = await mod.plan_attack(session, {"id": "111"}, units)
+
+        self.assertEqual(len(plan), 3)
+        self.assertEqual([r["round"] for r in plan], [1, 5, 6])
+        self.assertEqual([r["loot"] for r in plan], [False, False, True])
+
+        # Must pass check_plan without raising "the loot round must be the last one of the plan"
+        checked = check_plan(plan, units, 10)
+        self.assertEqual([r["loot"] for r in checked], [False, False, True])
+        self.assertEqual(checked[1]["round"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

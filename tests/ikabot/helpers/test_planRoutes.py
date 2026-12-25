@@ -257,6 +257,41 @@ class TestExecuteRoutes(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(waits, [])
 
+    async def test_execute_routes_awaits_async_set_status(self):
+        """executeRoutes awaits session.setStatus when passed an AsyncProxySession."""
+        statuses = []
+
+        async def fake_set_status(msg):
+            statuses.append(msg)
+
+        city_origin = {
+            "id": "10",
+            "name": "Origin",
+            "availableResources": [500, 0, 0, 0, 0],
+            "freeSpaceForResources": [10**6] * 5,
+        }
+        city_dest = {
+            "id": "20",
+            "name": "Dest",
+            "availableResources": [0] * 5,
+            "freeSpaceForResources": [10**6] * 5,
+        }
+        cities = {"10": city_origin, "20": city_dest}
+        session = Mock()
+        session.get = AsyncMock(side_effect=lambda url: url)
+        session.setStatus = AsyncMock(side_effect=fake_set_status)
+
+        with patch("ikabot.helpers.planRoutes.getShipCapacity", new_callable=AsyncMock, return_value=(500, 5000)), \
+                patch("ikabot.helpers.planRoutes.waitForArrival", new_callable=AsyncMock, return_value=10), \
+                patch("ikabot.helpers.planRoutes.getCity", side_effect=lambda cid: dict(cities[cid])), \
+                patch("ikabot.helpers.planRoutes.city_url", ""), \
+                patch("ikabot.helpers.planRoutes.sendGoods", new_callable=AsyncMock), \
+                patch("ikabot.helpers.planRoutes.asyncio.sleep", new_callable=AsyncMock):
+            await executeRoutes(session, [(city_origin, city_dest, "1", 500, 0, 0, 0, 0)])
+
+        self.assertEqual(len(statuses), 1)
+        self.assertIn("Origin", statuses[0])
+
 
 if __name__ == '__main__':
     unittest.main()

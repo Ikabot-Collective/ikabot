@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import socket
+import threading
 import time
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -232,9 +233,105 @@ def remove_executor_info(
         return False
 
 
+_TRACKED_CHILDREN_LOCK = threading.Lock()
+_TRACKED_CHILDREN: Dict[int, Any] = {}
+
+
+def track_child_process(proc: Any) -> None:
+    """Register a spawned ``subprocess.Popen`` handle so :func:`reap_child_pid`
+    can reap it via ``proc.poll()`` without leaving POSIX zombies or emitting
+    ``ResourceWarning``.
+    """
+    pid = getattr(proc, "pid", None)
+    if not pid:
+        return
+    with _TRACKED_CHILDREN_LOCK:
+        for old_pid in list(_TRACKED_CHILDREN.keys()):
+            old_proc = _TRACKED_CHILDREN.get(old_pid)
+            if old_proc is None:
+                _TRACKED_CHILDREN.pop(old_pid, None)
+                continue
+            try:
+                if old_proc.poll() is not None:
+                    _TRACKED_CHILDREN.pop(old_pid, None)
+            except Exception:
+                _TRACKED_CHILDREN.pop(old_pid, None)
+        _TRACKED_CHILDREN[int(pid)] = proc
+
+
+def reap_child_pid(pid: int) -> None:
+    """Best-effort non-blocking reap of an exited direct child process.
+
+    Prevents Linux/POSIX ``<defunct>`` zombie processes from lingering in the
+    process table after a daemon or legacy child exits.
+    """
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return
+    if pid_int <= 0:
+        return
+
+    with _TRACKED_CHILDREN_LOCK:
+        tracked = _TRACKED_CHILDREN.get(pid_int)
+    if tracked is not None:
+        try:
+            rc = tracked.poll()
+        except Exception:
+            rc = None
+        if rc is not None:
+            with _TRACKED_CHILDREN_LOCK:
+                if _TRACKED_CHILDREN.get(pid_int) is tracked:
+                    _TRACKED_CHILDREN.pop(pid_int, None)
+        return
+
+    if os.name == "nt":
+        return
+    waitpid = getattr(os, "waitpid", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if waitpid is None or wnohang is None:
+        return
+    try:
+        waitpid(pid_int, wnohang)
+    except (ChildProcessError, OSError):
+        pass
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True iff ``pid`` refers to a live, non-zombie OS process.
+
+    Reaps direct exited children on POSIX first so zombies do not masquerade as
+    running processes. Returns False for ``NoSuchProcess`` / ``STATUS_ZOMBIE``
+    and True for ``AccessDenied`` (process exists under another privilege level).
+    """
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+
+    reap_child_pid(pid_int)
+    try:
+        proc = psutil.Process(pid_int)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            reap_child_pid(pid_int)
+            return False
+        return proc.is_running()
+    except psutil.ZombieProcess:
+        reap_child_pid(pid_int)
+        return False
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
+    except Exception:
+        return psutil.pid_exists(pid_int)
+
+
 class ExecutorStartupLock:
     """Cross-process exclusive lock file (executor.lock) using O_CREAT | O_EXCL
-    with stale-PID detection via psutil.pid_exists.
+    with zombie-safe stale-PID detection via :func:`is_pid_alive`.
     """
 
     def __init__(
@@ -252,6 +349,8 @@ class ExecutorStartupLock:
     def __enter__(self) -> "ExecutorStartupLock":
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         deadline = time.monotonic() + self.timeout
+        stale_retries_after_deadline = 0
+        corrupt_min_age = min(1.0, max(0.0, float(self.stale_seconds)))
         while True:
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -262,23 +361,47 @@ class ExecutorStartupLock:
                 self.acquired = True
                 return self
             except FileExistsError:
+                removed_stale = False
                 try:
+                    age = time.time() - os.path.getmtime(self.path)
+                    stale_age = age > self.stale_seconds
                     with open(self.path, "r", encoding="utf-8") as f:
-                        holder_pid = int(f.read().strip() or "0")
-                    stale_age = time.time() - os.path.getmtime(self.path) > self.stale_seconds
-                    if (holder_pid and not psutil.pid_exists(holder_pid)) or stale_age:
+                        raw_pid = f.read().strip()
+                    if raw_pid:
+                        holder_pid = int(raw_pid)
+                        if not is_pid_alive(holder_pid) or stale_age:
+                            os.remove(self.path)
+                            removed_stale = True
+                    elif age > corrupt_min_age or stale_age:
+                        # Empty lock file: only treat as corrupt once aged > 1s
+                        # so we never steal a newly-created lock before os.write completes.
                         os.remove(self.path)
-                        continue
-                except OSError:
-                    continue
+                        removed_stale = True
                 except ValueError:
                     try:
-                        os.remove(self.path)
-                        continue
+                        age = time.time() - os.path.getmtime(self.path)
+                        if age > corrupt_min_age or age > self.stale_seconds:
+                            os.remove(self.path)
+                            removed_stale = True
                     except OSError:
                         pass
+                except FileNotFoundError:
+                    if time.monotonic() < deadline:
+                        continue
+                except OSError:
+                    pass
+
+                if removed_stale:
+                    if time.monotonic() < deadline:
+                        continue
+                    if stale_retries_after_deadline < 2:
+                        stale_retries_after_deadline += 1
+                        continue
+
                 if time.monotonic() >= deadline:
-                    return self
+                    raise TimeoutError(
+                        f"Timed out after {self.timeout}s waiting to acquire Executor startup lock {self.path!r}."
+                    )
                 time.sleep(0.05)
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:

@@ -263,7 +263,10 @@ async def plan_attack(session, city, babarians_info):
             else:
                 last = True
 
-    plan.sort(key=lambda ar: ar["round"])
+    plan.sort(key=lambda ar: (ar.get("loot", False), ar["round"]))
+    if plan and plan[-1].get("loot", False):
+        non_loot_rounds = [ar["round"] for ar in plan[:-1]]
+        plan[-1]["round"] = (max(non_loot_rounds) + 1) if non_loot_rounds else 1
     return plan
 
 

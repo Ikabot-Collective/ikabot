@@ -321,7 +321,9 @@ async def do_pirate_missions(
                         await asyncio.sleep(5)
                         continue
                     break
-            except Exception:
+            except Exception as e:
+                if type(e).__name__ == "SessionExpiredError":
+                    raise
                 info = ""
                 msg = "Error in:\n{}\nCause:\n{}".format(
                     info, traceback.format_exc()

@@ -62,6 +62,28 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
         mock_bot.assert_awaited_once()
         self.assertIn("Mine is busy", mock_bot.await_args.args[1])
 
+    async def test_configurator_returns_none_when_half_rounds_to_zero(self):
+        from ikabot.function import donate as mod
+
+        city_one_wood = {"id": "111", "name": "Alpha", "availableResources": [1, 0, 0, 0, 0]}
+        full_info = {
+            "islandId": "77",
+            "woodOnInventory": 0,
+            "resource": {"name": "Saw mill", "level": 10, "donated": 0, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
+            "tradegood": {"name": "Quarry", "level": 10, "donated": 0, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
+        }
+        # Pick donation_type=1 (resource), amount="half" -> 1 // 2 == 0 -> returns None cleanly
+        reads = iter([1, "half"])
+        session = MagicMock()
+        with (
+            patch.object(mod, "banner"),
+            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city_one_wood),
+            patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info),
+            patch.object(mod, "read", side_effect=lambda *a, **k: next(reads)),
+        ):
+            cfg = await donate(session, None, None, [])
+        self.assertIsNone(cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

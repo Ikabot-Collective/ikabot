@@ -215,7 +215,7 @@ def write_json_file(filepath, data):
     if dir_path:
         os.makedirs(dir_path, exist_ok=True)
 
-    tmp_path = f"{filepath}.tmp.{os.getpid()}"
+    tmp_path = f"{filepath}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)

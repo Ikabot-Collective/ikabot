@@ -325,6 +325,10 @@ def _ensure_pool(weights):
     _init_mp()
     if _MP_CTX is None:
         return 0
+    if _MP_FORK:
+        import threading
+        if threading.active_count() > 1:
+            _refresh_mp_context()
     try:
         workers = _plan_workers()
         if workers < 2:
@@ -374,6 +378,35 @@ def _physical_cores(logical):
     return max(1, logical // 2) if logical >= 8 else logical
 
 
+def _select_mp_context():
+    """Choose a deadlock-safe multiprocessing start method.
+
+    ``fork`` is unsafe (and emits DeprecationWarning on Python 3.12+) whenever
+    more than one thread is active; prefer ``forkserver`` on POSIX or fall back
+    to ``spawn``.
+    """
+    import multiprocessing as mp
+    import threading
+
+    if threading.active_count() > 1:
+        for method in ("forkserver", "spawn"):
+            try:
+                return mp.get_context(method), False
+            except ValueError:
+                continue
+        return mp.get_context(), False
+
+    try:
+        return mp.get_context("fork"), True
+    except ValueError:
+        return mp.get_context(), False
+
+
+def _refresh_mp_context():
+    global _MP_CTX, _MP_FORK
+    _MP_CTX, _MP_FORK = _select_mp_context()
+
+
 def _init_mp():
     global _MP_CTX, _MP_CORES, _MP_FORK, _MP_INITIALIZED
     if not USE_MULTIPROCESSING or _MP_INITIALIZED:
@@ -382,13 +415,7 @@ def _init_mp():
     cores = os.cpu_count() or 1
     if cores <= 1:
         return
-    import multiprocessing as mp
-    try:
-        _MP_CTX = mp.get_context("fork")
-        _MP_FORK = True
-    except ValueError:
-        _MP_CTX = mp.get_context()
-        _MP_FORK = False
+    _MP_CTX, _MP_FORK = _select_mp_context()
     _MP_CORES = max(2, _physical_cores(cores))
 
 
@@ -1229,7 +1256,7 @@ def _timing_context(workers):
         ("workers", workers),
         ("cores", _MP_CORES),
         ("logical", os.cpu_count() or 0),
-        ("start", "fork" if _MP_FORK else "spawn"),
+        ("start", _MP_CTX.get_start_method() if _MP_CTX is not None else ("fork" if _MP_FORK else "spawn")),
         ("avail_mb", "%.0f" % _available_mb()),
         ("py", "%d.%d.%d" % sys.version_info[:3]),
         ("os", platform.system()),

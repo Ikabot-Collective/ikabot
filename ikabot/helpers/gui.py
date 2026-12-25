@@ -3,6 +3,7 @@
 
 import contextvars
 import getpass
+import inspect
 import os
 
 from ikabot import config
@@ -52,10 +53,17 @@ def format_session_proxy_msg(session):
     cached_proxy = getattr(session, "_proxy_info", None)
     if isinstance(cached_proxy, dict):
         proxy = cached_proxy
-    elif hasattr(session, "getSessionData"):
+    elif (
+        hasattr(session, "getSessionData")
+        and not inspect.iscoroutinefunction(getattr(session, "getSessionData", None))
+    ):
         try:
             session_data = session.getSessionData()
-            if isinstance(session_data, dict):
+            if inspect.isawaitable(session_data):
+                if inspect.iscoroutine(session_data):
+                    session_data.close()
+                proxy = None
+            elif isinstance(session_data, dict):
                 proxy = session_data.get("proxy")
         except Exception:
             proxy = None

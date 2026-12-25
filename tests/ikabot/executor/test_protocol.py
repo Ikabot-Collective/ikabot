@@ -4,6 +4,10 @@
 import asyncio
 import os
 import socket
+import time
+from unittest.mock import MagicMock, patch
+
+import psutil
 import pytest
 
 from ikabot.executor.protocol import (
@@ -22,6 +26,7 @@ from ikabot.executor.protocol import (
     encode_message,
     get_executor_dir,
     get_executor_info_path,
+    is_pid_alive,
     make_account_key,
     make_error_response,
     make_event,
@@ -29,6 +34,7 @@ from ikabot.executor.protocol import (
     make_request,
     normalize_account_key,
     read_executor_info,
+    reap_child_pid,
     remove_executor_info,
     session_account_key,
     sync_read_message,
@@ -201,3 +207,104 @@ def test_frozen_contracts_complete():
     }
     assert expected_actions <= FROZEN_ACTIONS
     assert expected_events <= FROZEN_EVENTS
+
+
+def test_reap_child_pid_and_is_pid_alive_zombie_and_access_denied(monkeypatch):
+    # 1. Simulate POSIX waitpid reaping on STATUS_ZOMBIE
+    waitpid_calls = []
+    monkeypatch.setattr("ikabot.executor.protocol.os.name", "posix")
+    monkeypatch.setattr(
+        "ikabot.executor.protocol.os.waitpid",
+        lambda pid, flags: waitpid_calls.append((pid, flags)) or (pid, 0),
+        raising=False,
+    )
+    monkeypatch.setattr("ikabot.executor.protocol.os.WNOHANG", 1, raising=False)
+
+    zombie_proc = MagicMock()
+    zombie_proc.status.return_value = psutil.STATUS_ZOMBIE
+    zombie_proc.is_running.return_value = True
+
+    with patch("ikabot.executor.protocol.psutil.Process", return_value=zombie_proc):
+        assert is_pid_alive(42424) is False
+    assert (42424, 1) in waitpid_calls
+
+    # 2. psutil.ZombieProcess (subclass of AccessDenied!) MUST return False, not True
+    with patch(
+        "ikabot.executor.protocol.psutil.Process",
+        side_effect=psutil.ZombieProcess(42425),
+    ):
+        assert is_pid_alive(42425) is False
+
+    # 3. psutil.NoSuchProcess returns False
+    with patch(
+        "ikabot.executor.protocol.psutil.Process",
+        side_effect=psutil.NoSuchProcess(42426),
+    ):
+        assert is_pid_alive(42426) is False
+
+    # 4. psutil.AccessDenied returns True (process exists under another privilege level)
+    with patch(
+        "ikabot.executor.protocol.psutil.Process",
+        side_effect=psutil.AccessDenied(42427),
+    ):
+        assert is_pid_alive(42427) is True
+
+    # 5. Live running process returns True
+    live_proc = MagicMock()
+    live_proc.status.return_value = psutil.STATUS_RUNNING
+    live_proc.is_running.return_value = True
+    with patch("ikabot.executor.protocol.psutil.Process", return_value=live_proc):
+        assert is_pid_alive(42428) is True
+
+    # 6. reap_child_pid ignores ChildProcessError
+    monkeypatch.setattr(
+        "ikabot.executor.protocol.os.waitpid",
+        MagicMock(side_effect=ChildProcessError("no child")),
+        raising=False,
+    )
+    reap_child_pid(42429)
+
+
+def test_startup_lock_zombie_holder_corrupt_age_oserror_and_timeout(tmp_path):
+    lock_path = tmp_path / "executor.lock"
+
+    # 1. Zombie holder PID is reclaimed immediately (never waits stale_seconds)
+    lock_path.write_text("55555", encoding="utf-8")
+    zombie_proc = MagicMock()
+    zombie_proc.status.return_value = psutil.STATUS_ZOMBIE
+    with patch("ikabot.executor.protocol.psutil.Process", return_value=zombie_proc):
+        with ExecutorStartupLock(data_dir=tmp_path, timeout=0.5, stale_seconds=30.0) as lock:
+            assert lock.acquired is True
+            assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert not lock_path.exists()
+
+    # 2. Live holder PID raises TimeoutError at deadline instead of returning acquired=False
+    lock_path.write_text(str(os.getpid()), encoding="utf-8")
+    with pytest.raises(TimeoutError):
+        with ExecutorStartupLock(data_dir=tmp_path, timeout=0.15, stale_seconds=30.0):
+            pass
+    assert lock_path.exists()
+
+    # 3. Fresh corrupt lock (< 1s old) is NOT stolen immediately; times out cleanly
+    lock_path.write_text("not-a-pid", encoding="utf-8")
+    with pytest.raises(TimeoutError):
+        with ExecutorStartupLock(data_dir=tmp_path, timeout=0.15, stale_seconds=30.0):
+            pass
+    assert lock_path.exists()
+
+    # 4. Aged corrupt lock (> 1s old) IS removed and acquired
+    old_ts = time.time() - 5.0
+    os.utime(lock_path, (old_ts, old_ts))
+    with ExecutorStartupLock(data_dir=tmp_path, timeout=1.0, stale_seconds=30.0) as lock:
+        assert lock.acquired is True
+    assert not lock_path.exists()
+
+    # 5. Unreadable lock (OSError) enforces deadline without busy-spinning forever
+    lock_path.write_text(str(os.getpid()), encoding="utf-8")
+    with patch("builtins.open", side_effect=PermissionError("locked")):
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            with ExecutorStartupLock(data_dir=tmp_path, timeout=0.15, stale_seconds=30.0):
+                pass
+        assert time.monotonic() - t0 >= 0.1
+    lock_path.unlink(missing_ok=True)

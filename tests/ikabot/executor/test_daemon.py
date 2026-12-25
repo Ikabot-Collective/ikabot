@@ -3,20 +3,27 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import os
+import signal
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import psutil
 import pytest
 
 from ikabot.client import AsyncExecutorClient, ExecutorClient
 from ikabot.executor.daemon import (
+    _run_foreground_async,
     build_daemon_command,
     ensure_executor_running,
     is_executor_running,
     stop_executor,
 )
-from ikabot.executor.protocol import PROTOCOL_VERSION, read_executor_info
+from ikabot.executor.protocol import (
+    PROTOCOL_VERSION,
+    read_executor_info,
+    write_executor_info,
+)
 
 
 def test_build_daemon_command_python_and_frozen(tmp_path):
@@ -98,3 +105,228 @@ def test_daemon_start_idempotent_concurrent_and_stop(tmp_path, monkeypatch):
                 psutil.Process(pid).kill()
             except Exception:
                 pass
+
+
+def test_stop_executor_reaps_zombie_and_ignores_already_zombie(tmp_path, monkeypatch):
+    # Case 1: Process is ALREADY a zombie before stop_executor() -> reap, remove info, return False
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 77771,
+            "host": "127.0.0.1",
+            "port": 59991,
+            "authkey": "a" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    zombie_proc = MagicMock()
+    zombie_proc.status.return_value = psutil.STATUS_ZOMBIE
+    reaped_pids = []
+
+    with (
+        patch("ikabot.executor.protocol.psutil.Process", return_value=zombie_proc),
+        patch("ikabot.executor.protocol.reap_child_pid", side_effect=lambda p: reaped_pids.append(p)),
+        patch("ikabot.executor.daemon.reap_child_pid", side_effect=lambda p: reaped_pids.append(p)),
+        patch("ikabot.executor.daemon._send_oneshot") as mock_rpc,
+    ):
+        assert is_executor_running(data_dir=tmp_path) is None
+        stopped = stop_executor(data_dir=tmp_path, timeout=0.5)
+    assert stopped is False
+    assert 77771 in reaped_pids
+    mock_rpc.assert_not_called()
+    assert read_executor_info(data_dir=tmp_path) is None
+
+    # Case 2: Live daemon transitions to STATUS_ZOMBIE after shutdown RPC -> reaped, returns True
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 77772,
+            "host": "127.0.0.1",
+            "port": 59992,
+            "authkey": "b" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    statuses = iter([psutil.STATUS_RUNNING, psutil.STATUS_ZOMBIE])
+    proc_transition = MagicMock()
+    proc_transition.status.side_effect = lambda: next(statuses, psutil.STATUS_ZOMBIE)
+    proc_transition.is_running.return_value = True
+    reaped_pids.clear()
+
+    with (
+        patch("ikabot.executor.protocol.psutil.Process", return_value=proc_transition),
+        patch("ikabot.executor.protocol.reap_child_pid", side_effect=lambda p: reaped_pids.append(p)),
+        patch("ikabot.executor.daemon.reap_child_pid", side_effect=lambda p: reaped_pids.append(p)),
+        patch("ikabot.executor.daemon._send_oneshot", return_value={"status": "ok", "result": {"stopping": True}}),
+    ):
+        stopped = stop_executor(data_dir=tmp_path, timeout=1.0)
+    assert stopped is True
+    assert 77772 in reaped_pids
+    assert read_executor_info(data_dir=tmp_path) is None
+
+
+def test_stop_executor_force_refuses_to_kill_recycled_unrelated_pid(tmp_path):
+    # Stale executor.json pointing to a recycled PID belonging to an unrelated process
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 88881,
+            "host": "127.0.0.1",
+            "port": 59993,
+            "authkey": "c" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    unrelated_proc = MagicMock()
+    unrelated_proc.status.return_value = psutil.STATUS_RUNNING
+    unrelated_proc.is_running.return_value = True
+    unrelated_proc.cmdline.return_value = ["/usr/bin/firefox", "--profile", "default"]
+    unrelated_proc.create_time.return_value = 2000.0  # created long after started_at
+
+    with (
+        patch("ikabot.executor.protocol.psutil.Process", return_value=unrelated_proc),
+        patch("ikabot.executor.daemon.psutil.Process", return_value=unrelated_proc),
+        patch("ikabot.executor.daemon._send_oneshot", return_value=None),
+    ):
+        stopped = stop_executor(data_dir=tmp_path, force=True, timeout=0.1)
+
+    assert stopped is False
+    unrelated_proc.terminate.assert_not_called()
+    unrelated_proc.kill.assert_not_called()
+    assert read_executor_info(data_dir=tmp_path) is None
+
+    # Older unrelated process with create_time <= started_at MUST ALSO not be killed
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 88883,
+            "host": "127.0.0.1",
+            "port": 59995,
+            "authkey": "e" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    older_unrelated_proc = MagicMock()
+    older_unrelated_proc.status.return_value = psutil.STATUS_RUNNING
+    older_unrelated_proc.is_running.return_value = True
+    older_unrelated_proc.cmdline.return_value = ["/usr/bin/firefox", "--profile", "default"]
+    older_unrelated_proc.create_time.return_value = 900.0  # older than started_at!
+
+    with (
+        patch("ikabot.executor.protocol.psutil.Process", return_value=older_unrelated_proc),
+        patch("ikabot.executor.daemon.psutil.Process", return_value=older_unrelated_proc),
+        patch("ikabot.executor.daemon._send_oneshot", return_value=None),
+    ):
+        stopped = stop_executor(data_dir=tmp_path, force=True, timeout=0.1)
+
+    assert stopped is False
+    older_unrelated_proc.terminate.assert_not_called()
+    older_unrelated_proc.kill.assert_not_called()
+    assert read_executor_info(data_dir=tmp_path) is None
+
+    # Unverifiable process (AccessDenied on both cmdline & create_time) MUST NOT be killed
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 88884,
+            "host": "127.0.0.1",
+            "port": 59996,
+            "authkey": "f" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    denied_proc = MagicMock()
+    denied_proc.status.return_value = psutil.STATUS_RUNNING
+    denied_proc.is_running.return_value = True
+    denied_proc.cmdline.side_effect = psutil.AccessDenied(88884)
+    denied_proc.create_time.side_effect = psutil.AccessDenied(88884)
+
+    with (
+        patch("ikabot.executor.protocol.psutil.Process", return_value=denied_proc),
+        patch("ikabot.executor.daemon.psutil.Process", return_value=denied_proc),
+        patch("ikabot.executor.daemon._send_oneshot", return_value=None),
+    ):
+        stopped = stop_executor(data_dir=tmp_path, force=True, timeout=0.1)
+
+    assert stopped is False
+    denied_proc.terminate.assert_not_called()
+    denied_proc.kill.assert_not_called()
+    assert read_executor_info(data_dir=tmp_path) is None
+
+    # Matching Ikabot executor process IS terminated and reaped on force=True
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 88882,
+            "host": "127.0.0.1",
+            "port": 59994,
+            "authkey": "d" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    alive_flag = {"alive": True}
+    exec_proc = MagicMock()
+    exec_proc.status.side_effect = lambda: (
+        psutil.STATUS_RUNNING if alive_flag["alive"] else psutil.STATUS_ZOMBIE
+    )
+    exec_proc.is_running.side_effect = lambda: alive_flag["alive"]
+    exec_proc.cmdline.return_value = [sys.executable, "-m", "ikabot.executor.daemon"]
+    exec_proc.create_time.return_value = 999.5
+
+    def _do_term():
+        alive_flag["alive"] = False
+
+    exec_proc.terminate.side_effect = _do_term
+    reaped = []
+
+    with (
+        patch("ikabot.executor.protocol.psutil.Process", return_value=exec_proc),
+        patch("ikabot.executor.daemon.psutil.Process", return_value=exec_proc),
+        patch("ikabot.executor.daemon.reap_child_pid", side_effect=lambda p: reaped.append(p)),
+        patch("ikabot.executor.daemon._send_oneshot", return_value=None),
+    ):
+        stopped = stop_executor(data_dir=tmp_path, force=True, timeout=0.1)
+
+    assert stopped is True
+    exec_proc.terminate.assert_called_once()
+    assert 88882 in reaped
+    assert read_executor_info(data_dir=tmp_path) is None
+
+
+def test_windows_signal_handlers_restored_and_sigbreak_registered(tmp_path, monkeypatch):
+    monkeypatch.setattr("ikabot.executor.daemon.os.name", "nt")
+    sigbreak_val = getattr(signal, "SIGBREAK", 21)
+    monkeypatch.setattr("ikabot.executor.daemon.signal.SIGBREAK", sigbreak_val, raising=False)
+
+    orig_handlers = {
+        signal.SIGINT: "ORIG_SIGINT",
+        signal.SIGTERM: "ORIG_SIGTERM",
+        sigbreak_val: "ORIG_SIGBREAK",
+    }
+    current_handlers = dict(orig_handlers)
+    recorded_calls = []
+
+    def fake_signal(sig, handler):
+        recorded_calls.append((sig, handler))
+        prev = current_handlers.get(sig)
+        current_handlers[sig] = handler
+        return prev
+
+    async def _run():
+        with (
+            patch("ikabot.executor.daemon.signal.signal", side_effect=fake_signal),
+            patch("ikabot.executor.daemon.is_executor_running", return_value={"pid": 1234}),
+        ):
+            await _run_foreground_async(data_dir=tmp_path)
+
+    asyncio.run(_run())
+
+    installed_sigs = {sig for sig, _ in recorded_calls}
+    assert {signal.SIGINT, signal.SIGTERM, sigbreak_val} <= installed_sigs
+    assert current_handlers == orig_handlers

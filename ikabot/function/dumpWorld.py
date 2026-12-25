@@ -736,10 +736,13 @@ def filter_on_condition(island, condition):
     for node in ast.walk(condition):
         if isinstance(node, ast.Compare):
             left = node.left.id
+            comp = node.comparators[0]
             right = (
-                node.comparators[0].n
-                if isinstance(node.comparators[0], ast.Num)
-                else node.comparators[0].id
+                comp.value
+                if isinstance(comp, ast.Constant)
+                and isinstance(comp.value, (int, float))
+                and not isinstance(comp.value, bool)
+                else comp.id
             )
             op = node.ops[0]
             if op.__class__ == ast.Lt:

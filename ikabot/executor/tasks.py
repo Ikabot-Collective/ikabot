@@ -12,7 +12,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import psutil
 
@@ -26,8 +26,10 @@ from ikabot.executor.context import (
     current_task_manager,
 )
 from ikabot.executor.protocol import (
+    is_pid_alive,
     make_event,
     normalize_account_key,
+    reap_child_pid,
     session_account_key,
 )
 from ikabot.helpers.decorators import _TASK_REGISTRY
@@ -166,6 +168,7 @@ class TaskRecord:
     _cancel_event: Optional[threading.Event] = field(default=None, repr=False, compare=False)
     _cancel_requested: bool = field(default=False, repr=False, compare=False)
     _terminal_emitted: bool = field(default=False, repr=False, compare=False)
+    _word: Optional[str] = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -340,14 +343,40 @@ class TaskManager:
     sync threads, and supervised legacy subprocess PIDs.
     """
 
-    def __init__(self, event_bus: EventBus, reaper_interval: float = 5.0):
+    def __init__(
+        self,
+        event_bus: EventBus,
+        reaper_interval: float = 5.0,
+        max_finished_tasks: int = 500,
+    ):
         self._event_bus = event_bus
         self._reaper_interval = reaper_interval
+        self._max_finished_tasks = max_finished_tasks
         self._lock = threading.RLock()
         self._next_id = 1
         self._tasks: Dict[int, TaskRecord] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._reaper_task: Optional[asyncio.Task] = None
+        self._word_lookup: Optional[Callable[[AccountKey], Optional[str]]] = None
+
+    def set_word_lookup(
+        self, lookup: Optional[Callable[[AccountKey], Optional[str]]]
+    ) -> None:
+        """Register a callback mapping ``account_key -> friendly world name``."""
+        self._word_lookup = lookup
+
+    def get_running_asyncio_tasks(self, account_key: Any) -> List[asyncio.Task]:
+        """Return currently running asyncio.Task handles belonging to ``account_key``."""
+        ak = normalize_account_key(account_key)
+        with self._lock:
+            return [
+                rec._asyncio_task
+                for rec in self._tasks.values()
+                if rec.account_key == ak
+                and rec.state == "running"
+                and rec._asyncio_task is not None
+                and not rec._asyncio_task.done()
+            ]
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -395,15 +424,7 @@ class TaskManager:
             ]
 
         for rec in legacy_running:
-            alive = False
-            try:
-                if psutil.pid_exists(int(rec.os_pid)):
-                    proc = psutil.Process(int(rec.os_pid))
-                    alive = proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                alive = False
-            except Exception:
-                alive = psutil.pid_exists(int(rec.os_pid))
+            alive = is_pid_alive(int(rec.os_pid))
 
             if not alive:
                 event_name = "task_cancelled" if rec._cancel_requested else "task_finished"
@@ -411,6 +432,19 @@ class TaskManager:
                 self._finalize_record(rec, final_state, event_name)
                 reaped.append(rec.task_id)
         return reaped
+
+    def _evict_finished_locked(self) -> None:
+        """Keep at most ``_max_finished_tasks`` terminal records (evict oldest first)."""
+        limit = self._max_finished_tasks
+        if limit is None or limit < 0:
+            return
+        finished = [rec for rec in self._tasks.values() if rec.state != "running"]
+        excess = len(finished) - limit
+        if excess <= 0:
+            return
+        finished.sort(key=lambda r: (r.finished_at or r.date, r.task_id))
+        for rec in finished[:excess]:
+            self._tasks.pop(rec.task_id, None)
 
     def _finalize_record(
         self,
@@ -434,6 +468,7 @@ class TaskManager:
                 record.status = "finished"
             record._terminal_emitted = True
             snapshot = record.to_dict()
+            self._evict_finished_locked()
         self._event_bus.emit_threadsafe(event_name, snapshot)
 
     async def start_task(
@@ -455,6 +490,12 @@ class TaskManager:
         tid = self._allocate_id()
 
         clean_config = dict(config) if isinstance(config, dict) else {}
+        word_val = getattr(session, "word", None)
+        if not word_val and self._word_lookup is not None:
+            try:
+                word_val = self._word_lookup(ak)
+            except Exception:
+                word_val = None
         record = TaskRecord(
             task_id=tid,
             action=str(action),
@@ -465,6 +506,7 @@ class TaskManager:
             date=time.time(),
             config=clean_config,
             _cancel_event=cancel_event,
+            _word=str(word_val) if word_val else None,
         )
         with self._lock:
             self._tasks[tid] = record
@@ -493,18 +535,27 @@ class TaskManager:
 
         prepare = getattr(task_func, "prepare", None)
         if prepare is not None:
+            ak = session_account_key(session)
+            tok_player = current_player.set(getattr(session, "username", None))
+            tok_ak = current_account_key.set(ak)
+            tok_tm = current_task_manager.set(self)
             try:
-                from ikabot.helpers import pedirInfo
+                try:
+                    from ikabot.helpers import pedirInfo
 
-                pedirInfo.clear_city_cache(session)
-            except Exception:
-                pass
-            if inspect.iscoroutinefunction(prepare):
-                prepared = await prepare(session, **clean_config)
-            else:
-                loop = asyncio.get_running_loop()
-                sync_session = self._wrap_sync_session(session, loop)
-                prepared = await asyncio.to_thread(prepare, sync_session, **clean_config)
+                    pedirInfo.clear_city_cache(session)
+                except Exception:
+                    pass
+                if inspect.iscoroutinefunction(prepare):
+                    prepared = await prepare(session, **clean_config)
+                else:
+                    loop = asyncio.get_running_loop()
+                    sync_session = self._wrap_sync_session(session, loop)
+                    prepared = await asyncio.to_thread(prepare, sync_session, **clean_config)
+            finally:
+                current_task_manager.reset(tok_tm)
+                current_account_key.reset(tok_ak)
+                current_player.reset(tok_player)
             if prepared is not None:
                 clean_config = validate_task_config(canonical_name, task_func, prepared)
 
@@ -534,43 +585,50 @@ class TaskManager:
         is_async: bool,
         cancel_event: threading.Event,
     ) -> None:
-        current_task_id.set(record.task_id)
-        current_player.set(getattr(session, "username", None))
-        current_account_key.set(record.account_key)
-        current_cancel_event.set(cancel_event)
-        current_task_manager.set(self)
+        tok_tid = current_task_id.set(record.task_id)
+        tok_player = current_player.set(getattr(session, "username", None))
+        tok_ak = current_account_key.set(record.account_key)
+        tok_cancel = current_cancel_event.set(cancel_event)
+        tok_tm = current_task_manager.set(self)
 
         try:
-            if is_async:
-                await task_func(session=session, **task_config)
-            else:
-                loop = asyncio.get_running_loop()
-                sync_session = self._wrap_sync_session(session, loop)
-                await asyncio.to_thread(task_func, session=sync_session, **task_config)
-        except (asyncio.CancelledError, TaskCancelled):
-            self._finalize_record(record, "cancelled", "task_cancelled")
-            return
-        except BaseException as exc:
-            if isinstance(exc, KeyboardInterrupt):
+            try:
+                if is_async:
+                    await task_func(session=session, **task_config)
+                else:
+                    loop = asyncio.get_running_loop()
+                    sync_session = self._wrap_sync_session(session, loop)
+                    await asyncio.to_thread(task_func, session=sync_session, **task_config)
+            except (asyncio.CancelledError, TaskCancelled):
                 self._finalize_record(record, "cancelled", "task_cancelled")
                 return
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    self._finalize_record(record, "cancelled", "task_cancelled")
+                    return
+                if record._cancel_requested or cancel_event.is_set():
+                    self._finalize_record(record, "cancelled", "task_cancelled")
+                    return
+                logger.error(
+                    "Task %d (%s) failed: %s",
+                    record.task_id,
+                    record.action,
+                    exc,
+                    exc_info=True,
+                )
+                self._finalize_record(record, "failed", "task_failed", error=str(exc))
+                return
+
             if record._cancel_requested or cancel_event.is_set():
                 self._finalize_record(record, "cancelled", "task_cancelled")
-                return
-            logger.error(
-                "Task %d (%s) failed: %s",
-                record.task_id,
-                record.action,
-                exc,
-                exc_info=True,
-            )
-            self._finalize_record(record, "failed", "task_failed", error=str(exc))
-            return
-
-        if record._cancel_requested or cancel_event.is_set():
-            self._finalize_record(record, "cancelled", "task_cancelled")
-        else:
-            self._finalize_record(record, "finished", "task_finished")
+            else:
+                self._finalize_record(record, "finished", "task_finished")
+        finally:
+            current_task_manager.reset(tok_tm)
+            current_cancel_event.reset(tok_cancel)
+            current_account_key.reset(tok_ak)
+            current_player.reset(tok_player)
+            current_task_id.reset(tok_tid)
 
     def register_legacy_task(
         self,
@@ -584,6 +642,12 @@ class TaskManager:
     ) -> TaskRecord:
         ak = normalize_account_key(account_key)
         tid = self._allocate_id()
+        word_val = None
+        if self._word_lookup is not None:
+            try:
+                word_val = self._word_lookup(ak)
+            except Exception:
+                word_val = None
         record = TaskRecord(
             task_id=tid,
             action=str(action),
@@ -595,6 +659,7 @@ class TaskManager:
             config=config,
             info=str(info or ""),
             os_pid=int(os_pid),
+            _word=str(word_val) if word_val else None,
         )
         with self._lock:
             self._tasks[tid] = record
@@ -724,8 +789,17 @@ class TaskManager:
             if want_mundo is not None and ak_mundo != want_mundo:
                 continue
             elif raw_world and want_mundo is None:
-                # World name filter (fallback when non-numeric world name passed)
-                if raw_world.lower() not in (ak_mundo.lower(), f"s{ak_mundo}-{ak_srv}".lower()):
+                # Friendly world name filter (e.g. "Alpha") or s<mundo>-<srv>
+                candidates = {ak_mundo.lower(), f"s{ak_mundo}-{ak_srv}".lower()}
+                rec_word = rec._word
+                if not rec_word and self._word_lookup is not None:
+                    try:
+                        rec_word = self._word_lookup(rec.account_key)
+                    except Exception:
+                        rec_word = None
+                if rec_word:
+                    candidates.add(str(rec_word).strip().lower())
+                if raw_world.strip().lower() not in candidates:
                     continue
             result.append(rec.to_dict())
         return result
@@ -802,9 +876,15 @@ class TaskManager:
 
 
 def _terminate_os_pid(pid: int, timeout: float = 3.0) -> None:
+    if int(pid) == os.getpid():
+        return
+    if not is_pid_alive(pid):
+        reap_child_pid(pid)
+        return
     try:
         proc = psutil.Process(pid)
-    except psutil.NoSuchProcess:
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        reap_child_pid(pid)
         return
     try:
         proc.terminate()
@@ -813,5 +893,7 @@ def _terminate_os_pid(pid: int, timeout: float = 3.0) -> None:
         except psutil.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=1.0)
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
         pass
+    finally:
+        reap_child_pid(pid)

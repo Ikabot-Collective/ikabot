@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+import inspect
 import json
 import math
 import random
@@ -125,9 +126,11 @@ async def executeRoutes(session, routes, useFreighters=False):
             continue
         destination_city_id = destination_city["id"]
 
-        session.setStatus(
+        status_res = session.setStatus(
             f' Sending {toSend[0]}W, {toSend[1]}V, {toSend[2]}M, {toSend[3]}C, {toSend[4]}S | {origin_city["name"]} ---> {destination_city["name"]} '
         )
+        if inspect.isawaitable(status_res):
+            await status_res
         ships_available = await waitForArrival(session, useFreighters)
         if useFreighters is False:
             storageCapacityInShips = ships_available * ship_capacity

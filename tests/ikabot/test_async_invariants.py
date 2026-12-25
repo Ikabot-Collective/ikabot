@@ -217,3 +217,34 @@ def test_zero_direct_session_s_accesses_outside_session_module():
         "Found direct session.s.* accesses outside ikabot/web/session.py:\n  "
         + "\n  ".join(violations)
     )
+
+
+def test_python_314_and_deprecation_ast_invariants():
+    """Ensure removed/deprecated stdlib APIs stay absent across ikabot/."""
+    ast_num_violations: list[str] = []
+    load_module_violations: list[str] = []
+    utcnow_violations: list[str] = []
+
+    for path in _iter_ikabot_py_files():
+        rel = _rel_posix(path)
+        tree = _parse(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                if (
+                    node.attr == "Num"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "ast"
+                ):
+                    ast_num_violations.append(f"{rel}:{node.lineno}")
+                elif node.attr == "utcnow":
+                    utcnow_violations.append(f"{rel}:{node.lineno}")
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "load_module"
+            ):
+                load_module_violations.append(f"{rel}:{node.lineno}")
+
+    assert not ast_num_violations, "Found Python-3.14-removed ast.Num:\n  " + "\n  ".join(ast_num_violations)
+    assert not load_module_violations, "Found Python-3.12-removed .load_module():\n  " + "\n  ".join(load_module_violations)
+    assert not utcnow_violations, "Found deprecated .utcnow():\n  " + "\n  ".join(utcnow_violations)

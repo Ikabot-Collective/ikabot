@@ -2,16 +2,31 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+import inspect
 import logging
 import os
+import socket
 import threading
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
-from ikabot.client import AsyncExecutorClient, ExecutorClient
-from ikabot.executor.protocol import ERR_NOT_FOUND, ERR_UNAUTHORIZED, RPCError
+from ikabot.client import AsyncExecutorClient, ExecutorClient, ProxyResponse
+from ikabot.executor.context import current_account_key, current_player
+from ikabot.executor.protocol import (
+    ERR_NOT_FOUND,
+    ERR_UNAUTHORIZED,
+    PROTOCOL_VERSION,
+    ProtocolError,
+    RPCError,
+    make_event,
+    make_ok_response,
+    sync_read_message,
+    sync_write_message,
+    write_executor_info,
+)
 from ikabot.executor.server import ExecutorServer
 from ikabot.helpers.decorators import _TASK_REGISTRY, task
 from ikabot.helpers.logging import getLogger
@@ -383,5 +398,334 @@ def test_rpc_login_with_token_list_cities_and_shutdown_event(tmp_path, monkeypat
             if not serve_task.done():
                 await server.stop()
                 serve_task.cancel()
+
+    asyncio.run(_run())
+
+
+def test_executor_client_auto_start_recovers_from_stale_executor_json(tmp_path):
+    """ExecutorClient(auto_start=True) and one_shot(..., auto_start=True) MUST call
+    ensure_executor_running() even when a stale executor.json already exists on disk.
+    """
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 999999,
+            "host": "127.0.0.1",
+            "port": 1,
+            "authkey": "stale" * 16,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path, write_info=False)
+        await server.start()
+        live_info = {
+            "version": PROTOCOL_VERSION,
+            "pid": os.getpid(),
+            "host": server.host,
+            "port": server.port,
+            "authkey": server.authkey,
+        }
+        try:
+            with patch(
+                "ikabot.client.ensure_executor_running", return_value=live_info
+            ) as mock_ensure:
+                res = await asyncio.to_thread(
+                    ExecutorClient.one_shot,
+                    "ping",
+                    data_dir=tmp_path,
+                    auto_start=True,
+                )
+                assert res["executor_pid"] == os.getpid()
+                assert mock_ensure.call_count == 1
+
+                def _sync_connect():
+                    with ExecutorClient(data_dir=tmp_path, auto_start=True) as sc:
+                        return sc.ping()
+
+                res2 = await asyncio.to_thread(_sync_connect)
+                assert res2["executor_pid"] == os.getpid()
+                assert mock_ensure.call_count == 2
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_ping_and_get_logs_include_log_level_and_fast_shutdown_with_clients(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    prev_level = logging.getLogger().level
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        serve_task = asyncio.create_task(server.serve_forever())
+        c1 = AsyncExecutorClient(data_dir=tmp_path, client_name="lvl-1")
+        c2 = AsyncExecutorClient(data_dir=tmp_path, client_name="lvl-2")
+        try:
+            await c1.connect()
+            await c2.connect()
+
+            logging.getLogger().setLevel(logging.WARNING)
+            p1 = await c1.ping()
+            g1 = await c1.get_logs(limit=5)
+            assert p1["log_level"] == "WARNING"
+            assert g1["log_level"] == "WARNING"
+
+            await c1.set_log_level("INFO")
+            p2 = await c1.ping()
+            g2 = await c1.get_logs(limit=5)
+            assert p2["log_level"] == "INFO"
+            assert g2["log_level"] == "INFO"
+
+            # Shutdown ACK completes before server closes, and closing with 2 active clients
+            # does NOT stall on the 2.0s Server.wait_closed() timeout.
+            t0 = time.monotonic()
+            ack = await c1.shutdown()
+            assert ack["stopping"] is True
+            await asyncio.wait_for(serve_task, timeout=3.0)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.5, f"Server shutdown with connected clients stalled ({elapsed:.2f}s)"
+        finally:
+            logging.getLogger().setLevel(prev_level)
+            await c1.close()
+            await c2.close()
+            if not serve_task.done():
+                await server.stop()
+                serve_task.cancel()
+
+    asyncio.run(_run())
+
+
+def test_executor_client_closes_socket_on_timeout_strict_id_and_event_filter():
+    # 1. Timeout closes socket so stale responses never desynchronize subsequent RPCs
+    s_cli, s_srv = socket.socketpair()
+    try:
+        s_cli.settimeout(0.1)
+        client = ExecutorClient(timeout=0.1)
+        client._sock = s_cli
+        client._rfile = s_cli.makefile("rb")
+        with pytest.raises((socket.timeout, TimeoutError)):
+            client._send_rpc_locked("ping", {})
+        assert client.connected is False
+    finally:
+        s_srv.close()
+        s_cli.close()
+
+    # 2. Mismatched response id raises ProtocolError and closes socket
+    s_cli, s_srv = socket.socketpair()
+    try:
+        client = ExecutorClient(timeout=2.0)
+        client._sock = s_cli
+        client._rfile = s_cli.makefile("rb")
+        sync_write_message(s_srv, make_ok_response(999, {"wrong": True}))
+        with pytest.raises(ProtocolError):
+            client._send_rpc_locked("ping", {})
+        assert client.connected is False
+    finally:
+        s_srv.close()
+        s_cli.close()
+
+    # 3. next_event() filters strictly for type=='event' and closes socket on EOF
+    s_cli, s_srv = socket.socketpair()
+    try:
+        client = ExecutorClient(timeout=2.0)
+        client._sock = s_cli
+        client._rfile = s_cli.makefile("rb")
+        sync_write_message(s_srv, make_ok_response(5, {"not_an_event": True}))
+        sync_write_message(s_srv, make_event("task_started", {"task_id": 7}))
+        s_srv.shutdown(socket.SHUT_WR)
+
+        ev = client.next_event(timeout=1.0)
+        assert ev is not None
+        assert ev["type"] == "event"
+        assert ev["event"] == "task_started"
+        assert client.connected is True
+
+        # Next read hits EOF -> returns None AND marks disconnected
+        assert client.next_event(timeout=1.0) is None
+        assert client.connected is False
+    finally:
+        s_srv.close()
+        s_cli.close()
+
+
+def test_async_client_concurrent_connect_and_writer_guard(tmp_path):
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        client = AsyncExecutorClient(data_dir=tmp_path, client_name="conc-conn")
+        try:
+            # Concurrent connect() calls must serialize via _connect_lock (single reader task)
+            r1, r2, r3 = await asyncio.gather(
+                client.connect(), client.connect(), client.connect()
+            )
+            assert r1["authenticated"] is True
+            assert r2 == r1 and r3 == r1
+            assert len(server._clients) == 1
+
+            # Stopping server closes connection; _reader_loop cleans up _writer cleanly
+            await server.stop()
+            await asyncio.sleep(0.1)
+            assert client.connected is False
+            assert client._writer is None
+
+            # Calling _send_rpc after disconnect raises ConnectionError (never AttributeError)
+            with pytest.raises(ConnectionError):
+                await client._send_rpc("ping", {})
+        finally:
+            await client.close()
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_proxy_response_headers_and_proxy_session_parity(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    # Case-insensitive ProxyResponse.headers (httpx.Headers)
+    pr = ProxyResponse(
+        {
+            "text": '{"ok": 1}',
+            "status_code": 200,
+            "headers": {"content-type": "application/json", "X-Custom-Header": "val"},
+            "url": "https://example.test/",
+        }
+    )
+    assert isinstance(pr.headers, httpx.Headers)
+    assert pr.headers["Content-Type"] == "application/json"
+    assert pr.headers.get("x-custom-header") == "val"
+    assert pr.json() == {"ok": 1}
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="parity") as aclient:
+                info = await aclient.attach_session(
+                    email="par@example.com",
+                    world="s6-en",
+                    player="ParityHero",
+                    word="Zeta",
+                    cookies={"ikariam": "ck6", "PHPSESSID": "php6"},
+                )
+                ak = info["account_key"]
+                srv_sess = server.session_manager.get_session(ak)
+                srv_sess.s.get = AsyncMock(
+                    return_value=_mock_response(
+                        '<html>city actionRequest: "tok6"</html>', 200, url=srv_sess.urlBase
+                    )
+                )
+                srv_sess.s.post = AsyncMock(
+                    return_value=_mock_response('{"ok": true}', 200, url=srv_sess.urlBase)
+                )
+
+                reg = await aclient.register_legacy_task("lcm_par", ak, os.getpid())
+                tid = reg["task_id"]
+
+                aproxy = aclient.proxy_session(info, task_id=tid)
+                # Synchronous setStatus (no unawaited coroutine RuntimeWarning!)
+                assert not inspect.iscoroutinefunction(aproxy.setStatus)
+                assert aproxy.setStatus("sync-status-on-async-proxy") is None
+                aproxy.updateProcessEntry(tid, info="sync-info")
+                assert aproxy.warmConnections() is None
+                assert isinstance(aproxy._proxy_info, dict)
+                assert aproxy.user_agent
+                assert aproxy.locale
+                assert aproxy.timezone_id
+
+                await asyncio.sleep(0.1)
+                t_after = (await aclient.get_task(tid))["task"]
+                assert t_after["status"] == "sync-status-on-async-proxy"
+                assert t_after["info"] == "sync-info"
+
+                # allow_redirects / follow_redirects forwarded by AsyncProxySession.get & post
+                await aproxy.get("view=city", allow_redirects=False)
+                assert srv_sess.s.get.call_args.kwargs.get("follow_redirects") is False
+                await aproxy.post("view=city", payloadPost={"k": "v"}, follow_redirects=False)
+                assert srv_sess.s.post.call_args.kwargs.get("follow_redirects") is False
+
+                # SyncProxySession parity checks
+                def _sync_checks():
+                    with ExecutorClient(data_dir=tmp_path, client_name="parity-sync") as sclient:
+                        sproxy = sclient.proxy_session(info, task_id=tid)
+                        assert isinstance(sproxy._proxy_info, dict)
+                        assert sproxy.user_agent
+                        assert sproxy.locale
+                        assert sproxy.timezone_id
+                        assert sproxy.warmConnections() is None
+                        sproxy.get("view=city", allow_redirects=False)
+                        sproxy.post("view=city", payloadPost={"k": "v"}, follow_redirects=False)
+
+                await asyncio.to_thread(_sync_checks)
+                assert srv_sess.s.get.call_args.kwargs.get("follow_redirects") is False
+                assert srv_sess.s.post.call_args.kwargs.get("follow_redirects") is False
+                await aclient.update_legacy_task(tid, state="finished")
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_rpc_session_http_and_list_cities_bind_multi_account_contextvars(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    observed = {}
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="ctx-rpc") as client:
+                await client.attach_session(
+                    email="a@example.com",
+                    world="s1-en",
+                    player="Alice",
+                    word="Alpha",
+                    cookies={"ikariam": "cka", "PHPSESSID": "phpa"},
+                )
+                info_b = await client.attach_session(
+                    email="b@example.com",
+                    world="s2-de",
+                    player="Bob",
+                    word="Beta",
+                    cookies={"ikariam": "ckb", "PHPSESSID": "phpb"},
+                )
+                ak_b = info_b["account_key"]
+                sess_b = server.session_manager.get_session(ak_b)
+
+                async def _spy_get(*args, **kwargs):
+                    observed["http_player"] = current_player.get()
+                    observed["http_ak"] = current_account_key.get()
+                    return _mock_response("<html>bob-ok</html>", 200)
+
+                sess_b.s.get = _spy_get
+                await client.session_http(ak_b, "GET", "view=city")
+                assert observed["http_player"] == "Bob"
+                assert observed["http_ak"] == ("b@example.com", "Bob", "2", "de")
+                assert current_player.get() is None
+
+                async def _spy_cities(sess):
+                    observed["cities_player"] = current_player.get()
+                    observed["cities_ak"] = current_account_key.get()
+                    return (["101"], {"101": {"name": "Berlin", "coords": "[10:10]", "tradegood": "2"}})
+
+                with patch("ikabot.helpers.pedirInfo.getIdsOfCities", side_effect=_spy_cities):
+                    res = await client.list_cities(account_key=ak_b)
+                assert res["username"] == "Bob"
+                assert observed["cities_player"] == "Bob"
+                assert observed["cities_ak"] == ("b@example.com", "Bob", "2", "de")
+                assert current_player.get() is None
+        finally:
+            await server.stop()
 
     asyncio.run(_run())

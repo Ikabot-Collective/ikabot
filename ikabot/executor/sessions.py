@@ -9,9 +9,14 @@ import inspect
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ikabot.executor.context import AccountKey
+from ikabot.executor.context import (
+    AccountKey,
+    current_account_key,
+    current_player,
+    current_task_manager,
+)
 from ikabot.executor.protocol import (
     make_account_key,
     normalize_account_key,
@@ -175,9 +180,60 @@ class SessionManager:
         self._lock = threading.RLock()
         self._attach_lock = asyncio.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._bg_tasks: Set[asyncio.Task] = set()
+        self._deferred_sessions: List[Any] = []
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+
+    def get_word_for_account(self, account_key: Any) -> Optional[str]:
+        """Return friendly world name (``word``) for an attached account, if known."""
+        try:
+            ak = normalize_account_key(account_key)
+        except ValueError:
+            return None
+        with self._lock:
+            entry = self._sessions.get(ak)
+            if entry is None:
+                return None
+            word = getattr(entry.session, "word", None)
+            return str(word) if word else None
+
+    def _spawn_bg_task(self, coro: Any, *, name: Optional[str] = None) -> None:
+        """Schedule a background coroutine with a strong reference until completion."""
+        loop = self._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+                self._loop = loop
+            except RuntimeError:
+                loop = None
+        if loop is None or loop.is_closed():
+            if inspect.iscoroutine(coro):
+                coro.close()
+            return
+
+        def _create() -> None:
+            if loop.is_closed():
+                if inspect.iscoroutine(coro):
+                    coro.close()
+                return
+            task = loop.create_task(coro, name=name)
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+        try:
+            running = asyncio.get_running_loop()
+            if running is loop:
+                _create()
+                return
+        except RuntimeError:
+            pass
+        try:
+            loop.call_soon_threadsafe(_create)
+        except RuntimeError:
+            if inspect.iscoroutine(coro):
+                coro.close()
 
     def _summary(self, entry: _SessionEntry) -> Dict[str, Any]:
         sess = entry.session
@@ -213,16 +269,50 @@ class SessionManager:
         session.on_expired = lambda _sess, reason, key=ak: self.handle_session_expired_threadsafe(
             key, reason
         )
+        old_session = None
         with self._lock:
             old = self._sessions.get(ak)
             if old is not None and old.session is not session:
-                self._schedule_close_session(old.session)
+                old_session = old.session
             entry = _SessionEntry(account_key=ak, session=session, state="active")
             self._sessions[ak] = entry
             summary = self._summary(entry)
+        if old_session is not None:
+            self._close_or_defer_session(ak, old_session)
         if emit_event:
             self._event_bus.emit_threadsafe("session_attached", summary)
         return summary
+
+    def _close_or_defer_session(self, ak: AccountKey, session: Any) -> None:
+        """Close ``session`` immediately unless running tasks still reference it;
+        otherwise defer ``aclose()`` until those tasks complete.
+        """
+        running_tasks = self._task_manager.get_running_asyncio_tasks(ak)
+        if running_tasks:
+            with self._lock:
+                self._deferred_sessions.append(session)
+            self._spawn_bg_task(
+                self._wait_and_close_session(session, running_tasks),
+                name="defer-close-session",
+            )
+            return
+        self._schedule_close_session(session)
+
+    async def _wait_and_close_session(
+        self, session: Any, tasks: List[asyncio.Task]
+    ) -> None:
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with self._lock:
+                try:
+                    self._deferred_sessions.remove(session)
+                except ValueError:
+                    pass
+            await self._aclose_session(session)
 
     def _schedule_close_session(self, session: Any) -> None:
         if hasattr(session, "aclose") and inspect.iscoroutinefunction(session.aclose):
@@ -230,13 +320,11 @@ class SessionManager:
             if loop is None:
                 try:
                     loop = asyncio.get_running_loop()
+                    self._loop = loop
                 except RuntimeError:
                     loop = None
             if loop is not None and not loop.is_closed():
-                try:
-                    loop.call_soon_threadsafe(lambda: loop.create_task(self._aclose_session(session)))
-                except RuntimeError:
-                    pass
+                self._spawn_bg_task(self._aclose_session(session), name="close-session")
                 return
         self._close_http_session(session)
 
@@ -393,6 +481,54 @@ class SessionManager:
             "accounts": formatted,
         }
 
+    async def _call_from_saved_with_context(
+        self,
+        *,
+        mail: Optional[str],
+        world: Optional[str],
+        server: Optional[str],
+        player: Optional[str],
+        account_id: Optional[Any] = None,
+        user_agent: Optional[str] = None,
+        locale: Optional[str] = None,
+        gf_lang: Optional[str] = None,
+        timezone_id: Optional[str] = None,
+        account_key: Optional[AccountKey] = None,
+    ) -> Any:
+        want_mundo, want_servidor, _ = parse_world_spec(world, server)
+        ctx_ak = account_key
+        if ctx_ak is None and player and want_mundo and want_servidor:
+            ctx_ak = make_account_key(mail, player, want_mundo, want_servidor)
+        ctx_player = player or (ctx_ak[1] if ctx_ak and ctx_ak[1] else None)
+
+        from_saved_kwargs: Dict[str, Any] = {
+            "mail": mail,
+            "world": world,
+            "server": server,
+            "player": player,
+        }
+        if account_id is not None:
+            from_saved_kwargs["account_id"] = account_id
+        if user_agent is not None:
+            from_saved_kwargs["user_agent"] = user_agent
+        if locale is not None:
+            from_saved_kwargs["locale"] = locale
+        if gf_lang is not None:
+            from_saved_kwargs["gf_lang"] = gf_lang
+        if timezone_id is not None:
+            from_saved_kwargs["timezone_id"] = timezone_id
+
+        tok_player = current_player.set(ctx_player)
+        tok_ak = current_account_key.set(ctx_ak)
+        tok_tm = current_task_manager.set(self._task_manager)
+        try:
+            sess_res = Session.from_saved(**from_saved_kwargs)
+            return await sess_res if inspect.isawaitable(sess_res) else sess_res
+        finally:
+            current_task_manager.reset(tok_tm)
+            current_account_key.reset(tok_ak)
+            current_player.reset(tok_player)
+
     async def attach_session(
         self,
         *,
@@ -411,6 +547,7 @@ class SessionManager:
         account_group: Optional[str] = None,
         word: Optional[str] = None,
         verify: bool = False,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """Attach or refresh one game account in SessionManager."""
         if cookies is not None:
@@ -433,42 +570,36 @@ class SessionManager:
                     "attach_session with cookies requires player, world (mundo), and server (servidor)."
                 )
             async with self._attach_lock:
-                sess_res = Session.from_cookies(
-                    mail=email or "",
-                    username=player,
-                    mundo=want_mundo,
-                    servidor=want_servidor,
-                    cookies=cookies,
-                    user_agent=user_agent,
-                    locale=locale,
-                    gf_lang=gf_lang,
-                    timezone_id=timezone_id,
-                    account=account,
-                    login_servidor=login_servidor,
-                    account_group=account_group,
-                    word=word,
-                    verify=verify,
-                )
-                sess = await sess_res if inspect.isawaitable(sess_res) else sess_res
+                ctx_ak = make_account_key(email or "", player, want_mundo, want_servidor)
+                tok_player = current_player.set(player)
+                tok_ak = current_account_key.set(ctx_ak)
+                tok_tm = current_task_manager.set(self._task_manager)
+                try:
+                    sess_res = Session.from_cookies(
+                        mail=email or "",
+                        username=player,
+                        mundo=want_mundo,
+                        servidor=want_servidor,
+                        cookies=cookies,
+                        user_agent=user_agent,
+                        locale=locale,
+                        gf_lang=gf_lang,
+                        timezone_id=timezone_id,
+                        account=account,
+                        login_servidor=login_servidor,
+                        account_group=account_group,
+                        word=word,
+                        verify=verify,
+                    )
+                    sess = await sess_res if inspect.isawaitable(sess_res) else sess_res
+                finally:
+                    current_task_manager.reset(tok_tm)
+                    current_account_key.reset(tok_ak)
+                    current_player.reset(tok_player)
                 return self.register_session(sess, emit_event=True)
 
-        # Fast path: reuse active attached session if uniquely matched
-        with self._lock:
-            active_matches = [
-                entry
-                for entry in self._sessions.values()
-                if entry.state == "active"
-                and _session_matches(entry.session, email, world, server, player, account_id)
-            ]
-        if len(active_matches) == 1:
-            return self._summary(active_matches[0])
-        if len(active_matches) > 1:
-            raise ValueError(
-                "Multiple active sessions match; please specify email, world, server, player, or account_id."
-            )
-
-        # Serialize from_saved() check-and-login to avoid concurrent duplicate loginLink calls
-        async with self._attach_lock:
+        # Fast path: reuse active attached session if uniquely matched (unless force_refresh)
+        if not force_refresh:
             with self._lock:
                 active_matches = [
                     entry
@@ -483,14 +614,34 @@ class SessionManager:
                     "Multiple active sessions match; please specify email, world, server, player, or account_id."
                 )
 
-            sess_res = Session.from_saved(
+        # Serialize from_saved() check-and-login to avoid concurrent duplicate loginLink calls
+        async with self._attach_lock:
+            if not force_refresh:
+                with self._lock:
+                    active_matches = [
+                        entry
+                        for entry in self._sessions.values()
+                        if entry.state == "active"
+                        and _session_matches(entry.session, email, world, server, player, account_id)
+                    ]
+                if len(active_matches) == 1:
+                    return self._summary(active_matches[0])
+                if len(active_matches) > 1:
+                    raise ValueError(
+                        "Multiple active sessions match; please specify email, world, server, player, or account_id."
+                    )
+
+            sess = await self._call_from_saved_with_context(
                 mail=email,
                 world=world,
                 server=server,
                 player=player,
                 account_id=account_id,
+                user_agent=user_agent,
+                locale=locale,
+                gf_lang=gf_lang,
+                timezone_id=timezone_id,
             )
-            sess = await sess_res if inspect.isawaitable(sess_res) else sess_res
             return self.register_session(sess, emit_event=True)
 
     async def get_or_create_session(
@@ -522,13 +673,13 @@ class SessionManager:
                         )
                     return entry.session
                 ak_mail, ak_user, ak_mundo, ak_srv = ak
-                sess_res = Session.from_saved(
+                sess = await self._call_from_saved_with_context(
                     mail=ak_mail or None,
                     world=f"s{ak_mundo}-{ak_srv}" if ak_mundo and ak_srv else None,
                     server=ak_srv or None,
                     player=ak_user or None,
+                    account_key=ak,
                 )
-                sess = await sess_res if inspect.isawaitable(sess_res) else sess_res
                 self.register_session(sess, emit_event=True)
                 return sess
 
@@ -561,13 +712,12 @@ class SessionManager:
                     "Multiple active sessions match; please specify --email, --world and/or --player."
                 )
 
-            sess_res = Session.from_saved(
+            sess = await self._call_from_saved_with_context(
                 mail=email,
                 world=world,
                 server=server,
                 player=player,
             )
-            sess = await sess_res if inspect.isawaitable(sess_res) else sess_res
             self.register_session(sess, emit_event=True)
             return sess
 
@@ -587,7 +737,11 @@ class SessionManager:
         with self._lock:
             removed = self._sessions.pop(ak, None)
         if removed is not None:
-            await self._aclose_session(removed.session)
+            running_tasks = self._task_manager.get_running_asyncio_tasks(ak)
+            if running_tasks:
+                self._close_or_defer_session(ak, removed.session)
+            else:
+                await self._aclose_session(removed.session)
 
         payload = {
             "detached": True,
@@ -612,30 +766,10 @@ class SessionManager:
         # Immediately wake any sleeping sync tasks belonging ONLY to this account
         pre_cancelled = self._task_manager.signal_cancel_account(ak)
 
-        loop = self._loop
-        if loop is None:
-            try:
-                loop = asyncio.get_running_loop()
-                self._loop = loop
-            except RuntimeError:
-                return
-        if loop.is_closed():
-            return
-        try:
-            running = asyncio.get_running_loop()
-            if running is loop:
-                loop.create_task(self._complete_session_expired(ak, reason, pre_cancelled=pre_cancelled))
-                return
-        except RuntimeError:
-            pass
-        try:
-            loop.call_soon_threadsafe(
-                lambda: loop.create_task(
-                    self._complete_session_expired(ak, reason, pre_cancelled=pre_cancelled)
-                )
-            )
-        except RuntimeError:
-            pass
+        self._spawn_bg_task(
+            self._complete_session_expired(ak, reason, pre_cancelled=pre_cancelled),
+            name=f"session-expired-{ak[1]}",
+        )
 
     async def handle_session_expired(
         self, account_key: Any, reason: str = "session_expired"
@@ -703,12 +837,28 @@ class SessionManager:
         with self._lock:
             entries = list(self._sessions.values())
             self._sessions.clear()
+            deferred = list(self._deferred_sessions)
+            self._deferred_sessions.clear()
+
+        bg = [t for t in list(self._bg_tasks) if not t.done()]
+        for t in bg:
+            t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
+        self._bg_tasks.clear()
+
         for entry in entries:
             await self._aclose_session(entry.session)
+        for sess in deferred:
+            await self._aclose_session(sess)
 
     def close_all(self) -> None:
         with self._lock:
             entries = list(self._sessions.values())
             self._sessions.clear()
+            deferred = list(self._deferred_sessions)
+            self._deferred_sessions.clear()
         for entry in entries:
             self._schedule_close_session(entry.session)
+        for sess in deferred:
+            self._schedule_close_session(sess)

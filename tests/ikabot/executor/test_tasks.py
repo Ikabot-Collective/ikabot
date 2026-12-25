@@ -7,8 +7,9 @@ import subprocess
 import sys
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import psutil
 import pytest
 
 from ikabot.executor.context import (
@@ -442,3 +443,108 @@ def test_sync_task_receives_sync_session_bridge_for_async_session(tmp_path, monk
             await sess.aclose()
 
     asyncio.run(_run())
+
+
+def test_task_manager_prepare_contextvars_finished_cap_and_friendly_word_filter():
+    async def _run():
+        bus = EventBus()
+        tm = TaskManager(bus, max_finished_tasks=3)
+        sess_a = _DummySession(mail="a@test.com", username="Alice", mundo="1", servidor="en")
+        sess_a.word = "Alpha"
+        sess_b = _DummySession(mail="b@test.com", username="Bob", mundo="2", servidor="de")
+        sess_b.word = "Beta"
+
+        prep_ctx = {}
+
+        async def _prep(session, val=1):
+            prep_ctx["player"] = current_player.get()
+            prep_ctx["ak"] = current_account_key.get()
+            prep_ctx["in_executor"] = in_executor()
+            return {"val": val}
+
+        @task("_test_ctx_prep", prepare=_prep)
+        async def quick_t(session, val=1):
+            return None
+
+        @task("_test_keep_running")
+        async def running_t(session):
+            await async_wait(60)
+
+        try:
+            # 1. prepare() binds ContextVars and resets them afterwards
+            r0 = await tm.start_task_by_name(sess_a, "_test_ctx_prep", {"val": 5})
+            assert prep_ctx == {
+                "player": "Alice",
+                "ak": ("a@test.com", "Alice", "1", "en"),
+                "in_executor": True,
+            }
+            assert current_player.get() is None
+            assert current_account_key.get() is None
+            await r0._asyncio_task
+
+            # 2. Friendly world name filtering works for both native & legacy tasks
+            #    while preserving exact 13-key TaskRecord.to_dict() schema!
+            tm.set_word_lookup(lambda ak: "Beta" if ak[1] == "Bob" else "Alpha")
+            r_run_a = await tm.start_task(sess_a, running_t, action="_test_keep_running")
+            r_run_b = await tm.start_task(sess_b, running_t, action="_test_keep_running")
+            assert set(r_run_a.to_dict().keys()) == {
+                "task_id", "pid", "action", "account_key", "status", "state",
+                "kind", "date", "finished_at", "config", "info", "error", "os_pid",
+            }
+            alpha_tasks = tm.list_tasks(world="Alpha")
+            beta_tasks = tm.list_tasks(world="beta")
+            assert [t["task_id"] for t in alpha_tasks] == [r_run_a.task_id]
+            assert [t["task_id"] for t in beta_tasks] == [r_run_b.task_id]
+
+            # 3. Finished task cap (max_finished_tasks=3) evicts oldest terminal tasks
+            #    and never evicts running tasks
+            finished_ids = [r0.task_id]
+            for i in range(5):
+                rec = await tm.start_task(sess_a, quick_t, action="_test_ctx_prep", config={"val": i})
+                await rec._asyncio_task
+                finished_ids.append(rec.task_id)
+
+            all_recs = tm.list_tasks(include_finished=True)
+            running_ids = {t["task_id"] for t in all_recs if t["state"] == "running"}
+            retained_finished_ids = [t["task_id"] for t in all_recs if t["state"] != "running"]
+            assert running_ids == {r_run_a.task_id, r_run_b.task_id}
+            assert len(retained_finished_ids) == 3
+            assert retained_finished_ids == finished_ids[-3:]
+        finally:
+            await tm.stop_all()
+            _TASK_REGISTRY.pop("_test_ctx_prep", None)
+            _TASK_REGISTRY.pop("_test_keep_running", None)
+
+    asyncio.run(_run())
+
+
+def test_reap_legacy_processes_access_denied_stays_alive_and_zombie_reaped():
+    bus = EventBus()
+    tm = TaskManager(bus)
+
+    r_denied = tm.register_legacy_task(
+        action="lcm_denied",
+        account_key=("a@test.com", "Alice", "1", "en"),
+        os_pid=60001,
+    )
+    r_zombie = tm.register_legacy_task(
+        action="lcm_zombie",
+        account_key=("a@test.com", "Alice", "1", "en"),
+        os_pid=60002,
+    )
+
+    zombie_proc = MagicMock()
+    zombie_proc.status.return_value = psutil.STATUS_ZOMBIE
+    zombie_proc.is_running.return_value = True
+
+    def _fake_process(pid):
+        if pid == 60001:
+            raise psutil.AccessDenied(pid)
+        return zombie_proc
+
+    with patch("ikabot.executor.protocol.psutil.Process", side_effect=_fake_process):
+        reaped = tm.reap_legacy_processes()
+
+    assert r_denied.state == "running"
+    assert r_zombie.state == "finished"
+    assert reaped == [r_zombie.task_id]

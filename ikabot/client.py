@@ -19,12 +19,17 @@ import json
 import os
 import socket
 import threading
-from typing import Any, AsyncIterator, Deque, Dict, Iterable, List, Optional, Tuple, Union
+import time
+from typing import Any, AsyncIterator, Deque, Dict, Iterable, List, Optional, Set, Tuple, Union
 
+import httpx
+
+from ikabot import config
 from ikabot.executor.daemon import ensure_executor_running
 from ikabot.executor.protocol import (
     ERR_INTERNAL,
     STREAM_READER_LIMIT,
+    ProtocolError,
     RPCError,
     account_key_to_list,
     async_read_message,
@@ -50,9 +55,10 @@ def _resolve_endpoint(
 ) -> Tuple[str, int, str]:
     if host and port and authkey:
         return str(host), int(port), str(authkey)
-    info = read_executor_info(data_dir=data_dir)
-    if info is None and auto_start:
+    if auto_start:
         info = ensure_executor_running(data_dir=data_dir)
+    else:
+        info = read_executor_info(data_dir=data_dir)
     if info is None:
         raise ConnectionError("Ikabot Executor is not running (executor.json not found).")
     return (
@@ -62,11 +68,20 @@ def _resolve_endpoint(
     )
 
 
+def _extract_allow_redirects(kwargs: Dict[str, Any], default: bool = True) -> bool:
+    if "allow_redirects" in kwargs and kwargs["allow_redirects"] is not None:
+        return bool(kwargs["allow_redirects"])
+    if "follow_redirects" in kwargs and kwargs["follow_redirects"] is not None:
+        return bool(kwargs["follow_redirects"])
+    return default
+
+
 def _extract_proxy_meta(
     account_key_or_info: Union[Dict[str, Any], Tuple[Any, ...], List[Any]],
     word: Optional[str] = None,
     host: Optional[str] = None,
 ) -> Dict[str, Any]:
+    info: Dict[str, Any] = {}
     if isinstance(account_key_or_info, dict):
         info = account_key_or_info
         if "account_key" in info:
@@ -87,6 +102,16 @@ def _extract_proxy_meta(
         resolved_word = word or f"s{ak[2]}-{ak[3]}"
         resolved_host = host or f"s{ak[2]}-{ak[3]}.ikariam.gameforge.com"
 
+    raw_proxy = info.get("proxy")
+    proxy_info = (
+        dict(raw_proxy)
+        if isinstance(raw_proxy, dict)
+        else {"set": False, "conf": {}}
+    )
+    default_ua = config.user_agents[0] if config.user_agents else "Mozilla/5.0"
+    user_agent = str(info.get("user_agent") or default_ua)
+    api_user_agent = str(info.get("api_user_agent") or user_agent)
+
     return {
         "account_key": ak,
         "mail": ak[0],
@@ -96,16 +121,24 @@ def _extract_proxy_meta(
         "word": resolved_word,
         "host": resolved_host,
         "urlBase": f"https://{resolved_host}/index.php?",
+        "proxy": proxy_info,
+        "user_agent": user_agent,
+        "api_user_agent": api_user_agent,
+        "locale": str(info.get("locale") or config.IKABOT_LOCALE),
+        "gf_lang": str(info.get("gf_lang") or config.IKABOT_GF_LANG),
+        "timezone_id": str(info.get("timezone_id") or config.IKABOT_TIMEZONE_ID),
+        "login_servidor": str(info.get("login_servidor") or ak[3]),
+        "account_group": str(info.get("account_group") or f"{ak[3]}_{ak[2]}"),
     }
 
 
 class ProxyResponse:
-    """Lightweight requests.Response-compatible object returned by ProxySession."""
+    """Lightweight httpx/requests-compatible response object returned by ProxySession."""
 
     def __init__(self, payload: Dict[str, Any]):
         self.text: str = str(payload.get("text", ""))
         self.status_code: int = int(payload.get("status_code", 200))
-        self.headers: Dict[str, Any] = dict(payload.get("headers") or {})
+        self.headers: httpx.Headers = httpx.Headers(payload.get("headers") or {})
         self.url: str = str(payload.get("url", ""))
         self.history: List[Any] = []
         body_b64 = payload.get("body_b64")
@@ -146,6 +179,7 @@ class AsyncExecutorClient:
 
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
+        self._connect_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self._reader_task: Optional[asyncio.Task] = None
         self._pending: Dict[int, asyncio.Future] = {}
@@ -170,40 +204,46 @@ class AsyncExecutorClient:
         if self._connected:
             return self.auth_info or {}
 
-        if self.auto_start and not (self._host and self._port and self._authkey):
-            info = await asyncio.to_thread(ensure_executor_running, data_dir=self._data_dir)
-            host, port, authkey = str(info["host"]), int(info["port"]), str(info["authkey"])
-        else:
-            host, port, authkey = _resolve_endpoint(
-                data_dir=self._data_dir,
-                host=self._host,
-                port=self._port,
-                authkey=self._authkey,
-                auto_start=False,
-            )
+        async with self._connect_lock:
+            if self._connected:
+                return self.auth_info or {}
 
-        self._closed = False
-        self._event_queue = asyncio.Queue(maxsize=self._event_queue_size)
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, limit=STREAM_READER_LIMIT),
-            timeout=timeout,
-        )
-        self._reader = reader
-        self._writer = writer
-        self._connected = True
-        self._reader_task = asyncio.create_task(self._reader_loop(), name=f"ikabot-client-{self.client_name}")
+            if self.auto_start and not (self._host and self._port and self._authkey):
+                info = await asyncio.to_thread(ensure_executor_running, data_dir=self._data_dir)
+                host, port, authkey = str(info["host"]), int(info["port"]), str(info["authkey"])
+            else:
+                host, port, authkey = _resolve_endpoint(
+                    data_dir=self._data_dir,
+                    host=self._host,
+                    port=self._port,
+                    authkey=self._authkey,
+                    auto_start=False,
+                )
 
-        try:
-            self.auth_info = await self._send_rpc(
-                "auth",
-                {"authkey": authkey, "client_name": self.client_name},
-                top_authkey=authkey,
+            self._closed = False
+            self._event_queue = asyncio.Queue(maxsize=self._event_queue_size)
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, limit=STREAM_READER_LIMIT),
                 timeout=timeout,
             )
-            return self.auth_info
-        except Exception:
-            await self.close()
-            raise
+            self._reader = reader
+            self._writer = writer
+            self._connected = True
+            self._reader_task = asyncio.create_task(
+                self._reader_loop(), name=f"ikabot-client-{self.client_name}"
+            )
+
+            try:
+                self.auth_info = await self._send_rpc(
+                    "auth",
+                    {"authkey": authkey, "client_name": self.client_name},
+                    top_authkey=authkey,
+                    timeout=timeout,
+                )
+                return self.auth_info
+            except Exception:
+                await self.close()
+                raise
 
     async def close(self) -> None:
         if self._closed and not self._connected:
@@ -284,6 +324,15 @@ class AsyncExecutorClient:
             self._fail_pending(ConnectionError(f"Connection lost: {exc}"))
         finally:
             self._connected = False
+            writer = self._writer
+            self._writer = None
+            self._reader = None
+            if writer is not None:
+                try:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+                except Exception:
+                    pass
             self._fail_pending(ConnectionError("Disconnected from Executor."))
             self._push_event_sentinel()
 
@@ -310,7 +359,10 @@ class AsyncExecutorClient:
 
         try:
             async with self._write_lock:
-                await async_write_message(self._writer, req)
+                writer = self._writer
+                if not self._connected or writer is None or writer.is_closing():
+                    raise ConnectionError("Not connected to Executor.")
+                await async_write_message(writer, req)
             resp = await asyncio.wait_for(fut, timeout=timeout)
         except Exception:
             self._pending.pop(req_id, None)
@@ -363,8 +415,13 @@ class AsyncExecutorClient:
     async def list_lobby_accounts(self, email: str) -> Dict[str, Any]:
         return await self.call("list_lobby_accounts", {"email": email})
 
-    async def attach_session(self, **kwargs: Any) -> Dict[str, Any]:
-        return await self.call("attach_session", {k: v for k, v in kwargs.items() if v is not None})
+    async def attach_session(
+        self, *, force_refresh: bool = False, **kwargs: Any
+    ) -> Dict[str, Any]:
+        params = {k: v for k, v in kwargs.items() if v is not None}
+        if force_refresh:
+            params["force_refresh"] = True
+        return await self.call("attach_session", params)
 
     async def detach_session(
         self, account_key: Any, *, stop_tasks: bool = False
@@ -720,23 +777,38 @@ class ExecutorClient:
         req = make_request(req_id, action, params or {}, authkey=top_authkey)
         if action == "auth" and "client_name" in (params or {}):
             req["client_name"] = params["client_name"]
-        sync_write_message(self._sock, req)
 
-        while True:
-            msg = sync_read_message(self._rfile)
-            if msg is None:
+        try:
+            sync_write_message(self._sock, req)
+
+            while True:
+                msg = sync_read_message(self._rfile)
+                if msg is None:
+                    self.close()
+                    raise ConnectionError("Executor closed the connection.")
+                if msg.get("type") == "event":
+                    self._buffered_events.append(msg)
+                    continue
+                if msg.get("id") == req_id:
+                    if msg.get("status") != "ok":
+                        raise RPCError(
+                            msg.get("error", "Unknown RPC error"),
+                            code=msg.get("code", ERR_INTERNAL),
+                        )
+                    return msg.get("result") or {}
+                # Unmatched / out-of-order response frame: close to prevent stream desync
                 self.close()
-                raise ConnectionError("Executor closed the connection.")
-            if msg.get("type") == "event":
-                self._buffered_events.append(msg)
-                continue
-            if msg.get("id") == req_id or msg.get("type") == "response":
-                if msg.get("status") != "ok":
+                if msg.get("id") is None and msg.get("status") == "error":
                     raise RPCError(
                         msg.get("error", "Unknown RPC error"),
                         code=msg.get("code", ERR_INTERNAL),
                     )
-                return msg.get("result") or {}
+                raise ProtocolError(
+                    f"Unexpected RPC response id {msg.get('id')!r} (expected {req_id!r})."
+                )
+        except (OSError, TimeoutError, ProtocolError):
+            self.close()
+            raise
 
     def call(
         self, action: str, params: Optional[Dict[str, Any]] = None
@@ -749,17 +821,31 @@ class ExecutorClient:
     def next_event(self, timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Read the next pushed event (returns None on timeout or EOF)."""
         with self._lock:
-            if self._buffered_events:
-                return self._buffered_events.popleft()
+            while self._buffered_events:
+                ev = self._buffered_events.popleft()
+                if isinstance(ev, dict) and ev.get("type") == "event":
+                    return ev
             if self._sock is None or self._rfile is None:
                 return None
             old_timeout = self._sock.gettimeout()
+            deadline = (time.monotonic() + timeout) if timeout is not None else None
             try:
-                if timeout is not None:
-                    self._sock.settimeout(timeout)
-                msg = sync_read_message(self._rfile)
-                return msg
-            except socket.timeout:
+                while True:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return None
+                        self._sock.settimeout(remaining)
+                    msg = sync_read_message(self._rfile)
+                    if msg is None:
+                        self.close()
+                        return None
+                    if msg.get("type") == "event":
+                        return msg
+            except (socket.timeout, TimeoutError):
+                return None
+            except (OSError, ProtocolError):
+                self.close()
                 return None
             finally:
                 if self._sock is not None:
@@ -828,8 +914,13 @@ class ExecutorClient:
     def list_lobby_accounts(self, email: str) -> Dict[str, Any]:
         return self.call("list_lobby_accounts", {"email": email})
 
-    def attach_session(self, **kwargs: Any) -> Dict[str, Any]:
-        return self.call("attach_session", {k: v for k, v in kwargs.items() if v is not None})
+    def attach_session(
+        self, *, force_refresh: bool = False, **kwargs: Any
+    ) -> Dict[str, Any]:
+        params = {k: v for k, v in kwargs.items() if v is not None}
+        if force_refresh:
+            params["force_refresh"] = True
+        return self.call("attach_session", params)
 
     def detach_session(
         self, account_key: Any, *, stop_tasks: bool = False
@@ -1112,10 +1203,46 @@ class AsyncProxySession:
         self.word = meta["word"]
         self.host = meta["host"]
         self.urlBase = meta["urlBase"]
+        self._proxy_info: Dict[str, Any] = meta["proxy"]
+        self.user_agent: str = meta["user_agent"]
+        self.api_user_agent: str = meta["api_user_agent"]
+        self.locale: str = meta["locale"]
+        self.gf_lang: str = meta["gf_lang"]
+        self.timezone_id: str = meta["timezone_id"]
+        self.login_servidor: str = meta["login_servidor"]
+        self.account_group: str = meta["account_group"]
         self.padre = True
         self.logged = True
         self._task_id = task_id
+        self._last_status: str = ""
+        self._bg_tasks: Set[asyncio.Task] = set()
         self.logger = getLogger(__name__)
+
+    def _schedule_async_task_update(
+        self,
+        task_id: int,
+        *,
+        status: Optional[str] = None,
+        info: Optional[str] = None,
+    ) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if loop.is_closed():
+            return
+
+        async def _send() -> None:
+            try:
+                await self._executor_client.update_legacy_task(
+                    task_id, status=status, info=info
+                )
+            except Exception:
+                pass
+
+        task = loop.create_task(_send())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def get(
         self,
@@ -1136,6 +1263,7 @@ class AsyncProxySession:
             no_index=noIndex,
             full_response=fullResponse,
             no_query=noQuery,
+            allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
@@ -1160,6 +1288,7 @@ class AsyncProxySession:
             no_index=noIndex,
             full_response=fullResponse,
             no_query=noQuery,
+            allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
@@ -1174,6 +1303,11 @@ class AsyncProxySession:
         noQuery: bool = False,
         **_kwargs: Any,
     ) -> ProxyResponse:
+        redirects = (
+            bool(_kwargs["follow_redirects"])
+            if "follow_redirects" in _kwargs and _kwargs["follow_redirects"] is not None
+            else bool(allow_redirects)
+        )
         res = await self._executor_client.session_http(
             self.account_key,
             method,
@@ -1184,13 +1318,16 @@ class AsyncProxySession:
             full_response=True,
             no_query=noQuery,
             raw=True,
-            allow_redirects=allow_redirects,
+            allow_redirects=redirects,
         )
         return ProxyResponse(res)
 
     async def getSessionData(self) -> Dict[str, Any]:
         res = await self._executor_client.session_data_get(self.account_key)
-        return res.get("data") or {}
+        data = res.get("data") or {}
+        if isinstance(data, dict) and isinstance(data.get("proxy"), dict):
+            self._proxy_info = dict(data["proxy"])
+        return data
 
     async def setSessionData(
         self,
@@ -1198,6 +1335,8 @@ class AsyncProxySession:
         shared: bool = False,
         keep_process_list: bool = True,
     ) -> None:
+        if isinstance(sessionData, dict) and isinstance(sessionData.get("proxy"), dict):
+            self._proxy_info = dict(sessionData["proxy"])
         await self._executor_client.session_data_set(
             self.account_key,
             sessionData,
@@ -1205,12 +1344,28 @@ class AsyncProxySession:
             keep_process_list=keep_process_list,
         )
 
+    async def deleteSessionData(self) -> None:
+        await self.setSessionData({}, keep_process_list=False)
+
     async def import_ikariam_cookie(self, cookie: str) -> Dict[str, Any]:
         return await self._executor_client.session_import_cookie(self.account_key, cookie)
 
-    async def setStatus(self, message: str) -> None:
+    def setStatus(self, message: str) -> None:
+        """Synchronously update task status (matches ``AsyncSession.setStatus``)."""
+        self._last_status = str(message)
         if self._task_id is not None:
-            await self._executor_client.update_legacy_task(self._task_id, status=str(message))
+            self._schedule_async_task_update(self._task_id, status=self._last_status)
+
+    def updateProcessEntry(self, pid: int, **fields: Any) -> None:
+        tid = self._task_id if self._task_id is not None else pid
+        status = fields.get("status")
+        info = fields.get("info")
+        if status is not None or info is not None:
+            self._schedule_async_task_update(tid, status=status, info=info)
+
+    def warmConnections(self, count: int = 6) -> None:
+        """No-op retained for ``AsyncSession`` API parity."""
+        return None
 
     def isExpired(self, html: str) -> bool:
         return "index.php?logout" in html or '<a class="logout"' in html
@@ -1241,9 +1396,18 @@ class SyncProxySession:
         self.word = meta["word"]
         self.host = meta["host"]
         self.urlBase = meta["urlBase"]
+        self._proxy_info: Dict[str, Any] = meta["proxy"]
+        self.user_agent: str = meta["user_agent"]
+        self.api_user_agent: str = meta["api_user_agent"]
+        self.locale: str = meta["locale"]
+        self.gf_lang: str = meta["gf_lang"]
+        self.timezone_id: str = meta["timezone_id"]
+        self.login_servidor: str = meta["login_servidor"]
+        self.account_group: str = meta["account_group"]
         self.padre = True
         self.logged = True
         self._task_id = task_id
+        self._last_status: str = ""
         self.logger = getLogger(__name__)
 
     def get(
@@ -1265,6 +1429,7 @@ class SyncProxySession:
             no_index=noIndex,
             full_response=fullResponse,
             no_query=noQuery,
+            allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
@@ -1289,6 +1454,7 @@ class SyncProxySession:
             no_index=noIndex,
             full_response=fullResponse,
             no_query=noQuery,
+            allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
@@ -1303,6 +1469,11 @@ class SyncProxySession:
         noQuery: bool = False,
         **_kwargs: Any,
     ) -> ProxyResponse:
+        redirects = (
+            bool(_kwargs["follow_redirects"])
+            if "follow_redirects" in _kwargs and _kwargs["follow_redirects"] is not None
+            else bool(allow_redirects)
+        )
         res = self._executor_client.session_http(
             self.account_key,
             method,
@@ -1313,13 +1484,16 @@ class SyncProxySession:
             full_response=True,
             no_query=noQuery,
             raw=True,
-            allow_redirects=allow_redirects,
+            allow_redirects=redirects,
         )
         return ProxyResponse(res)
 
     def getSessionData(self) -> Dict[str, Any]:
         res = self._executor_client.session_data_get(self.account_key)
-        return res.get("data") or {}
+        data = res.get("data") or {}
+        if isinstance(data, dict) and isinstance(data.get("proxy"), dict):
+            self._proxy_info = dict(data["proxy"])
+        return data
 
     def setSessionData(
         self,
@@ -1327,6 +1501,8 @@ class SyncProxySession:
         shared: bool = False,
         keep_process_list: bool = True,
     ) -> None:
+        if isinstance(sessionData, dict) and isinstance(sessionData.get("proxy"), dict):
+            self._proxy_info = dict(sessionData["proxy"])
         self._executor_client.session_data_set(
             self.account_key,
             sessionData,
@@ -1334,12 +1510,16 @@ class SyncProxySession:
             keep_process_list=keep_process_list,
         )
 
+    def deleteSessionData(self) -> None:
+        self.setSessionData({}, keep_process_list=False)
+
     def import_ikariam_cookie(self, cookie: str) -> Dict[str, Any]:
         return self._executor_client.session_import_cookie(self.account_key, cookie)
 
     def setStatus(self, message: str) -> None:
+        self._last_status = str(message)
         if self._task_id is not None:
-            self._executor_client.update_legacy_task(self._task_id, status=str(message))
+            self._executor_client.update_legacy_task(self._task_id, status=self._last_status)
 
     def updateProcessEntry(self, pid: int, **fields: Any) -> None:
         tid = self._task_id if self._task_id is not None else pid
@@ -1350,6 +1530,10 @@ class SyncProxySession:
                 self._executor_client.update_legacy_task(tid, status=status, info=info)
             except Exception:
                 pass
+
+    def warmConnections(self, count: int = 6) -> None:
+        """No-op retained for ``AsyncSession`` API parity."""
+        return None
 
     def isExpired(self, html: str) -> bool:
         return "index.php?logout" in html or '<a class="logout"' in html

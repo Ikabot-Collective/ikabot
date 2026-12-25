@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from decimal import *
 
@@ -41,15 +42,24 @@ def getCacheFile(session):
 
     The data is not sensitive (no cookies), so like ikabot's own log file it
     lives in the OS temp directory (``%temp%`` on Windows, ``/tmp`` on Linux)
-    and is cleaned up by the OS. The name is derived from the account, so
-    different accounts on the same machine never share data.
+    and is cleaned up by the OS. The name is derived from the full canonical
+    account key ``(mail, username, mundo, servidor)``, so different worlds on
+    the same lobby email or token-only accounts never share cache data.
     """
+    key_parts = (
+        str(getattr(session, "mail", "") or "").strip().lower(),
+        str(getattr(session, "username", "") or ""),
+        str(getattr(session, "mundo", "") or ""),
+        str(getattr(session, "servidor", "") or ""),
+    )
     account = hashlib.sha256(
-        ("ikabot-getstatus-" + getattr(session, "mail", "unknown")).encode("utf-8")
+        ("ikabot-getstatus-" + "|".join(key_parts)).encode("utf-8")
     ).hexdigest()[:16]
     filename = "getstatus_{}.json".format(account)
     return (
-        os.getenv("temp") + "/" + filename if isWindows else "/tmp/" + filename
+        os.path.join(os.getenv("temp") or tempfile.gettempdir(), filename)
+        if isWindows
+        else os.path.join("/tmp", filename)
     )
 
 

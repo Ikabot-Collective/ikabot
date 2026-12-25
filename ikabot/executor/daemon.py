@@ -13,18 +13,21 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import psutil
 
 from ikabot.executor.protocol import (
     IKABOT_EXECUTOR_DIR_ENV,
     ExecutorStartupLock,
+    is_pid_alive,
     make_request,
     read_executor_info,
+    reap_child_pid,
     remove_executor_info,
     sync_read_message,
     sync_write_message,
+    track_child_process,
 )
 from ikabot.executor.server import ExecutorServer
 from ikabot.helpers.logging import getLogger
@@ -65,7 +68,7 @@ def is_executor_running(
     if not info:
         return None
     pid = info.get("pid")
-    if not pid or not psutil.pid_exists(int(pid)):
+    if not pid or not is_pid_alive(int(pid)):
         return None
     resp = _send_oneshot(info, "ping", connect_timeout=timeout, read_timeout=timeout)
     if isinstance(resp, dict) and resp.get("status") == "ok":
@@ -140,6 +143,7 @@ def spawn_executor_background(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    track_child_process(proc)
 
     deadline = time.monotonic() + wait_timeout
     while time.monotonic() < deadline:
@@ -179,11 +183,47 @@ def ensure_executor_running(
         status = is_executor_running(data_dir=data_dir)
         if status is not None:
             return status
-        # Clean up any stale executor.json whose PID is dead
+        # Clean up any stale executor.json whose PID is dead or zombie
         stale = read_executor_info(data_dir=data_dir)
-        if stale and not psutil.pid_exists(int(stale["pid"])):
+        if stale and not is_pid_alive(int(stale["pid"])):
             remove_executor_info(expected_pid=int(stale["pid"]), data_dir=data_dir)
         return spawn_executor_background(data_dir=data_dir, wait_timeout=wait_timeout)
+
+
+def _is_executor_process(proc: psutil.Process, info: Dict[str, Any]) -> bool:
+    """Verify ``proc`` plausibly matches the Executor recorded in ``info``.
+
+    Prevents ``stop_executor(force=True)`` from terminating an unrelated process
+    when ``executor.json`` is stale and the OS has recycled the PID.
+    """
+    started_at = info.get("started_at")
+    cmdline_match: Optional[bool] = None
+    try:
+        cmdline = proc.cmdline()
+        if isinstance(cmdline, (list, tuple)) and cmdline:
+            joined = " ".join(str(part) for part in cmdline).lower()
+            cmdline_match = ("ikabot" in joined) or ("executor" in joined)
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return False
+    except (psutil.AccessDenied, Exception):
+        cmdline_match = None
+
+    time_match: Optional[bool] = None
+    if isinstance(started_at, (int, float)) and started_at > 0:
+        try:
+            ct = proc.create_time()
+            if isinstance(ct, (int, float)):
+                time_match = ct <= float(started_at) + 5.0
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return False
+        except (psutil.AccessDenied, Exception):
+            time_match = None
+
+    if cmdline_match is False:
+        return False
+    if cmdline_match is True:
+        return time_match is not False
+    return time_match is True
 
 
 def stop_executor(
@@ -200,44 +240,68 @@ def stop_executor(
     if not info:
         return False
     pid = int(info["pid"])
-    if not psutil.pid_exists(pid):
+    if not is_pid_alive(pid):
+        reap_child_pid(pid)
         remove_executor_info(expected_pid=pid, data_dir=data_dir)
         return False
 
-    _send_oneshot(info, "shutdown", {"force": bool(force)}, connect_timeout=1.5, read_timeout=3.0)
+    resp = _send_oneshot(
+        info, "shutdown", {"force": bool(force)}, connect_timeout=1.5, read_timeout=3.0
+    )
+    rpc_acked = isinstance(resp, dict) and resp.get("status") == "ok"
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not psutil.pid_exists(pid):
+        if not is_pid_alive(pid):
+            reap_child_pid(pid)
             remove_executor_info(expected_pid=pid, data_dir=data_dir)
             return True
-        try:
-            proc = psutil.Process(pid)
-            if proc.status() == psutil.STATUS_ZOMBIE:
-                remove_executor_info(expected_pid=pid, data_dir=data_dir)
-                return True
-        except psutil.NoSuchProcess:
-            remove_executor_info(expected_pid=pid, data_dir=data_dir)
-            return True
-        except Exception:
-            pass
         time.sleep(0.05)
 
     if force:
         try:
             proc = psutil.Process(pid)
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            reap_child_pid(pid)
+            remove_executor_info(expected_pid=pid, data_dir=data_dir)
+            return True
+
+        try:
+            if proc.status() == psutil.STATUS_ZOMBIE:
+                reap_child_pid(pid)
+                remove_executor_info(expected_pid=pid, data_dir=data_dir)
+                return True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            reap_child_pid(pid)
+            remove_executor_info(expected_pid=pid, data_dir=data_dir)
+            return True
+        except psutil.AccessDenied:
+            pass
+
+        if not rpc_acked and not _is_executor_process(proc, info):
+            logger.warning(
+                "Refusing to force-kill PID %d from stale executor.json: process identity mismatch.",
+                pid,
+            )
+            remove_executor_info(expected_pid=pid, data_dir=data_dir)
+            return False
+
+        try:
             proc.terminate()
             try:
                 proc.wait(timeout=2.0)
             except psutil.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=1.0)
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
             pass
+        finally:
+            reap_child_pid(pid)
         remove_executor_info(expected_pid=pid, data_dir=data_dir)
-        return True
+        return not is_pid_alive(pid)
 
-    return not psutil.pid_exists(pid)
+    reap_child_pid(pid)
+    return not is_pid_alive(pid)
 
 
 async def _run_foreground_async(
@@ -257,7 +321,8 @@ async def _run_foreground_async(
         if not loop.is_closed():
             loop.call_soon_threadsafe(server.request_shutdown)
 
-    installed_posix = []
+    installed_posix: List[int] = []
+    saved_win_handlers: List[Tuple[int, Any]] = []
     if os.name != "nt":
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -266,35 +331,49 @@ async def _run_foreground_async(
             except (NotImplementedError, RuntimeError):
                 pass
     else:
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        win_sigs = [signal.SIGINT, signal.SIGTERM]
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            win_sigs.append(sigbreak)
+        for sig in win_sigs:
             try:
-                signal.signal(sig, _on_signal)
+                prev = signal.signal(sig, _on_signal)
+                saved_win_handlers.append((sig, prev))
             except (OSError, ValueError):
                 pass
 
-    skip_lock = os.environ.pop("IKABOT_EXECUTOR_SKIP_LOCK", None) == "1"
-    if skip_lock:
-        existing = is_executor_running(data_dir=data_dir, timeout=1.0)
-        if existing is not None:
-            logger.info("Executor is already running (pid=%s); exiting.", existing.get("pid"))
-            return
-        await server.start()
-    else:
-        with ExecutorStartupLock(data_dir=data_dir, timeout=5.0):
+    started = False
+    try:
+        skip_lock = os.environ.pop("IKABOT_EXECUTOR_SKIP_LOCK", None) == "1"
+        if skip_lock:
             existing = is_executor_running(data_dir=data_dir, timeout=1.0)
             if existing is not None:
                 logger.info("Executor is already running (pid=%s); exiting.", existing.get("pid"))
                 return
             await server.start()
+            started = True
+        else:
+            with ExecutorStartupLock(data_dir=data_dir, timeout=5.0):
+                existing = is_executor_running(data_dir=data_dir, timeout=1.0)
+                if existing is not None:
+                    logger.info("Executor is already running (pid=%s); exiting.", existing.get("pid"))
+                    return
+                await server.start()
+                started = True
 
-    try:
         await server.serve_forever()
     finally:
-        await server.stop()
+        if started:
+            await server.stop()
         for sig in installed_posix:
             try:
                 loop.remove_signal_handler(sig)
             except Exception:
+                pass
+        for sig, prev in saved_win_handlers:
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
                 pass
 
 

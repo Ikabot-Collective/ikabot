@@ -1,6 +1,9 @@
+import os
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from ikabot.helpers import sessionStorage
 from ikabot.helpers.taskConfig import (
     asBool,
     asId,
@@ -8,6 +11,7 @@ from ikabot.helpers.taskConfig import (
     findBuildingPosition,
     getCityById,
     requireNotifications,
+    requireNotificationsAsync,
     requireOwnCity,
 )
 
@@ -97,6 +101,36 @@ class TestRequireNotifications(unittest.TestCase):
     @patch("ikabot.helpers.taskConfig.telegramDataIsValid", return_value=False)
     def test_discord_is_enough(self, _mock_tg, _mock_dc):
         requireNotifications(MagicMock())
+
+
+class TestRequireNotificationsAsyncProxy(unittest.IsolatedAsyncioTestCase):
+    async def test_require_notifications_safe_on_async_proxy_session(self):
+        class FakeAsyncProxy:
+            mail = "a@b.com"
+            username = "U"
+            mundo = "1"
+            servidor = "en"
+            _executor_client = object()
+
+            async def getSessionData(self):
+                return {"shared": {"discord": {"webhookUrl": "https://discord.test/w"}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"HOME": tmp, "USERPROFILE": tmp}):
+                sessionStorage.init_storage()
+                sessionStorage.write_json_file(
+                    sessionStorage.get_global_config_path(),
+                    {
+                        "logLevel": 2,
+                        "telegram": {},
+                        "discord": {"webhookUrl": "https://discord.test/w"},
+                        "custom_modules": {},
+                    },
+                )
+                proxy = FakeAsyncProxy()
+                # Must not leak unawaited coroutine warning and must accept configured Discord
+                requireNotifications(proxy)
+                await requireNotificationsAsync(proxy)
 
 
 if __name__ == "__main__":

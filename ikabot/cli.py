@@ -37,10 +37,11 @@ from ikabot.executor.daemon import (
     run_executor_foreground,
     stop_executor,
 )
-from ikabot.executor.protocol import RPCError, read_executor_info
+from ikabot.executor.protocol import RPCError, is_pid_alive, read_executor_info
 from ikabot.web.session import parse_world_spec
 
 _CLI_SUBCOMMANDS = ("executor", "accounts", "sessions", "tasks")
+_INTERNAL_SUBCOMMANDS = ("_legacy-child",)
 _CLI_FLAGS = (
     "--task",
     "--email",
@@ -50,19 +51,47 @@ _CLI_FLAGS = (
     "--batch",
     "--cities",
     "--server",
+    "--data-dir",
+    "--json",
     "--help",
     "-h",
 )
 _BATCH_ENTRY_KEYS = ("task", "config", "email", "world", "server", "player")
 
 
+def _leading_subcommand(args_list: Sequence[str]) -> Optional[str]:
+    """Return the CLI subcommand name if ``args_list`` begins with one,
+    optionally preceded only by leading common flags (``--data-dir`` / ``--json``).
+    """
+    idx = 0
+    n = len(args_list)
+    while idx < n:
+        tok = args_list[idx]
+        if tok == "--json":
+            idx += 1
+            continue
+        if tok == "--data-dir":
+            idx += 2
+            continue
+        if tok.startswith("--data-dir="):
+            idx += 1
+            continue
+        if tok in _CLI_SUBCOMMANDS:
+            return tok
+        return None
+    return None
+
+
 def is_cli_invocation(argv: Sequence[str]) -> bool:
-    """Return True iff ``argv`` invokes CLI mode (subcommand at ``argv[1]`` or
+    """Return True iff ``argv`` invokes CLI mode (subcommand at ``argv[1]``,
+    optionally preceded by ``--data-dir``/``--json``, internal subcommand, or
     CLI flags) rather than interactive mode or legacy positional ``predetermined_input``.
     """
     if len(argv) <= 1:
         return False
-    if argv[1] in _CLI_SUBCOMMANDS:
+    if argv[1] in _INTERNAL_SUBCOMMANDS:
+        return True
+    if _leading_subcommand(argv[1:]) is not None:
         return True
     for arg in argv[1:]:
         if arg in _CLI_FLAGS:
@@ -508,6 +537,23 @@ def _build_subcommand_parser() -> _CliArgumentParser:
         default=False,
         help="Stream new log records live until interrupted or Executor stops",
     )
+    p_tasks_logs.add_argument(
+        "--email",
+        default=None,
+        help="Filter log records by lobby email",
+    )
+    p_tasks_logs.add_argument(
+        "--player",
+        default=None,
+        help="Filter log records by in-game player name",
+    )
+    p_tasks_logs.add_argument(
+        "--task-id",
+        dest="task_id",
+        type=int,
+        default=None,
+        help="Filter log records by numeric task ID",
+    )
 
     return root
 
@@ -712,7 +758,7 @@ def _handle_executor(args: argparse.Namespace, data_dir: Optional[str], use_json
         info = read_executor_info(data_dir=data_dir)
         running = is_executor_running(data_dir=data_dir)
         pid = (running or info or {}).get("pid")
-        pid_alive = bool(pid and psutil.pid_exists(int(pid)))
+        pid_alive = bool(pid and is_pid_alive(int(pid)))
 
         if running is None and not pid_alive:
             stop_executor(data_dir=data_dir, force=False)
@@ -989,17 +1035,72 @@ def _handle_accounts(args: argparse.Namespace, data_dir: Optional[str], use_json
     raise ValueError(f"Unknown accounts subcommand: {sub!r}")
 
 
+def _log_record_matches(
+    rec: Dict[str, Any],
+    *,
+    email: Optional[str] = None,
+    player: Optional[str] = None,
+    task_id: Optional[int] = None,
+) -> bool:
+    if task_id is not None:
+        rec_tid = rec.get("task_id")
+        try:
+            if rec_tid is None or int(rec_tid) != int(task_id):
+                return False
+        except (TypeError, ValueError):
+            return False
+
+    ak = rec.get("account_key")
+    if player and str(player).strip():
+        want_player = str(player).strip().lower()
+        rec_player = (rec.get("player") or "").strip().lower()
+        ak_player = (
+            str(ak[1]).strip().lower()
+            if isinstance(ak, (list, tuple)) and len(ak) >= 2 and ak[1]
+            else ""
+        )
+        if want_player not in (rec_player, ak_player):
+            return False
+
+    if email and str(email).strip():
+        want_email = str(email).strip().lower()
+        if not isinstance(ak, (list, tuple)) or len(ak) < 1:
+            return False
+        rec_email = str(ak[0] or "").strip().lower()
+        if want_email == "default_user":
+            if rec_email != "":
+                return False
+        elif rec_email != want_email:
+            return False
+
+    return True
+
+
 async def _follow_logs_async(
-    *, data_dir: Optional[str], tail: int, use_json: bool
+    *,
+    data_dir: Optional[str],
+    tail: int,
+    use_json: bool,
+    email: Optional[str] = None,
+    player: Optional[str] = None,
+    task_id: Optional[int] = None,
 ) -> None:
+    has_filter = any(v is not None for v in (email, player, task_id))
     async with AsyncExecutorClient(
         data_dir=data_dir, client_name="cli-logs", auto_start=True
     ) as client:
         await client.subscribe(
             events=["log_record", "executor_stopping"], include_logs=True
         )
-        initial = await client.get_logs(limit=tail)
+        initial = await client.get_logs(limit=None if has_filter else tail)
         records = initial.get("records") or []
+        if has_filter:
+            records = [
+                r
+                for r in records
+                if _log_record_matches(r, email=email, player=player, task_id=task_id)
+            ]
+            records = records[-tail:] if tail > 0 else []
 
         seen: deque = deque(maxlen=512)
         seen_set = set()
@@ -1027,7 +1128,12 @@ async def _follow_logs_async(
                 break
             if ev_name == "log_record":
                 data = ev.get("data")
-                if isinstance(data, dict):
+                if isinstance(data, dict) and (
+                    not has_filter
+                    or _log_record_matches(
+                        data, email=email, player=player, task_id=task_id
+                    )
+                ):
                     _emit(data)
 
 
@@ -1039,11 +1145,20 @@ def _handle_tasks(args: argparse.Namespace, data_dir: Optional[str], use_json: b
     if sub == "logs":
         if args.tail < 0:
             raise ValueError("--tail must be >= 0.")
+        log_email = getattr(args, "email", None)
+        log_player = getattr(args, "player", None)
+        log_task_id = getattr(args, "task_id", None)
+        has_filter = any(v is not None for v in (log_email, log_player, log_task_id))
         if args.follow:
             try:
                 asyncio.run(
                     _follow_logs_async(
-                        data_dir=data_dir, tail=args.tail, use_json=use_json
+                        data_dir=data_dir,
+                        tail=args.tail,
+                        use_json=use_json,
+                        email=log_email,
+                        player=log_player,
+                        task_id=log_task_id,
                     )
                 )
             except KeyboardInterrupt:
@@ -1051,8 +1166,17 @@ def _handle_tasks(args: argparse.Namespace, data_dir: Optional[str], use_json: b
             return 0
 
         with ExecutorClient(data_dir=data_dir, client_name="cli", auto_start=True) as client:
-            res = client.get_logs(limit=args.tail)
+            res = client.get_logs(limit=None if has_filter else args.tail)
         records = res.get("records") or []
+        if has_filter:
+            records = [
+                r
+                for r in records
+                if _log_record_matches(
+                    r, email=log_email, player=log_player, task_id=log_task_id
+                )
+            ]
+            records = records[-args.tail:] if args.tail > 0 else []
         if use_json:
             _print_json(
                 {
@@ -1341,17 +1465,34 @@ def _run_legacy_flags(argv: Sequence[str]) -> int:
 # Frozen public entrypoints
 # ---------------------------------------------------------------------------
 
+def _run_legacy_child_cli(argv: Sequence[str]) -> int:
+    """Internal CLI entrypoint for frozen PyInstaller legacy custom-module children."""
+    parser = _CliArgumentParser(prog="ikabot _legacy-child", add_help=False)
+    parser.add_argument("--bootstrap-port", type=int, required=True)
+    try:
+        args = parser.parse_args(list(argv))
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr, flush=True)
+        return 2
+    from ikabot.executor.legacy_adapter import _main_bootstrap
+
+    return _main_bootstrap(args.bootstrap_port)
+
+
 def run_cli(argv: Sequence[str]) -> int:
     """Execute a CLI command (passed without program name, i.e. ``sys.argv[1:]``)
     and return exit code ``0`` or ``1``. Never calls ``os._exit(...)``.
     """
+    args_list = list(argv)
+    if args_list and args_list[0] == "_legacy-child":
+        return _run_legacy_child_cli(args_list[1:])
+
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, ValueError, OSError):
         pass
 
-    args_list = list(argv)
-    if args_list and args_list[0] in _CLI_SUBCOMMANDS:
+    if _leading_subcommand(args_list) is not None:
         return _run_subcommand(args_list)
     return _run_legacy_flags(args_list)
 

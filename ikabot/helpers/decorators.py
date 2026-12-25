@@ -79,6 +79,7 @@ class _NullEvent:
 # Maps configurator function name -> task wrapper function.
 # Populated by the @task decorator at import time.
 _TASK_REGISTRY = {}
+_BACKGROUND_ERROR_TASKS = set()
 
 
 def _save_task_config(session, result):
@@ -192,7 +193,15 @@ def task(configurator_name, prepare=None):
                     raise
                 except Exception as exc:
                     if not is_cancelled() and type(exc).__name__ != "SessionExpiredError":
-                        _send_error(session, func.__name__, traceback.format_exc())
+                        res = _send_error(session, func.__name__, traceback.format_exc())
+                        if inspect.isawaitable(res):
+                            try:
+                                loop = asyncio.get_running_loop()
+                                bg_task = loop.create_task(res)
+                                _BACKGROUND_ERROR_TASKS.add(bg_task)
+                                bg_task.add_done_callback(_BACKGROUND_ERROR_TASKS.discard)
+                            except RuntimeError:
+                                asyncio.run(res)
                     raise
                 finally:
                     if session is not None and hasattr(session, "logout"):
@@ -349,14 +358,18 @@ def configurator(_func=None, *, blocking=False):
                 if blocking:
                     # Blocking mode: run the task, THEN release the CLI
                     try:
-                        task_func(**result)
+                        res = task_func(**result)
+                        if inspect.isawaitable(res):
+                            asyncio.run(res)
                     finally:
                         event.set()
                 else:
                     # Normal mode: release the CLI, then run the task in background
                     set_child_mode(session)
                     event.set()
-                    task_func(**result)
+                    res = task_func(**result)
+                    if inspect.isawaitable(res):
+                        asyncio.run(res)
 
         # Preserve metadata for introspection
         wrapper._is_configurator = True
