@@ -133,9 +133,12 @@ def spawn_executor_background(
         "env": env,
     }
     if os.name == "nt":
+        # CREATE_NO_WINDOW gives the daemon its own hidden console (do NOT combine
+        # with DETACHED_PROCESS per MSDN CreateProcessW docs), so closing the
+        # user's terminal won't kill it and child console processes won't open
+        # visible Windows Terminal tabs.
         creationflags = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
         popen_kwargs["creationflags"] = creationflags

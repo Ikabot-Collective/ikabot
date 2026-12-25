@@ -13,6 +13,8 @@ import importlib
 import inspect
 import json
 import os
+import signal
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -788,6 +790,78 @@ class IkabotTUI:
             self.state.notice = f"Attached {len(attached)} account(s)."
         return attached
 
+    async def _run_cancellable_subtask(
+        self,
+        coro: Any,
+        *,
+        cancel_notice: str = "Action cancelled.",
+    ) -> Tuple[bool, Any]:
+        """Run ``coro`` as a child task with isolated ``SIGINT`` handling.
+
+        Returns ``(cancelled, value)``. Temporarily overrides ``asyncio.run()``'s
+        ``Runner._on_sigint`` handler on the main thread so Ctrl+C cancels only the
+        child subtask (raising ``KeyboardInterrupt`` immediately if inside sync
+        ``input()``/``read()``) instead of cancelling ``tui.run()``'s outer task.
+        """
+        loop = asyncio.get_running_loop()
+        outer_task = asyncio.current_task(loop)
+        _cancelled_sentinel = object()
+
+        async def _guarded():
+            try:
+                return await coro
+            except KeyboardInterrupt:
+                return _cancelled_sentinel
+
+        subtask = asyncio.create_task(_guarded())
+        sigint_triggered = False
+        prev_handler = None
+        installed = False
+
+        if threading.current_thread() is threading.main_thread():
+            try:
+                prev_handler = signal.getsignal(signal.SIGINT)
+
+                def _on_subtask_sigint(signum, frame):
+                    nonlocal sigint_triggered
+                    sigint_triggered = True
+                    try:
+                        cur = asyncio.current_task(loop)
+                    except RuntimeError:
+                        cur = None
+                    if cur is subtask:
+                        raise KeyboardInterrupt
+                    loop.call_soon_threadsafe(subtask.cancel)
+
+                signal.signal(signal.SIGINT, _on_subtask_sigint)
+                installed = True
+            except (ValueError, OSError):
+                installed = False
+
+        try:
+            value = await subtask
+            if sigint_triggered or value is _cancelled_sentinel:
+                self.state.notice = cancel_notice
+                return True, None
+            return False, value
+        except KeyboardInterrupt:
+            if not subtask.done():
+                subtask.cancel()
+            await asyncio.gather(subtask, return_exceptions=True)
+            self.state.notice = cancel_notice
+            return True, None
+        except asyncio.CancelledError:
+            if outer_task is not None and outer_task.cancelling():
+                raise
+            self.state.notice = cancel_notice
+            return True, None
+        finally:
+            if installed:
+                try:
+                    signal.signal(signal.SIGINT, prev_handler)
+                except (ValueError, OSError):
+                    pass
+
     async def add_account_with_token(
         self,
         gf_token: Optional[str] = None,
@@ -798,16 +872,26 @@ class IkabotTUI:
     ) -> List[Dict[str, Any]]:
         """Flow 2: Add account(s) via ``gf-token-production`` token only."""
         if gf_token is None:
+            if is_interactive_tty():
+                clear()
             print("\n=== Add Account via gf-token-production ===")
             print("1. Log into the Ikariam lobby in your browser.")
             print("2. Open DevTools Console (F12 or Ctrl+Shift+J) and run:")
             print(f"   {DEVTOOLS_GF_TOKEN_SNIPPET}")
             print("3. Paste the token value below.\n")
-            gf_token = await prompt_text_async("gf-token-production (blank to cancel): ", allow_empty=True)
-            if not gf_token or not gf_token.strip():
+            cancelled, gf_token = await self._run_cancellable_subtask(
+                prompt_text_async("gf-token-production (blank to cancel): ", allow_empty=True),
+                cancel_notice="Cancelled adding account.",
+            )
+            if cancelled or not gf_token or not gf_token.strip():
                 return []
 
-        res = await self.client.login_with_token(gf_token, email=email)
+        cancelled, res = await self._run_cancellable_subtask(
+            self.client.login_with_token(gf_token, email=email),
+            cancel_notice="Cancelled adding account.",
+        )
+        if cancelled or res is None:
+            return []
         resolved_email = res.get("email") or ""
         accounts = res.get("accounts") or []
         if not accounts:
@@ -938,14 +1022,29 @@ class IkabotTUI:
         allow_cookie_fallback: bool = True,
     ) -> List[Dict[str, Any]]:
         """Flow 1: Interactive Email & Password login -> save token -> attach world(s)."""
-        login_result = await interactive_email_password_login(
-            email=email, password=password
+        if is_interactive_tty():
+            clear()
+
+        async def _do_cred_login():
+            login_res = await interactive_email_password_login(
+                email=email, password=password
+            )
+            if not login_res:
+                return None
+            tok_res = await self.client.login_with_token(
+                login_res["gf_token"], email=login_res["email"]
+            )
+            return login_res, tok_res
+
+        cancelled, pair = await self._run_cancellable_subtask(
+            _do_cred_login(),
+            cancel_notice="Cancelled adding account.",
         )
-        if not login_result:
+        if cancelled or not pair:
             return []
 
+        login_result, res = pair
         gf_token = login_result["gf_token"]
-        res = await self.client.login_with_token(gf_token, email=login_result["email"])
         resolved_email = res.get("email") or login_result["email"]
         accounts = res.get("accounts") or []
         if not accounts:
@@ -1044,12 +1143,24 @@ class IkabotTUI:
 
             if mode == "cookie":
                 if cookie is None:
-                    cookie = await prompt_text_async(
-                        f"Paste 'ikariam' cookie for {world_spec}: ", allow_empty=True
+                    if is_interactive_tty():
+                        clear()
+                    cancelled, cookie = await self._run_cancellable_subtask(
+                        prompt_text_async(
+                            f"Paste 'ikariam' cookie for {world_spec}: ", allow_empty=True
+                        ),
+                        cancel_notice="Re-authentication cancelled.",
                     )
+                    if cancelled:
+                        return False
                 if not cookie or not cookie.strip():
                     return False
-                res = await self.client.session_import_cookie(ak, cookie.strip())
+                cancelled, res = await self._run_cancellable_subtask(
+                    self.client.session_import_cookie(ak, cookie.strip()),
+                    cancel_notice="Re-authentication cancelled.",
+                )
+                if cancelled or res is None:
+                    return False
                 if res.get("ok"):
                     await self.refresh()
                     self.state.notice = f"Re-authenticated {username} @ {world_spec} via cookie."
@@ -1059,55 +1170,89 @@ class IkabotTUI:
 
             if mode == "token":
                 if gf_token is None:
+                    if is_interactive_tty():
+                        clear()
                     print(f"\nDevTools Console snippet:\n  {DEVTOOLS_GF_TOKEN_SNIPPET}\n")
-                    gf_token = await prompt_text_async(
-                        "Enter gf-token-production: ", allow_empty=True
+                    cancelled, gf_token = await self._run_cancellable_subtask(
+                        prompt_text_async(
+                            "Enter gf-token-production: ", allow_empty=True
+                        ),
+                        cancel_notice="Re-authentication cancelled.",
                     )
+                    if cancelled:
+                        return False
                 if not gf_token or not gf_token.strip():
                     return False
-                res = await self.client.login_with_token(gf_token, email=email or None)
-                resolved_email = res.get("email") or email
-                await self.client.attach_session(
-                    email=resolved_email or None,
-                    world=world_spec,
-                    server=servidor,
-                    player=username,
-                    force_refresh=True,
+
+                async def _reauth_tok():
+                    tok_res = await self.client.login_with_token(gf_token, email=email or None)
+                    resolved_email = tok_res.get("email") or email
+                    await self.client.attach_session(
+                        email=resolved_email or None,
+                        world=world_spec,
+                        server=servidor,
+                        player=username,
+                        force_refresh=True,
+                    )
+                    return True
+
+                cancelled, ok = await self._run_cancellable_subtask(
+                    _reauth_tok(),
+                    cancel_notice="Re-authentication cancelled.",
                 )
+                if cancelled or not ok:
+                    return False
                 await self.refresh()
                 self.state.notice = f"Re-authenticated {username} @ {world_spec} via token."
                 return True
 
             if mode == "credentials":
-                login_res = await interactive_email_password_login(email=email or None)
-                if not login_res:
+                if is_interactive_tty():
+                    clear()
+
+                async def _reauth_creds():
+                    login_res = await interactive_email_password_login(email=email or None)
+                    if not login_res:
+                        return False
+                    await self.client.login_with_token(
+                        login_res["gf_token"], email=login_res["email"]
+                    )
+                    await self.client.attach_session(
+                        email=login_res["email"],
+                        world=world_spec,
+                        server=servidor,
+                        player=username,
+                        user_agent=login_res.get("user_agent"),
+                        locale=login_res.get("locale"),
+                        gf_lang=login_res.get("gf_lang"),
+                        timezone_id=login_res.get("timezone_id"),
+                        force_refresh=True,
+                    )
+                    return True
+
+                cancelled, ok = await self._run_cancellable_subtask(
+                    _reauth_creds(),
+                    cancel_notice="Re-authentication cancelled.",
+                )
+                if cancelled or not ok:
                     return False
-                await self.client.login_with_token(
-                    login_res["gf_token"], email=login_res["email"]
-                )
-                await self.client.attach_session(
-                    email=login_res["email"],
-                    world=world_spec,
-                    server=servidor,
-                    player=username,
-                    user_agent=login_res.get("user_agent"),
-                    locale=login_res.get("locale"),
-                    gf_lang=login_res.get("gf_lang"),
-                    timezone_id=login_res.get("timezone_id"),
-                    force_refresh=True,
-                )
                 await self.refresh()
                 self.state.notice = f"Re-authenticated {username} @ {world_spec}."
                 return True
 
             if mode == "retry":
-                await self.client.attach_session(
-                    email=email or None,
-                    world=world_spec,
-                    server=servidor,
-                    player=username,
-                    force_refresh=True,
+                cancelled, _ = await self._run_cancellable_subtask(
+                    self.client.attach_session(
+                        email=email or None,
+                        world=world_spec,
+                        server=servidor,
+                        player=username,
+                        force_refresh=True,
+                    ),
+                    cancel_notice="Re-authentication cancelled.",
                 )
+                if cancelled:
+                    return False
                 await self.refresh()
                 self.state.notice = f"Re-attached {username} @ {world_spec}."
                 return True
@@ -1317,18 +1462,27 @@ class IkabotTUI:
             except Exception:
                 paused_events = False
         try:
+            if is_interactive_tty():
+                clear()
             is_cfg = bool(getattr(fn, "_is_configurator", False))
-            if is_cfg:
-                if is_async_fn:
-                    result = await fn(proxy, None, None, pred)
-                else:
-                    result = await asyncio.to_thread(fn, proxy, None, None, pred)
-            else:
+
+            async def _invoke_cfg():
+                if is_cfg:
+                    if is_async_fn:
+                        return await fn(proxy, None, None, pred)
+                    return await asyncio.to_thread(fn, proxy, None, None, pred)
                 if is_async_fn:
                     await fn(proxy, None, None, pred)
                 else:
                     await asyncio.to_thread(fn, proxy, None, None, pred)
-                result = None
+                return None
+
+            cancelled, result = await self._run_cancellable_subtask(
+                _invoke_cfg(),
+                cancel_notice="Action cancelled.",
+            )
+            if cancelled:
+                return None
         except KeyboardInterrupt:
             self.state.notice = "Action cancelled."
             return None
@@ -1528,10 +1682,10 @@ class IkabotTUI:
                 }
             )
             progress_app = Application(
-                layout=Layout(HSplit([Window(FormattedTextControl(_render))])),
+                layout=Layout(HSplit([Window(FormattedTextControl(_render), always_hide_cursor=True)])),
                 key_bindings=kb,
                 style=style,
-                full_screen=False,
+                full_screen=True,
                 input=input,
                 output=output,
             )
@@ -1895,27 +2049,30 @@ class IkabotTUI:
 
                 if cmd == "quit":
                     break
-                elif cmd == "accounts":
-                    await self.account_manager_flow(startup=False)
-                elif cmd == "switch":
-                    await self._quick_switch_flow()
-                elif cmd == "stop_task":
-                    await self._quick_stop_task_flow()
-                elif cmd == "reauth":
-                    expired = self.state.expired_accounts()
-                    target_ak = None
-                    if self.state.active_account_key in {ak for ak, _, _ in expired}:
-                        target_ak = self.state.active_account_key
-                    elif expired:
-                        target_ak = expired[0][0]
-                    elif self.state.active_account_key is not None:
-                        target_ak = self.state.active_account_key
-                    if target_ak is not None:
-                        await self.reauth_account(target_ak)
-                elif cmd == "menu":
-                    fn = await self._resolve_menu_selection(payload)
-                    if fn is not None:
-                        await self.run_configurator(fn)
+                try:
+                    if cmd == "accounts":
+                        await self.account_manager_flow(startup=False)
+                    elif cmd == "switch":
+                        await self._quick_switch_flow()
+                    elif cmd == "stop_task":
+                        await self._quick_stop_task_flow()
+                    elif cmd == "reauth":
+                        expired = self.state.expired_accounts()
+                        target_ak = None
+                        if self.state.active_account_key in {ak for ak, _, _ in expired}:
+                            target_ak = self.state.active_account_key
+                        elif expired:
+                            target_ak = expired[0][0]
+                        elif self.state.active_account_key is not None:
+                            target_ak = self.state.active_account_key
+                        if target_ak is not None:
+                            await self.reauth_account(target_ak)
+                    elif cmd == "menu":
+                        fn = await self._resolve_menu_selection(payload)
+                        if fn is not None:
+                            await self.run_configurator(fn)
+                except KeyboardInterrupt:
+                    self.state.notice = "Action cancelled."
         finally:
             running_count = self.state.running_task_count()
             exec_pid = self.state.executor_pid

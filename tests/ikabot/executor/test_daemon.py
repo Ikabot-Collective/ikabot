@@ -330,3 +330,44 @@ def test_windows_signal_handlers_restored_and_sigbreak_registered(tmp_path, monk
     installed_sigs = {sig for sig, _ in recorded_calls}
     assert {signal.SIGINT, signal.SIGTERM, sigbreak_val} <= installed_sigs
     assert current_handlers == orig_handlers
+
+
+def test_spawn_executor_background_windows_flags_no_detached_conflict(tmp_path, monkeypatch):
+    """On Windows, spawn_executor_background must pass CREATE_NEW_PROCESS_GROUP |
+    CREATE_NO_WINDOW without the conflicting DETACHED_PROCESS flag."""
+    import subprocess
+    from ikabot.executor.daemon import spawn_executor_background
+
+    create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    detached_process = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+
+    captured = {}
+
+    class _FakeProc:
+        pid = 99999
+
+        def poll(self):
+            return None
+
+    def _fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr("ikabot.executor.daemon.os.name", "nt")
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", create_new_group, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", create_no_window, raising=False)
+    monkeypatch.setattr(subprocess, "DETACHED_PROCESS", detached_process, raising=False)
+
+    with (
+        patch("ikabot.executor.daemon.subprocess.Popen", side_effect=_fake_popen),
+        patch("ikabot.executor.daemon.track_child_process"),
+        patch("ikabot.executor.daemon.is_executor_running", return_value={"pid": 99999}),
+    ):
+        res = spawn_executor_background(data_dir=tmp_path)
+
+    assert res["pid"] == 99999
+    flags = captured["kwargs"]["creationflags"]
+    assert flags == (create_new_group | create_no_window)
+    assert not (flags & detached_process)

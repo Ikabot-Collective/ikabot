@@ -184,6 +184,8 @@ async def prompt_choice_async(
     allow_cancel: bool = True,
     cancel_label: str = "Back",
     subtitle: Optional[str] = None,
+    input: Any = None,
+    output: Any = None,
 ) -> Any:
     """Prompt the user to pick one option from ``[(value, label), ...]``.
 
@@ -193,7 +195,8 @@ async def prompt_choice_async(
     if not items:
         return None
 
-    if not is_interactive_tty():
+    use_ptk = is_interactive_tty() or (input is not None and output is not None)
+    if not use_ptk:
         print(f"\n{title}")
         if subtitle:
             print(subtitle)
@@ -306,10 +309,12 @@ async def prompt_choice_async(
     )
 
     app = Application(
-        layout=Layout(HSplit([Window(FormattedTextControl(_render))])),
+        layout=Layout(HSplit([Window(FormattedTextControl(_render), always_hide_cursor=True)])),
         key_bindings=kb,
         style=style,
-        full_screen=False,
+        full_screen=True,
+        input=input,
+        output=output,
     )
     return await app.run_async()
 
@@ -320,6 +325,8 @@ async def prompt_multi_choice_async(
     *,
     allow_cancel: bool = True,
     subtitle: Optional[str] = None,
+    input: Any = None,
+    output: Any = None,
 ) -> Optional[List[Any]]:
     """Prompt the user to pick one or more options.
 
@@ -335,7 +342,8 @@ async def prompt_multi_choice_async(
     if not normalized:
         return []
 
-    if not is_interactive_tty():
+    use_ptk = is_interactive_tty() or (input is not None and output is not None)
+    if not use_ptk:
         print(f"\n{title}")
         if subtitle:
             print(subtitle)
@@ -447,9 +455,11 @@ async def prompt_multi_choice_async(
     )
 
     app = Application(
-        layout=Layout(HSplit([Window(FormattedTextControl(_render))])),
+        layout=Layout(HSplit([Window(FormattedTextControl(_render), always_hide_cursor=True)])),
         key_bindings=kb,
         style=style,
-        full_screen=False,
+        full_screen=True,
+        input=input,
+        output=output,
     )
     return await app.run_async()

@@ -161,3 +161,61 @@ def test_select_mp_context_avoids_fork_when_multithreaded(monkeypatch):
     assert is_fork is False
     assert "fork" not in requested
     assert ctx.get_start_method() in ("forkserver", "spawn")
+
+
+def test_windows_spawn_context_adds_create_no_window_and_restores_winapi(monkeypatch):
+    """On Windows, pool workers must launch with CREATE_NO_WINDOW so autoPirate
+    never spawns visible Windows Terminal tabs, while restoring _winapi."""
+    import multiprocessing.popen_spawn_win32 as psw
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only multiprocessing spawn check")
+
+    ctx, is_fork = P._select_mp_context()
+    assert is_fork is False
+    assert ctx.get_start_method() == "spawn"
+
+    orig_winapi = psw._winapi
+    captured_flags = []
+
+    class _FakeWinApi:
+        def CreatePipe(self, *args):
+            return orig_winapi.CreatePipe(*args)
+
+        def CloseHandle(self, handle):
+            return orig_winapi.CloseHandle(handle)
+
+        def CreateProcess(
+            self,
+            app_name,
+            cmd_line,
+            proc_attrs,
+            thread_attrs,
+            inherit_handles,
+            creation_flags,
+            env,
+            cur_dir,
+            startup_info,
+        ):
+            captured_flags.append(creation_flags)
+            raise RuntimeError("stop-before-spawn")
+
+    fake_winapi = _FakeWinApi()
+    monkeypatch.setattr(psw, "_winapi", fake_winapi)
+    monkeypatch.setattr(
+        psw.spawn, "get_preparation_data", lambda _name: {}
+    )
+    monkeypatch.setattr(
+        psw.spawn, "get_command_line", lambda **_kw: ["python", "-c", "pass"]
+    )
+    fake_proc_obj = type("FakeProc", (), {"_name": "p1"})()
+
+    with pytest.raises(RuntimeError, match="stop-before-spawn"):
+        ctx.Process._Popen(fake_proc_obj)
+
+    assert len(captured_flags) == 1
+    assert captured_flags[0] & subprocess.CREATE_NO_WINDOW
+    # Must have restored the exact object that was present before the call
+    assert psw._winapi is fake_winapi

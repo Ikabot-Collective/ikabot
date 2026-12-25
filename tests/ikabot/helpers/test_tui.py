@@ -1264,3 +1264,173 @@ def test_non_tty_session_attaches_to_executor_and_falls_back_cleanly(tmp_path, m
             _TASK_REGISTRY.pop("_test_non_tty_worker", None)
 
     asyncio.run(_run())
+
+
+def test_tui_prompts_and_blocking_watcher_use_full_screen():
+    """Selectors and blocking progress must run with full_screen=True so menus
+    stay in the alternate screen buffer instead of accumulating scrollback."""
+    import prompt_toolkit.application as pt_app_mod
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    full_screen_flags = []
+    real_application = pt_app_mod.Application
+
+    def _spy_application(*args, **kwargs):
+        full_screen_flags.append(kwargs.get("full_screen"))
+        return real_application(*args, **kwargs)
+
+    async def _run():
+        with (
+            patch.object(pt_app_mod, "Application", side_effect=_spy_application),
+            create_pipe_input() as pipe_in,
+        ):
+            pipe_in.send_text("q")
+            assert (
+                await prompt_choice_async(
+                    "Options",
+                    [("a", "Alpha"), ("b", "Beta")],
+                    input=pipe_in,
+                    output=DummyOutput(),
+                )
+                is None
+            )
+
+            pipe_in.send_text("q")
+            assert (
+                await prompt_multi_choice_async(
+                    "Worlds",
+                    [("w1", "World 1"), ("w2", "World 2")],
+                    input=pipe_in,
+                    output=DummyOutput(),
+                )
+                is None
+            )
+
+            tui = IkabotTUI(auto_start=False)
+            fake_client = MagicMock()
+            fake_client.get_task = AsyncMock(
+                return_value={
+                    "task": {
+                        "task_id": 55,
+                        "action": "dumpWorld",
+                        "state": "running",
+                        "status": "working",
+                    }
+                }
+            )
+            tui.client = fake_client
+            pipe_in.send_text("d")
+            outcome = await tui.watch_blocking_task(
+                55, "dumpWorld", input=pipe_in, output=DummyOutput()
+            )
+            assert outcome == "detached"
+
+    asyncio.run(_run())
+    assert full_screen_flags == [True, True, True]
+
+
+def test_run_cancellable_subtask_isolates_sigint_from_outer_task():
+    """Ctrl+C (SIGINT) inside a configurator must cancel only the child subtask
+    (both during sync input and while awaiting) and restore the prior handler."""
+    import signal
+
+    tui = IkabotTUI(auto_start=False)
+
+    async def _run():
+        outer_task = asyncio.current_task()
+        orig_handler = signal.getsignal(signal.SIGINT)
+
+        # Case 1: SIGINT arrives while subtask is actively executing (cur is subtask)
+        async def _sync_prompt():
+            handler = signal.getsignal(signal.SIGINT)
+            assert handler is not orig_handler
+            handler(signal.SIGINT, None)
+            return "unreachable"
+
+        cancelled, val = await tui._run_cancellable_subtask(
+            _sync_prompt(), cancel_notice="Action cancelled."
+        )
+        assert cancelled is True
+        assert val is None
+        assert tui.state.notice == "Action cancelled."
+        assert signal.getsignal(signal.SIGINT) is orig_handler
+        assert not outer_task.cancelling()
+
+        # Case 2: SIGINT arrives while subtask is suspended at an await (cur is not subtask)
+        tui.state.notice = ""
+        ev = asyncio.Event()
+
+        async def _awaiting_coro():
+            await ev.wait()
+            return "unreachable"
+
+        async def _trigger_sigint_from_outside():
+            await asyncio.sleep(0.02)
+            handler = signal.getsignal(signal.SIGINT)
+            assert handler is not orig_handler
+            handler(signal.SIGINT, None)
+
+        trigger = asyncio.create_task(_trigger_sigint_from_outside())
+        cancelled2, val2 = await tui._run_cancellable_subtask(
+            _awaiting_coro(), cancel_notice="Action cancelled."
+        )
+        await trigger
+        assert cancelled2 is True
+        assert val2 is None
+        assert tui.state.notice == "Action cancelled."
+        assert signal.getsignal(signal.SIGINT) is orig_handler
+        assert not outer_task.cancelling()
+
+    asyncio.run(_run())
+
+
+def test_run_configurator_double_sigint_swallowed_by_decorator_returns_to_dashboard():
+    """Even when @configurator catches KeyboardInterrupt and returns None,
+    double SIGINT inside run_configurator must NOT cancel the outer tui.run() task."""
+    import signal
+
+    fake_client = MagicMock()
+    fake_client.connected = False
+    fake_client.start_task = AsyncMock()
+    tui = IkabotTUI(client=fake_client, auto_start=False)
+    ak = ("a@example.com", "Alice", "1", "en")
+    tui.state.apply_sessions(
+        [
+            {
+                "account_key": list(ak),
+                "email": "a@example.com",
+                "username": "Alice",
+                "mundo": "1",
+                "servidor": "en",
+                "word": "Alpha",
+                "host": "s1-en.ikariam.gameforge.com",
+                "state": "active",
+                "proxy": {"set": False, "conf": {}},
+                "task_count": 0,
+            }
+        ]
+    )
+
+    @configurator
+    async def _mock_cfg(session, event, stdin_fd, predetermined_input):
+        handler = signal.getsignal(signal.SIGINT)
+        # Simulate user pressing Ctrl+C (twice in succession)
+        try:
+            handler(signal.SIGINT, None)
+        except KeyboardInterrupt:
+            handler(signal.SIGINT, None)
+            raise
+
+    async def _run():
+        outer_task = asyncio.current_task()
+        orig_handler = signal.getsignal(signal.SIGINT)
+        with patch("ikabot.helpers.tui.app.is_interactive_tty", return_value=False):
+            res = await tui.run_configurator(_mock_cfg, ak)
+        assert res is None
+        assert tui.state.notice == "Action cancelled."
+        assert fake_client.start_task.await_count == 0
+        assert signal.getsignal(signal.SIGINT) is orig_handler
+        assert not outer_task.cancelling()
+
+    asyncio.run(_run())

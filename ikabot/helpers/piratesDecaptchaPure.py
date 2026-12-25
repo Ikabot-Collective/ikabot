@@ -378,15 +378,89 @@ def _physical_cores(logical):
     return max(1, logical // 2) if logical >= 8 else logical
 
 
+_WIN_SPAWN_LOCK = None
+_CREATE_NO_WINDOW = 0x08000000
+
+
+if os.name == "nt":
+    import multiprocessing.context as _mp_ctx_mod
+    import multiprocessing.popen_spawn_win32 as _mp_psw_mod
+    import subprocess as _subprocess_mod
+    import threading as _threading_mod
+
+    _WIN_SPAWN_LOCK = _threading_mod.Lock()
+    _CREATE_NO_WINDOW = getattr(_subprocess_mod, "CREATE_NO_WINDOW", 0x08000000)
+
+    class _NoWindowWinApiProxy:
+        def __init__(self, real_winapi):
+            self._real = real_winapi
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def CreateProcess(
+            self,
+            app_name,
+            cmd_line,
+            proc_attrs,
+            thread_attrs,
+            inherit_handles,
+            creation_flags,
+            env,
+            cur_dir,
+            startup_info,
+        ):
+            return self._real.CreateProcess(
+                app_name,
+                cmd_line,
+                proc_attrs,
+                thread_attrs,
+                inherit_handles,
+                int(creation_flags) | _CREATE_NO_WINDOW,
+                env,
+                cur_dir,
+                startup_info,
+            )
+
+    class _NoWindowPopen(_mp_psw_mod.Popen):
+        def __init__(self, process_obj):
+            with _WIN_SPAWN_LOCK:
+                real_winapi = _mp_psw_mod._winapi
+                _mp_psw_mod._winapi = _NoWindowWinApiProxy(real_winapi)
+                try:
+                    super().__init__(process_obj)
+                finally:
+                    _mp_psw_mod._winapi = real_winapi
+
+    class _NoWindowSpawnProcess(_mp_ctx_mod.SpawnProcess):
+        @staticmethod
+        def _Popen(process_obj):
+            return _NoWindowPopen(process_obj)
+
+    class _NoWindowSpawnContext(_mp_ctx_mod.SpawnContext):
+        Process = _NoWindowSpawnProcess
+
+
+def _make_windows_no_window_spawn_context():
+    """Return a Windows multiprocessing spawn context whose workers launch with
+    ``CREATE_NO_WINDOW`` so pool workers never open visible console / Windows
+    Terminal tabs."""
+    return _NoWindowSpawnContext()
+
+
 def _select_mp_context():
     """Choose a deadlock-safe multiprocessing start method.
 
     ``fork`` is unsafe (and emits DeprecationWarning on Python 3.12+) whenever
     more than one thread is active; prefer ``forkserver`` on POSIX or fall back
-    to ``spawn``.
+    to ``spawn``. On Windows, wrap ``spawn`` with ``CREATE_NO_WINDOW`` so pool
+    workers never open visible Windows Terminal tabs.
     """
     import multiprocessing as mp
     import threading
+
+    if os.name == "nt":
+        return _make_windows_no_window_spawn_context(), False
 
     if threading.active_count() > 1:
         for method in ("forkserver", "spawn"):
