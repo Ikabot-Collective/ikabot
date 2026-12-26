@@ -285,16 +285,22 @@ async def tui_select(
     allow_cancel: bool = True,
     cancel_label: str = "Back",
     default_index: int = 0,
+    shortcuts: Optional[Sequence[Optional[str]]] = None,
     input: Any = None,
     output: Any = None,
 ) -> Any:
     """Full-screen single-choice selector with non-TTY numbered fallback.
+
+    ``shortcuts`` gives one letter (or ``None``) per choice, which jumps to that choice.
 
     Returns the selected choice value, or ``None`` if cancelled.
     """
     items = [(val, str(label)) for val, label in choices]
     if not items:
         return None
+    by_letter = {
+        letter.lower(): idx for idx, letter in enumerate(shortcuts or []) if letter
+    }
 
     if not _use_ptk(input, output):
         print(f"\n{title}")
@@ -310,9 +316,12 @@ async def tui_select(
             min=0 if allow_cancel else 1,
             max=len(items),
             digit=True,
+            additionalValues=[v for c in by_letter for v in (c, c.upper())],
         )
         if choice is None:
             return None
+        if str(choice).lower() in by_letter:
+            return items[by_letter[str(choice).lower()]][0]
         try:
             choice_int = int(choice)
         except (TypeError, ValueError):
@@ -352,7 +361,8 @@ async def tui_select(
         return frags
 
     def _render_footer():
-        hint = " [↑/↓/j/k] Move | [#] Jump | [Enter] Select"
+        jump = "#/letter" if by_letter else "#"
+        hint = f" [↑/↓/j/k] Move | [{jump}] Jump | [Enter] Select"
         if allow_cancel:
             hint += f" | [Esc/q] {cancel_label}"
         if digit_buf:
@@ -442,6 +452,15 @@ async def tui_select(
         @kb.add("c-c")
         def _ctrl_c(event):
             event.app.exit(result=None)
+
+    # added last so that they win over the j/k/q keys
+    for letter, target in by_letter.items():
+        @kb.add(letter)
+        @kb.add(letter.upper())
+        def _shortcut(event, target=target):
+            nonlocal selected_idx, digit_buf
+            digit_buf = ""
+            selected_idx = target
 
     widgets = _build_header_widgets(title, subtitle=subtitle, info=info)
     widgets.append(Window(FormattedTextControl(_render_list), always_hide_cursor=True))
