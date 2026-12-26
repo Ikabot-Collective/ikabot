@@ -19,9 +19,7 @@ from ikabot.helpers.tui import (
     Field,
     tui_confirm,
     tui_form,
-    tui_input,
     tui_message,
-    tui_multi_select,
     tui_select,
 )
 from ikabot.helpers.varios import addThousandSeparator, wait, getDateTime
@@ -139,13 +137,37 @@ async def getOffers(session, my_market_city, resource_type):
     return processed_offers
 
 
-async def sellToOffers(session, city_to_buy_from, resource_type):
+async def _try_get_gold(session, city):
+    """Best-effort gold fetch for Stage 2 breadcrumb display."""
+    try:
+        gold, _ = await getGold(session, city)
+        return gold
+    except Exception:
+        return None
+
+
+def _sell_breadcrumb(city, resource_type, gold, available):
+    gold_part = (
+        " | Gold: {}".format(addThousandSeparator(gold))
+        if gold is not None
+        else ""
+    )
+    return "City: {} | Resource: {}{} | Available: {}".format(
+        city["name"],
+        materials_names[resource_type],
+        gold_part,
+        addThousandSeparator(available),
+    )
+
+
+async def sellToOffers(session, city_to_buy_from, resource_type, *, gold=None):
     """
     Parameters
     ----------
     session : ikabot.web.session.Session
     city_to_buy_from : dict
     resource_type : int
+    gold : int or None
     """
     offers = await getOffers(session, city_to_buy_from, resource_type)
 
@@ -153,6 +175,17 @@ async def sellToOffers(session, city_to_buy_from, resource_type):
         await tui_message(
             "Sell Resources",
             "No buy offers available in range.",
+            level="warning",
+        )
+        return None
+
+    available = city_to_buy_from["availableResources"][resource_type]
+    if available <= 0:
+        await tui_message(
+            "Sell Resources",
+            "{} has no {} available to sell.".format(
+                city_to_buy_from["name"], materials_names[resource_type]
+            ),
             level="warning",
         )
         return None
@@ -171,57 +204,82 @@ async def sellToOffers(session, city_to_buy_from, resource_type):
             addThousandSeparator(price * amount),
             dist,
         )
-        offer_choices.append((idx, label, True))
+        offer_choices.append((idx, label))
 
-    selected_indices = await tui_multi_select(
-        "Sell Resources — Select Buy Offers",
-        offer_choices,
-        subtitle="Select offers to sell {} from {}".format(
-            materials_names[resource_type], city_to_buy_from["name"]
-        ),
-        require_one=False,
-        confirm_label="Continue",
-    )
-    if not selected_indices:
-        return None
+    breadcrumb = _sell_breadcrumb(city_to_buy_from, resource_type, gold, available)
+    all_offer_indices = list(range(len(offers)))
 
-    chosen_offers = [offers[i] for i in selected_indices]
-    total_amount = sum(int(offer[2]) for offer in chosen_offers)
-
-    available = city_to_buy_from["availableResources"][resource_type]
-    max_sellable = min(available, total_amount)
-    if max_sellable <= 0:
-        await tui_message(
-            "Sell Resources",
-            "{} has no {} available to sell.".format(
-                city_to_buy_from["name"], materials_names[resource_type]
-            ),
-            level="warning",
+    def _stage2_info(vals):
+        sel_idxs = vals.get("selected_offers") or []
+        chosen = [offers[i] for i in sel_idxs if 0 <= i < len(offers)]
+        sel_total = sum(int(o[2]) for o in chosen)
+        max_sell = min(available, sel_total)
+        return "Selected offers total: {} | Max sellable: {}".format(
+            addThousandSeparator(sel_total),
+            addThousandSeparator(max_sell),
         )
-        return None
 
-    amount_to_sell = await tui_input(
-        "Sell Resources — Amount",
-        "How much do you want to sell?",
-        subtitle="{} from {}".format(
-            materials_names[resource_type], city_to_buy_from["name"]
-        ),
-        info=(
-            "Available in city: {}\n"
-            "Selected offers total: {}\n"
-            "Maximum sellable: {}".format(
-                addThousandSeparator(available),
-                addThousandSeparator(total_amount),
-                addThousandSeparator(max_sellable),
+    default_offers = list(all_offer_indices)
+    default_amount = min(available, sum(int(o[2]) for o in offers))
+
+    while True:
+        form_vals = await tui_form(
+            "Sell Resources — Buy Offers & Amount",
+            [
+                Field(
+                    key="selected_offers",
+                    label="Buy offers",
+                    kind="multi_select",
+                    default=default_offers,
+                    choices=offer_choices,
+                    require_one=True,
+                    help_text="Toggle buy offers to sell to",
+                ),
+                Field(
+                    key="amount",
+                    label="Amount to sell",
+                    kind="int",
+                    default=default_amount,
+                    min_val=0,
+                    max_val=available,
+                    required=True,
+                    help_text="Max available in city: {}".format(
+                        addThousandSeparator(available)
+                    ),
+                ),
+            ],
+            subtitle="Select offers and amount to sell",
+            info=breadcrumb,
+            info_fn=_stage2_info,
+            submit_label="Review Sale",
+        )
+        if form_vals is None:
+            return None
+
+        selected_indices = list(form_vals.get("selected_offers") or [])
+        if not selected_indices:
+            return None
+
+        chosen_offers = [offers[i] for i in selected_indices]
+        total_amount = sum(int(offer[2]) for offer in chosen_offers)
+        max_sellable = min(available, total_amount)
+        amount_to_sell = int(form_vals["amount"])
+        if amount_to_sell <= 0:
+            return None
+
+        if amount_to_sell > max_sellable:
+            default_offers = selected_indices
+            default_amount = max_sellable
+            await tui_message(
+                "Sell Resources",
+                "Selected offers only accept up to {} {}.".format(
+                    addThousandSeparator(max_sellable),
+                    materials_names[resource_type],
+                ),
+                level="warning",
             )
-        ),
-        default=max_sellable,
-        digit=True,
-        min_val=0,
-        max_val=max_sellable,
-    )
-    if not amount_to_sell:
-        return None
+            continue
+        break
 
     left_to_sell = amount_to_sell
     profit = 0
@@ -268,13 +326,14 @@ async def sellToOffers(session, city_to_buy_from, resource_type):
     }
 
 
-async def createOffer(session, my_offering_market_city, resource_type):
+async def createOffer(session, my_offering_market_city, resource_type, *, gold=None):
     """
     Parameters
     ----------
     session : ikabot.web.session.Session
     my_offering_market_city : dict
     resource_type : int
+    gold : int or None
     """
     html = await getMarketInfo(session, my_offering_market_city)
     total_available_amount_of_resource = my_offering_market_city["availableResources"][
@@ -291,6 +350,22 @@ async def createOffer(session, my_offering_market_city, resource_type):
         return None
 
     price_min, price_max = price_limits(html, resource_type)
+    breadcrumb = _sell_breadcrumb(
+        my_offering_market_city,
+        resource_type,
+        gold,
+        total_available_amount_of_resource,
+    )
+
+    def _offer_info(vals):
+        amt = vals.get("amount")
+        prc = vals.get("price")
+        if isinstance(amt, int) and isinstance(prc, int) and amt > 0 and prc > 0:
+            return "Price range: {}..{} gold | Estimated revenue: {} gold".format(
+                price_min, price_max, addThousandSeparator(amt * prc)
+            )
+        return "Allowed price range: {}..{} gold".format(price_min, price_max)
+
     form_vals = await tui_form(
         "Create Market Offer",
         [
@@ -320,6 +395,8 @@ async def createOffer(session, my_offering_market_city, resource_type):
         subtitle="{} in {}".format(
             materials_names[resource_type], my_offering_market_city["name"]
         ),
+        info=breadcrumb,
+        info_fn=_offer_info,
         submit_label="Review Offer",
     )
     if form_vals is None:
@@ -647,35 +724,68 @@ async def sellResources(session, event, stdin_fd, predetermined_input):
             )
             return None
 
-        if len(commercial_cities) == 1:
-            city = commercial_cities[0]
-        else:
-            city = await chooseCommercialCity(commercial_cities)
-            if city is None:
+        city_by_id = {str(c["id"]): c for c in commercial_cities}
+        city_choices = [(str(c["id"]), c["name"]) for c in commercial_cities]
+
+        def _stage1_info(vals):
+            c = city_by_id.get(str(vals.get("city_id", "")))
+            r = vals.get("resource")
+            if c is None or not isinstance(r, int) or not (0 <= r < len(materials_names)):
                 return None
+            avail = c.get("availableResources", [0] * 5)[r]
+            return "Trading post: {} | Available {}: {}".format(
+                c["name"], materials_names[r], addThousandSeparator(avail)
+            )
 
-        resource = await tui_select(
-            "Sell Resources — Resource",
-            [(index, material_name) for index, material_name in enumerate(materials_names)],
-            subtitle="Trading post: {}".format(city["name"]),
-        )
-        if resource is None:
-            return None
-
-        selected = await tui_select(
-            "Sell Resources — Mode",
+        stage1 = await tui_form(
+            "Sell Resources",
             [
-                ("sell_to_offers", "Sell to existing buy offers"),
-                ("create_offer", "Create your own sell offer"),
+                Field(
+                    key="city_id",
+                    label="Trading post",
+                    kind="select",
+                    default=city_choices[0][0],
+                    required=True,
+                    choices=city_choices,
+                ),
+                Field(
+                    key="resource",
+                    label="Resource",
+                    kind="select",
+                    default=0,
+                    required=True,
+                    choices=[
+                        (index, material_name)
+                        for index, material_name in enumerate(materials_names)
+                    ],
+                ),
+                Field(
+                    key="mode",
+                    label="Sell mode",
+                    kind="select",
+                    default="sell_to_offers",
+                    required=True,
+                    choices=[
+                        ("sell_to_offers", "Sell to existing buy offers"),
+                        ("create_offer", "Create your own sell offer"),
+                    ],
+                ),
             ],
-            subtitle="{} in {}".format(materials_names[resource], city["name"]),
+            subtitle="Choose trading post, resource, and selling mode",
+            info_fn=_stage1_info,
+            submit_label="Continue",
         )
-        if selected is None:
+        if stage1 is None:
             return None
+
+        city = city_by_id[str(stage1["city_id"])]
+        resource = int(stage1["resource"])
+        selected = stage1["mode"]
+        gold = await _try_get_gold(session, city)
 
         if selected == "sell_to_offers":
-            return await sellToOffers(session, city, resource)
-        return await createOffer(session, city, resource)
+            return await sellToOffers(session, city, resource, gold=gold)
+        return await createOffer(session, city, resource, gold=gold)
     except KeyboardInterrupt:
         return None
 

@@ -62,23 +62,31 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
         mock_bot.assert_awaited_once()
         self.assertIn("Mine is busy", mock_bot.await_args.args[1])
 
+    async def test_do_donate_show_results_uses_tui_message(self):
+        session = MagicMock()
+        session.post = AsyncMock(return_value="[]")
+        with patch("ikabot.function.donate.getCityById", new_callable=AsyncMock, return_value={"id": "111", "name": "Alpha", "availableResources": [5000, 0, 0, 0, 0]}), \
+                patch("ikabot.function.donate.donation_info", new_callable=AsyncMock, return_value=info()), \
+                patch("ikabot.function.donate.tui_message", new_callable=AsyncMock) as mock_msg:
+            await do_donate.__wrapped__(session, city_id="111", type="resource", amount=500, show_results=True)
+        mock_msg.assert_awaited_once()
+        self.assertIn("successful", mock_msg.await_args.args[1].lower())
+
     async def test_configurator_returns_none_when_half_rounds_to_zero(self):
         from ikabot.function import donate as mod
 
-        city_one_wood = {"id": "111", "name": "Alpha", "availableResources": [1, 0, 0, 0, 0]}
+        city_one_wood = {"id": "111", "name": "Alpha", "x": "10", "y": "20", "availableResources": [1, 0, 0, 0, 0]}
         full_info = {
             "islandId": "77",
             "woodOnInventory": 0,
             "resource": {"name": "Saw mill", "level": 10, "donated": 0, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
             "tradegood": {"name": "Quarry", "level": 10, "donated": 0, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
         }
-        # Pick donation_type="resource", amount="half" -> 1 // 2 == 0 -> returns None cleanly
         session = MagicMock()
         with (
             patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city_one_wood),
             patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="resource"),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value="half"),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target": "resource", "amount": "half"}),
         ):
             cfg = await donate(session, None, None, [])
         self.assertIsNone(cfg)
@@ -86,7 +94,7 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
     async def test_configurator_cancel_and_both_upgrading_return_none(self):
         from ikabot.function import donate as mod
 
-        city = {"id": "111", "name": "Alpha", "availableResources": [5000, 0, 0, 0, 0]}
+        city = {"id": "111", "name": "Alpha", "x": "10", "y": "20", "availableResources": [5000, 0, 0, 0, 0]}
         full_info = {
             "islandId": "77",
             "woodOnInventory": 100,
@@ -94,19 +102,19 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
             "tradegood": {"name": "Quarry", "level": 10, "donated": 200, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
         }
         session = MagicMock()
-        # Cancel on chooseCity
+        # Cancel on Stage 1 chooseCity
         with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await donate(session, None, None, []))
-        # Cancel on target select
+        # Cancel on Stage 2 form
         with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
                 patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info), \
-                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None):
+                patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await donate(session, None, None, []))
-        # Cancel on amount input
+        # Cancel on confirm
         with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
                 patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info), \
-                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="resource"), \
-                patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None):
+                patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target": "resource", "amount": "500"}), \
+                patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=False):
             self.assertIsNone(await donate(session, None, None, []))
         # Both upgrading shows tui_message and returns None
         upgrading_info = {
@@ -121,10 +129,10 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await donate(session, None, None, []))
         mock_msg.assert_awaited_once()
 
-    async def test_configurator_valid_config_round_trips_through_prepare(self):
+    async def test_configurator_stage2_form_breadcrumb_validator_and_round_trip(self):
         from ikabot.function import donate as mod
 
-        city = {"id": "111", "name": "Alpha", "availableResources": [5000, 0, 0, 0, 0]}
+        city = {"id": "111", "name": "Alpha", "x": "10", "y": "20", "availableResources": [5000, 0, 0, 0, 0]}
         full_info = {
             "islandId": "77",
             "woodOnInventory": 250,
@@ -135,8 +143,7 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city),
             patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="tradegood"),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value="all") as mock_input,
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target": "tradegood", "amount": "all"}) as mock_form,
             patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
             patch("ikabot.function.donate.getCityById", new_callable=AsyncMock, return_value=city),
             patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
@@ -145,10 +152,20 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(cfg)
             self.assertIs(cfg["session"], session)
             self.assertTrue(cfg["show_results"])
-            # Verify available wood appears in tui_input info and additional_values supports all/half
-            self.assertIn("5.000", mock_input.await_args.kwargs["info"])
-            self.assertIn("all", mock_input.await_args.kwargs["additional_values"])
-            self.assertIn("half", mock_input.await_args.kwargs["additional_values"])
+            mock_form.assert_awaited_once()
+            # Verify Stage 2 info contains persistent City [x:y] breadcrumb + wood counts
+            stage2_info = mock_form.await_args.kwargs["info"]
+            self.assertIn("City: Alpha [10:20]", stage2_info)
+            self.assertIn("5.000", stage2_info)
+            # Verify Stage 2 fields & amount validator for all/half/number bounds
+            fields = {f.key: f for f in mock_form.await_args.args[1]}
+            self.assertEqual(list(fields.keys()), ["target", "amount"])
+            val_fn = fields["amount"].validator
+            self.assertIsNone(val_fn("all"))
+            self.assertIsNone(val_fn("HALF"))
+            self.assertIsNone(val_fn("2500"))
+            self.assertIsNotNone(val_fn("6000"))
+            self.assertIsNotNone(val_fn("not-a-num"))
 
             clean = {k: v for k, v in cfg.items() if k != "session"}
             prepared = await prepare_donate(session, **clean)

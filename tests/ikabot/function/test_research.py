@@ -78,15 +78,41 @@ class TestResearchTask(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_multi.call_args.args[1], ACADEMIES)
 
 
+@patch("ikabot.function.research.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
 class TestResearchConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_cancel_at_main_menu_returns_none(self):
+    async def test_cancel_at_dynamic_form_returns_none(self, _mock_ids):
         from ikabot.function import research as mod
 
         session = MagicMock()
-        with patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None):
+        captured = {}
+
+        async def fake_form(title, fields, **kwargs):
+            captured["fields"] = {f.key: f for f in fields}
+            captured["kwargs"] = kwargs
+            return None
+
+        with patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=fake_form):
             self.assertIsNone(await mod.research(session, None, None, []))
 
-    async def test_study_mode_and_cancel_back(self):
+        fields = captured["fields"]
+        self.assertTrue(fields["city"].visible_when({"mode": "experiment"}))
+        self.assertFalse(fields["city"].visible_when({"mode": "study"}))
+        self.assertFalse(fields["city"].visible_when({"mode": "auto"}))
+        self.assertEqual(fields["city"].indent, 2)
+        self.assertTrue(fields["experiments"].visible_when({"mode": "experiment"}))
+        self.assertEqual(fields["experiments"].min_val, 1)
+        self.assertEqual(fields["experiments"].indent, 2)
+        self.assertEqual(fields["cities"].kind, "multi_select")
+        self.assertTrue(fields["cities"].require_one)
+        self.assertEqual(fields["cities"].indent, 2)
+        self.assertTrue(fields["cities"].visible_when({"mode": "auto"}))
+        self.assertFalse(fields["cities"].visible_when({"mode": "experiment"}))
+        info_fn = captured["kwargs"]["info_fn"]
+        self.assertIn("Study Research", info_fn({"mode": "study"}))
+        self.assertIn("Single-City", info_fn({"mode": "experiment", "city": "111", "experiments": 2}))
+        self.assertIn("Multi-City", info_fn({"mode": "auto", "cities": ["111", "222"]}))
+
+    async def test_study_mode_fetches_studies_and_shows_breadcrumb(self, _mock_ids):
         from ikabot.function import research as mod
 
         session = MagicMock()
@@ -96,70 +122,121 @@ class TestResearchConfigurator(unittest.IsolatedAsyncioTestCase):
             "js_researchAdvisorNextResearchName0": "Cartography",
         }
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=["study", 0, None]),
-            patch.object(mod, "get_studies", new_callable=AsyncMock, return_value=studies),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=[{"mode": "study"}, None]),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=0) as mock_sel,
+            patch.object(mod, "get_studies", new_callable=AsyncMock, return_value=studies) as mock_get,
             patch.object(mod, "study", new_callable=AsyncMock) as mock_study,
             patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             res = await mod.research(session, None, None, [])
         self.assertIsNone(res)
+        mock_get.assert_awaited_once()
+        mock_sel.assert_awaited_once()
+        self.assertEqual(mock_sel.call_args.kwargs.get("info"), "Mode: Study Research")
         mock_study.assert_awaited_once_with(session, studies, 0)
         mock_msg.assert_awaited_once()
 
     @patch("ikabot.function.research.find_academy_cities", new_callable=AsyncMock, return_value=ACADEMIES)
-    @patch("ikabot.function.research.getCityById", new_callable=AsyncMock, side_effect=lambda session, city_id: game_city(city_id))
+    @patch("ikabot.function.research.getCityById", new_callable=AsyncMock, side_effect=lambda session, city_id: game_city(city_id, academy=city_id != "333", crystal=900000))
     @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
-    async def test_single_experiment_round_trip_and_cancel(self, *_mocks):
+    async def test_single_experiment_round_trip_and_validation(self, *_mocks):
         from ikabot.function import research as mod
 
         session = MagicMock()
-        # Cancel city picker -> steps back to main menu -> None exits
+        # Valid single-city experiment in ONE form without fetching studies
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=["experiment", None]),
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.research(session, None, None, []))
-
-        # Valid single-city experiment
-        with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="experiment"),
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=game_city("111", crystal=900000)),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=2),
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={"mode": "experiment", "city": "111", "experiments": 2},
+            ) as mock_form,
+            patch.object(mod, "get_studies", new_callable=AsyncMock) as mock_studies,
             patch.object(mod, "sendToBot", new_callable=AsyncMock),
             patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             cfg = await mod.research(session, None, None, [])
 
+        mock_form.assert_awaited_once()
+        mock_studies.assert_not_awaited()
         clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
         self.assertEqual(clean_cfg, {"cities_ids": ["111"], "qty": 2})
         self.assertEqual(await prepare_research(session, **clean_cfg), clean_cfg)
 
+        # City without academy warns and returns to form (where user cancels)
+        with (
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                side_effect=[{"mode": "experiment", "city": "333", "experiments": 1}, None],
+            ),
+            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_warn,
+        ):
+            self.assertIsNone(await mod.research(session, None, None, []))
+        mock_warn.assert_awaited_once()
+
+        # Requesting more experiments than crystal supports warns and returns to form
+        with (
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                side_effect=[{"mode": "experiment", "city": "111", "experiments": 5}, None],
+            ),
+            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_warn2,
+        ):
+            self.assertIsNone(await mod.research(session, None, None, []))
+        mock_warn2.assert_awaited_once()
+
     @patch("ikabot.function.research.find_academy_cities", new_callable=AsyncMock, return_value=ACADEMIES)
-    @patch("ikabot.function.research.getCityById", new_callable=AsyncMock, side_effect=lambda session, city_id: game_city(city_id))
+    @patch("ikabot.function.research.getCityById", new_callable=AsyncMock, side_effect=lambda session, city_id: game_city(city_id, academy=city_id != "333"))
     @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
-    async def test_auto_multi_city_round_trip_and_cancel(self, *_mocks):
+    async def test_auto_multi_city_round_trip_and_academy_filter(self, *_mocks):
         from ikabot.function import research as mod
 
         session = MagicMock()
-        # Cancel multi-select -> steps back -> None exits
+        # Selecting ["111", "222", "333"] filters out 333 (no academy) and round-trips cleanly
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=["auto", None]),
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.research(session, None, None, []))
-
-        # Valid multi-city auto selection
-        with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="auto"),
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=ACADEMIES),
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={"mode": "auto", "cities": ["111", "222", "333"]},
+            ) as mock_form,
             patch.object(mod, "sendToBot", new_callable=AsyncMock),
             patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             cfg = await mod.research(session, None, None, [])
 
+        mock_form.assert_awaited_once()
         clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
         self.assertEqual(clean_cfg, {"cities_ids": ["111", "222"], "qty": None})
         self.assertEqual(await prepare_research(session, **clean_cfg), clean_cfg)
+
+        # Interactive TTY dynamic form switching study -> experiment -> auto and submitting
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from ikabot.helpers.tui import tui_form as real_tui_form
+
+        with create_pipe_input() as pipe:
+            # Default mode="study". Space -> "experiment", Space -> "auto", Ctrl+S -> submit (all cities pre-selected)
+            pipe.send_text("  \x13")
+
+            async def tty_form(*args, **kwargs):
+                return await real_tui_form(*args, input=pipe, output=DummyOutput(), **kwargs)
+
+            with (
+                patch.object(mod, "tui_form", side_effect=tty_form),
+                patch.object(mod, "sendToBot", new_callable=AsyncMock),
+                patch.object(mod, "tui_message", new_callable=AsyncMock),
+            ):
+                cfg_tty = await mod.research(session, None, None, [])
+
+        self.assertEqual(
+            {k: v for k, v in cfg_tty.items() if k != "session"},
+            {"cities_ids": ["111", "222"], "qty": None},
+        )
 
 
 if __name__ == "__main__":

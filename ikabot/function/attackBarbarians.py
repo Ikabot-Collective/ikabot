@@ -11,15 +11,18 @@ from decimal import *
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
-from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
+from ikabot.helpers.getJson import getCity, getIsland
 from ikabot.helpers.naval import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import (
+    format_city_choices,
+    getIdsOfCities,
+    getIslandsIds,
+    getShipCapacity,
+)
 from ikabot.helpers.planRoutes import waitForArrival
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.varios import *
-from ikabot.helpers.pedirInfo import getShipCapacity
 from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
 from ikabot.helpers.tui import (
     Field,
@@ -40,42 +43,53 @@ def parse_game_int(text):
     return int(text.replace("-", "0"))
 
 
-async def choose_island(session):
+async def _load_islands(session):
     idsIslands = await getIslandsIds(session)
     islands = []
     for idIsland in idsIslands:
-        html = await session.get(island_url + idIsland)
+        html = await session.get(island_url + str(idIsland))
         island = getIsland(html)
         islands.append(island)
+    islands.sort(key=lambda island: island["id"])
+    return islands
 
+
+def _format_island_choices(islands):
+    longest_name = max((len(str(island.get("name", ""))) for island in islands), default=0)
+    choices = []
+    for island in islands:
+        name = str(island.get("name", ""))
+        pad_name = " " * (longest_name - len(name)) + name
+        barb = island.get("barbarians") or {}
+        warn = " (currently destroyed)" if barb.get("destroyed") == 1 else ""
+        tg = island.get("tradegood")
+        tg_char = (
+            materials_names[int(tg)][0].upper()
+            if tg is not None and str(tg).isdigit() and 0 <= int(tg) < len(materials_names)
+            else "?"
+        )
+        label = "[{}:{}] {} ({}) : barbarians lv: {} ({}){}".format(
+            island.get("x", "?"),
+            island.get("y", "?"),
+            pad_name,
+            tg_char,
+            barb.get("level", "?"),
+            barb.get("city", ""),
+            warn,
+        )
+        choices.append((str(island["id"]), label))
+    return choices
+
+
+async def choose_island(session):
+    islands = await _load_islands(session)
     if not islands:
         await tui_message("Attack Barbarians", "No islands found.", level="warning")
         return None
-
     if len(islands) == 1:
         return islands[0]
-
-    islands.sort(key=lambda island: island["id"])
-
-    longest_island_name_length = max(len(island["name"]) for island in islands)
-
-    def pad(island_name):
-        return " " * (longest_island_name_length - len(island_name)) + island_name
-
-    choices = []
-    for island in islands:
-        warn = " (currently destroyed)" if island["barbarians"]["destroyed"] == 1 else ""
-        label = "[{}:{}] {} ({}) : barbarians lv: {} ({}){}".format(
-            island["x"],
-            island["y"],
-            pad(island["name"]),
-            materials_names[int(island["tradegood"])][0].upper(),
-            island["barbarians"]["level"],
-            island["barbarians"]["city"],
-            warn,
-        )
-        choices.append((island, label))
-
+    island_by_id = {str(isl["id"]): isl for isl in islands}
+    choices = [(island_by_id[iid], lbl) for iid, lbl in _format_island_choices(islands)]
     return await tui_select(
         "Attack Barbarians — Select Island",
         choices,
@@ -205,8 +219,52 @@ def _format_plan_summary(plan, total_units):
     return "\n".join(lines)
 
 
-async def plan_attack(session, city, babarians_info):
-    total_units = await get_units(session, city)
+def _build_attack_breadcrumb(island, city, babarians_info, plan=None, total_units=None, *, compact=True):
+    """Build a persistent context breadcrumb showing island, origin city, barbarian info & planned rounds."""
+    lines = []
+    header_parts = []
+    if isinstance(island, dict):
+        header_parts.append(
+            "Island: [{}:{}] {}".format(
+                island.get("x", "?"),
+                island.get("y", "?"),
+                decodeUnicodeEscape(str(island.get("name", island.get("id", "")))),
+            )
+        )
+    if isinstance(city, dict):
+        cname = decodeUnicodeEscape(str(city.get("name", city.get("id", ""))))
+        header_parts.append(f"Origin: {cname}")
+    if isinstance(babarians_info, dict) and babarians_info.get("level") is not None:
+        lvl_str = f"Barbarians: Lv.{babarians_info['level']}"
+        if babarians_info.get("ships") is not None:
+            lvl_str += f" ({babarians_info['ships']} ships to loot all)"
+        header_parts.append(lvl_str)
+    if header_parts:
+        lines.append(" | ".join(header_parts))
+
+    if isinstance(babarians_info, dict) and babarians_info.get("troops"):
+        troop_parts = [
+            f"{addThousandSeparator(amount)} {name}"
+            for name, amount in babarians_info["troops"]
+        ]
+        lines.append("Garrison: " + ", ".join(troop_parts))
+
+    if plan:
+        lines.append(f"Planned rounds ({len(plan)}):")
+        plan_lines = _format_plan_summary(plan, total_units or {}).splitlines()
+        if compact and len(plan_lines) > 4:
+            lines.append(plan_lines[0])
+            lines.append(f"  ... ({len(plan_lines) - 3} more round(s))")
+            lines.extend(plan_lines[-2:])
+        else:
+            lines.extend(plan_lines)
+
+    return "\n".join(lines) if lines else None
+
+
+async def plan_attack(session, city, babarians_info, *, island=None, total_units=None):
+    if total_units is None:
+        total_units = await get_units(session, city)
 
     if sum(total_units[unit_id]["amount"] for unit_id in total_units) == 0:
         await tui_message(
@@ -216,7 +274,6 @@ async def plan_attack(session, city, babarians_info):
         )
         return None
 
-    barb_summary = _format_barbarians_info(babarians_info)
     plan = []
     total_ships = None
     last = False
@@ -242,7 +299,7 @@ async def plan_attack(session, city, babarians_info):
             break
 
         fields = []
-        for unit_id, uinfo in units_available.items():
+        for idx, (unit_id, uinfo) in enumerate(units_available.items()):
             unit_amount = uinfo["amount"]
             unit_name = uinfo["name"]
             fields.append(
@@ -253,11 +310,13 @@ async def plan_attack(session, city, babarians_info):
                     default=0,
                     min_val=0,
                     max_val=unit_amount,
+                    section="Troops for this Round" if idx == 0 else None,
                 )
             )
 
         max_ships = 0
         if last is False:
+            options_section_set = False
             if len(plan) > 0:
                 round_def = len(plan) + 1
                 fields.append(
@@ -267,9 +326,11 @@ async def plan_attack(session, city, babarians_info):
                         kind="int",
                         default=round_def,
                         min_val=2,
+                        section="Round Options",
                         help_text="Battle round in which these troops arrive (min 2)",
                     )
                 )
+                options_section_set = True
             if total_ships is None:
                 total_ships = await getTotalShips(session)
             max_ships = total_ships - sum(ar.get("ships", 0) for ar in plan)
@@ -282,9 +343,26 @@ async def plan_attack(session, city, babarians_info):
                         default=0,
                         min_val=0,
                         max_val=max_ships,
+                        section=None if options_section_set else "Round Options",
                         help_text="Merchant ships to send in this round",
                     )
                 )
+                options_section_set = True
+            fields.append(
+                Field(
+                    key="next_action",
+                    label="After this round",
+                    kind="select",
+                    default="finish",
+                    choices=[
+                        ("finish", "Finish planning & review attack"),
+                        ("attack", "Add another battle round"),
+                        ("loot", "Add final looting round (collect remaining resources)"),
+                    ],
+                    section=None if options_section_set else "Round Options",
+                    help_text="Choose whether to add another round after this one",
+                )
+            )
 
         round_title = (
             "Attack Barbarians — Looting Round"
@@ -294,14 +372,17 @@ async def plan_attack(session, city, babarians_info):
         round_subtitle = (
             "Select troops to collect remaining resources (they need to destroy the wall)"
             if last
-            else "Enter troop quantities to send in this round"
+            else "Enter troop quantities and options for this round"
+        )
+        breadcrumb = _build_attack_breadcrumb(
+            island, city, babarians_info, plan, total_units, compact=True
         )
         form_data = await tui_form(
             round_title,
             fields,
             subtitle=round_subtitle,
-            info=barb_summary,
-            submit_label="Add Round",
+            info=breadcrumb,
+            submit_label="Finish Loot Round" if last else "Continue",
         )
         if form_data is None:
             return None
@@ -328,27 +409,14 @@ async def plan_attack(session, city, babarians_info):
                 attack_round["round"] = int(form_data["round"])
             else:
                 attack_round["round"] = 1
-            attack_round["ships"] = int(form_data["ships"]) if max_ships > 0 else 0
+            attack_round["ships"] = int(form_data.get("ships") or 0) if max_ships > 0 else 0
 
         plan.append(attack_round)
 
         if last:
             break
 
-        next_action = await tui_select(
-            "Attack Barbarians — Plan Next Step",
-            [
-                ("finish", "Finish planning & review attack"),
-                ("attack", "Add another battle round"),
-                ("loot", "Add final looting round (collect remaining resources)"),
-            ],
-            subtitle="Choose how to continue building your attack plan",
-            info=_format_plan_summary(plan, total_units),
-            allow_cancel=True,
-            cancel_label="Cancel Attack",
-        )
-        if next_action is None:
-            return None
+        next_action = form_data.get("next_action", "finish")
         if next_action == "finish":
             break
         if next_action == "loot":
@@ -916,32 +984,88 @@ async def do_it(session, island_id=None, city_id=None, plan=None, island=None, c
 
 @configurator
 async def attackBarbarians(session, event, stdin_fd, predetermined_input):
-    island = await choose_island(session)
-    if island is None:
+    islands = await _load_islands(session)
+    if not islands:
+        await tui_message("Attack Barbarians", "No islands found.", level="warning")
         return None
+
+    all_ids, all_cities = await getIdsOfCities(session)
+    if not all_ids:
+        await tui_message("Attack Barbarians", "No cities found.", level="warning")
+        return None
+
+    island_by_id = {str(isl["id"]): isl for isl in islands}
+    island_choices = _format_island_choices(islands)
+    city_opts = format_city_choices(all_ids, all_cities)
+
+    def _stage1_info(vals):
+        isl = island_by_id.get(str(vals.get("island") or ""))
+        cid = str(vals.get("city") or "")
+        cname = decodeUnicodeEscape(str((all_cities.get(cid) or {}).get("name", cid)))
+        if not isl:
+            return f"Origin: {cname}"
+        barb = isl.get("barbarians") or {}
+        warn = " (DESTROYED)" if barb.get("destroyed") == 1 else ""
+        return (
+            f"Target: [{isl.get('x', '?')}:{isl.get('y', '?')}] "
+            f"{decodeUnicodeEscape(str(isl.get('name', '')))} — "
+            f"Barbarians Lv.{barb.get('level', '?')}{warn} | Origin: {cname}"
+        )
+
+    stage1 = await tui_form(
+        "Attack Barbarians",
+        [
+            Field(
+                "island",
+                "Target island",
+                kind="select",
+                default=island_choices[0][0],
+                choices=island_choices,
+                help_text="Island with the barbarian village to attack",
+            ),
+            Field(
+                "city",
+                "Origin city",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                help_text="City from which your troops will launch",
+            ),
+        ],
+        subtitle="Select target barbarian island and origin city",
+        info_fn=_stage1_info,
+        submit_label="Load Village & Troops",
+    )
+    if stage1 is None:
+        return None
+
+    island = island_by_id[str(stage1["island"])]
+    selected_city_id = str(stage1["city"])
+
     ship_capacity, _freighter_capacity = await getShipCapacity(session)
     babarians_info = await get_barbarians_lv(session, island, ship_capacity)
+    city = getCity(await session.get(city_url + selected_city_id))
 
-    city = await chooseCity(
-        session,
-        title="Attack Barbarians [{}:{}] — Origin City".format(
-            island["x"], island["y"]
-        ),
-        allow_none=True,
+    total_units = await get_units(session, city)
+    plan = await plan_attack(
+        session, city, babarians_info, island=island, total_units=total_units
     )
-    if city is None:
-        return None
-
-    plan = await plan_attack(session, city, babarians_info)
     if not plan:
         return None
 
+    header_breadcrumb = _build_attack_breadcrumb(
+        island, city, babarians_info, compact=True
+    )
     summary_lines = [
         "Target: [{}:{}] {} (Lv.{})".format(
-            island["x"], island["y"], island.get("name", ""), babarians_info.get("level", "?")
+            island["x"],
+            island["y"],
+            decodeUnicodeEscape(str(island.get("name", ""))),
+            babarians_info.get("level", "?"),
         ),
-        "Origin: {}".format(city.get("name", city["id"])),
-        "Rounds planned: {}".format(len(plan)),
+        "Origin: {}".format(decodeUnicodeEscape(str(city.get("name", city["id"])))),
+        "Rounds planned ({}):".format(len(plan)),
+        _format_plan_summary(plan, total_units),
     ]
     barb_text = _format_barbarians_info(babarians_info)
     if barb_text:
@@ -952,6 +1076,7 @@ async def attackBarbarians(session, event, stdin_fd, predetermined_input):
     confirmed = await tui_confirm(
         "Attack Barbarians — Confirm",
         "\n".join(summary_lines),
+        info=header_breadcrumb,
         default=True,
     )
     if not confirmed:

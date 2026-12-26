@@ -18,7 +18,7 @@ from ikabot.helpers.getJson import getCity
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.process import updateProcessList
-from ikabot.helpers.tui import Field, tui_form, tui_input, tui_message, tui_select
+from ikabot.helpers.tui import Field, tui_form, tui_message
 from ikabot.helpers.varios import timeStringToSec, wait
 from ikabot.helpers.apiComm import getPiratesCaptchaSolution
 
@@ -348,6 +348,27 @@ PIRATE_MISSION_CHOICES = [
 ]
 
 
+_PIRATE_ALL_RUNS = 999999
+
+
+def _validate_pirate_count(val):
+    raw = str(val or "").strip()
+    if raw.lower() == "all":
+        return None
+    if raw.isdigit() and int(raw) >= 1:
+        return None
+    return "Enter a positive integer (>= 1) or 'all'."
+
+
+def _validate_convert_points(val):
+    raw = str(val or "").strip()
+    if raw.lower() == "all":
+        return None
+    if raw.isdigit() and int(raw) >= 0:
+        return None
+    return "Enter a non-negative integer or 'all'."
+
+
 @configurator
 async def autoPirate(session, event, stdin_fd, predetermined_input):
     """
@@ -366,53 +387,159 @@ async def autoPirate(session, event, stdin_fd, predetermined_input):
     else:
         decaptcha_info = f"{bcolors.GREEN}[SUCCESS]{bcolors.ENDC} You are using local decaptcha!"
 
-    basic = await tui_form(
-        "Auto Pirate — General Settings",
+    initial_fortresses = await getPiracyCities(session, 1)
+    if not initial_fortresses:
+        await tui_message(
+            "Auto Pirate",
+            "You do not have any city with a pirate fortress capable of executing this mission!",
+            level="error",
+        )
+        return None
+
+    fortress_names = ", ".join(
+        str(c.get("name", c["id"])) for c in initial_fortresses
+    )
+    info_banner = f"{decaptcha_info}\nPirate fortress city: {fortress_names}"
+
+    form = await tui_form(
+        "Auto Pirate",
         [
             Field(
                 "pirateCount",
-                "Number of missions",
-                kind="int",
-                default=10,
+                "Capture runs (number or 'all')",
+                kind="text",
+                default="",
                 required=True,
-                min_val=1,
-                help_text="How many pirate missions should be executed (min = 1)",
+                validator=_validate_pirate_count,
+                help_text="Number of capture runs (>= 1) or 'all' for continuous pirating",
             ),
             Field(
-                "pirateSchedule",
-                "Schedule by time of day",
+                "use_schedule",
+                "Use scheduled missions",
                 kind="bool",
                 default=False,
                 help_text="Run separate daytime and nighttime missions on a schedule",
             ),
             Field(
-                "autoConvert",
+                "mission",
+                "Piracy mission",
+                kind="select",
+                default=1,
+                choices=PIRATE_MISSION_CHOICES,
+                indent=2,
+                visible_when=lambda v: not v["use_schedule"],
+            ),
+            Field(
+                "pirateMissionDayChoice",
+                "Daytime mission",
+                kind="select",
+                default=1,
+                choices=PIRATE_MISSION_CHOICES,
+                indent=2,
+                visible_when=lambda v: v["use_schedule"],
+            ),
+            Field(
+                "dayStart",
+                "Daytime from (hour)",
+                kind="int",
+                default=10,
+                required=True,
+                min_val=0,
+                max_val=23,
+                indent=2,
+                visible_when=lambda v: v["use_schedule"],
+            ),
+            Field(
+                "dayEnd",
+                "Daytime till (hour)",
+                kind="int",
+                default=18,
+                required=True,
+                min_val=0,
+                max_val=23,
+                indent=2,
+                visible_when=lambda v: v["use_schedule"],
+            ),
+            Field(
+                "pirateMissionNightChoice",
+                "Nighttime mission",
+                kind="select",
+                default=5,
+                choices=PIRATE_MISSION_CHOICES,
+                indent=2,
+                visible_when=lambda v: v["use_schedule"],
+            ),
+            Field(
+                "nightStart",
+                "Nighttime from (hour)",
+                kind="int",
+                default=19,
+                required=True,
+                min_val=0,
+                max_val=23,
+                indent=2,
+                visible_when=lambda v: v["use_schedule"],
+            ),
+            Field(
+                "nightEnd",
+                "Nighttime till (hour)",
+                kind="int",
+                default=9,
+                required=True,
+                min_val=0,
+                max_val=23,
+                indent=2,
+                visible_when=lambda v: v["use_schedule"],
+            ),
+            Field(
+                "auto_convert",
                 "Auto-convert capture points",
                 kind="bool",
                 default=False,
                 help_text="Automatically convert capture points into crew strength",
             ),
             Field(
+                "convertPerMission",
+                "Points per mission (or 'all')",
+                kind="text",
+                default="all",
+                required=True,
+                validator=_validate_convert_points,
+                indent=2,
+                visible_when=lambda v: v["auto_convert"],
+                help_text="Points to convert after each mission, or 'all'",
+            ),
+            Field(
+                "random_wait",
+                "Randomize wait times",
+                kind="bool",
+                default=False,
+                help_text="Add random extra delay between capture runs",
+            ),
+            Field(
                 "maxRandomWaitingTime",
                 "Max random delay (sec)",
                 kind="int",
-                default=0,
+                default=30,
                 required=True,
                 min_val=0,
-                help_text="Maximum additional random waiting time between missions in seconds (min = 0)",
+                indent=2,
+                visible_when=lambda v: v["random_wait"],
+                help_text="Maximum additional random wait in seconds",
             ),
         ],
-        subtitle="Configure pirate mission runs and options.",
-        info=decaptcha_info,
-        submit_label="Next",
+        subtitle="Configure pirate capture runs, mission schedule, conversion, and delays.",
+        info=info_banner,
+        submit_label="Start Auto Pirate",
     )
-    if basic is None:
+    if form is None:
         return None
 
-    pirateCount = basic["pirateCount"]
-    pirateSchedule = bool(basic["pirateSchedule"])
-    autoConvert = "y" if basic["autoConvert"] else "n"
-    maxRandomWaitingTime = basic["maxRandomWaitingTime"]
+    raw_count = str(form["pirateCount"]).strip()
+    pirateCount = _PIRATE_ALL_RUNS if raw_count.lower() == "all" else int(raw_count)
+    pirateSchedule = bool(form["use_schedule"])
+    autoConvert = "y" if form["auto_convert"] else "n"
+    maxRandomWaitingTime = int(form["maxRandomWaitingTime"]) if form["random_wait"] else 0
 
     pirateMissionDayChoice = None
     pirateMissionNightChoice = None
@@ -423,74 +550,12 @@ async def autoPirate(session, event, stdin_fd, predetermined_input):
     pirateMissionChoice = None
 
     if pirateSchedule:
-        schedule_form = await tui_form(
-            "Auto Pirate — Day & Night Schedule",
-            [
-                Field(
-                    "pirateMissionDayChoice",
-                    "Daytime mission",
-                    kind="select",
-                    default=1,
-                    choices=PIRATE_MISSION_CHOICES,
-                    required=True,
-                ),
-                Field(
-                    "dayStart",
-                    "Daytime from (hour)",
-                    kind="int",
-                    default=10,
-                    required=True,
-                    min_val=0,
-                    max_val=23,
-                ),
-                Field(
-                    "dayEnd",
-                    "Daytime till (hour)",
-                    kind="int",
-                    default=18,
-                    required=True,
-                    min_val=0,
-                    max_val=23,
-                ),
-                Field(
-                    "pirateMissionNightChoice",
-                    "Nighttime mission",
-                    kind="select",
-                    default=5,
-                    choices=PIRATE_MISSION_CHOICES,
-                    required=True,
-                ),
-                Field(
-                    "nightStart",
-                    "Nighttime from (hour)",
-                    kind="int",
-                    default=19,
-                    required=True,
-                    min_val=0,
-                    max_val=23,
-                ),
-                Field(
-                    "nightEnd",
-                    "Nighttime till (hour)",
-                    kind="int",
-                    default=9,
-                    required=True,
-                    min_val=0,
-                    max_val=23,
-                ),
-            ],
-            subtitle="Choose missions and operating hours (0-23) for day and night.",
-            submit_label="Next",
-        )
-        if schedule_form is None:
-            return None
-
-        pirateMissionDayChoice = schedule_form["pirateMissionDayChoice"]
-        dayStart = schedule_form["dayStart"]
-        dayEnd = schedule_form["dayEnd"]
-        pirateMissionNightChoice = schedule_form["pirateMissionNightChoice"]
-        nightStart = schedule_form["nightStart"]
-        nightEnd = schedule_form["nightEnd"]
+        pirateMissionDayChoice = form["pirateMissionDayChoice"]
+        dayStart = form["dayStart"]
+        dayEnd = form["dayEnd"]
+        pirateMissionNightChoice = form["pirateMissionNightChoice"]
+        nightStart = form["nightStart"]
+        nightEnd = form["nightEnd"]
         pirateMissionChoice = getScheduledMission(
             dayStart,
             dayEnd,
@@ -502,38 +567,22 @@ async def autoPirate(session, event, stdin_fd, predetermined_input):
         if pirateMissionChoice is None:
             pirateMissionChoice = pirateMissionDayChoice
     else:
-        pirateMissionChoice = await tui_select(
-            "Auto Pirate — Mission Selection",
-            PIRATE_MISSION_CHOICES,
-            subtitle="Which pirate mission should I run?",
-            allow_cancel=True,
-            cancel_label="Cancel",
-        )
-        if pirateMissionChoice is None:
-            return None
+        pirateMissionChoice = form["mission"]
 
     convertPerMission = 0
     if autoConvert == "y":
-        convertPerMission = await tui_input(
-            "Auto Pirate — Capture Point Conversion",
-            "Points per mission (or 'all')",
-            subtitle='How many points should I convert after each mission? Type "all" to convert all points at once.',
-            default="all",
-            digit=True,
-            min_val=0,
-            additional_values=["all", "ALL"],
-        )
-        if convertPerMission is None:
-            return None
-        if isinstance(convertPerMission, str):
-            convertPerMission = convertPerMission.lower()
+        raw_conv = str(form["convertPerMission"]).strip()
+        convertPerMission = "all" if raw_conv.lower() == "all" else int(raw_conv)
 
     required_mission = (
         max(pirateMissionDayChoice, pirateMissionNightChoice)
         if pirateSchedule
         else pirateMissionChoice
     )
-    piracyCities = await getPiracyCities(session, required_mission)
+    if required_mission == 1:
+        piracyCities = initial_fortresses
+    else:
+        piracyCities = await getPiracyCities(session, required_mission)
     if not piracyCities:
         await tui_message(
             "Auto Pirate",

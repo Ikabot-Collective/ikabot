@@ -8,7 +8,7 @@ import datetime
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.planRoutes import executeRoutes, splitCargoBetweenFleets
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.resources import *
@@ -19,7 +19,6 @@ from ikabot.helpers.tui import (
     tui_confirm,
     tui_form,
     tui_message,
-    tui_multi_select,
 )
 from ikabot.helpers.varios import addThousandSeparator, getDateTime
 
@@ -192,88 +191,75 @@ async def consolidateResources(session, event, stdin_fd, predetermined_input):
             )
             return None
 
-        destinationCity = await chooseCity(
-            session,
-            title="Consolidate Resources — Destination City",
-            allow_none=True,
-        )
-        if destinationCity is None:
-            return None
-
-        destination_id_str = str(destinationCity["id"])
-        source_choices = []
-        for cid in citiesIds:
-            if str(cid) == destination_id_str:
-                continue
-            city_data = all_cities.get(cid, {})
-            cname = city_data.get("name", str(cid))
-            tg = str(city_data.get("tradegood", ""))
-            tg_label = (
-                materials_names[int(tg)]
-                if tg.isdigit() and 0 <= int(tg) < len(materials_names)
-                else ""
-            )
-            coords = str(city_data.get("coords", "") or "").strip()
-            meta = " ".join(part for part in (tg_label, coords) if part)
-            label = f"{cname} ({meta})" if meta else cname
-            source_choices.append((str(cid), label, True))
-
-        if not source_choices:
-            await tui_message(
-                "Consolidate Resources",
-                "No source cities available other than the destination.",
-                level="warning",
-            )
-            return None
-
-        selected_sources = await tui_multi_select(
-            "Consolidate Resources — Source Cities",
-            source_choices,
-            subtitle="Select source cities to send excess resources to {}".format(
-                destinationCity["name"]
-            ),
-            require_one=True,
-            confirm_label="Continue",
-        )
-        if not selected_sources:
-            return None
-
-        selected_sources = [
-            str(cid) for cid in selected_sources if str(cid) != destination_id_str
-        ]
-        if not selected_sources:
-            await tui_message(
-                "Consolidate Resources",
-                "No source cities selected (other than the destination).",
-                level="warning",
-            )
-            return None
-
+        city_opts = format_city_choices(citiesIds, all_cities)
+        all_city_ids = [cid for cid, _lbl in city_opts]
         resource_keys = ("wood", "wine", "marble", "crystal", "sulfur")
+
+        def _form_info(vals):
+            dest_id = str(vals.get("destination", ""))
+            dest_name = all_cities.get(dest_id, {}).get("name", dest_id)
+            origins = [
+                str(cid)
+                for cid in (vals.get("origins") or [])
+                if str(cid) != dest_id
+            ]
+            ship_name = SHIP_TYPE_NAMES.get(
+                vals.get("ship_type", SHIP_TYPE_TRADE_SHIPS), ""
+            )
+            return "From: {} city(ies) -> To: {} | Ships: {}".format(
+                len(origins), dest_name, ship_name
+            )
+
         form_fields = [
             Field(
-                key=resource_keys[i],
-                label="Keep {}".format(materials_names[i]),
-                kind="int",
-                default="",
-                min_val=-1,
-                allow_empty=True,
-                help_text="Blank or -1 = keep all (ignore); 0 = send all",
-            )
-            for i in range(len(materials_names))
+                key="destination",
+                label="Destination city",
+                kind="select",
+                default=city_opts[0][0],
+                required=True,
+                choices=city_opts,
+                section="Route",
+            ),
+            Field(
+                key="origins",
+                label="Origin cities",
+                kind="multi_select",
+                default=all_city_ids,
+                choices_fn=lambda v: [
+                    (cid, lbl)
+                    for cid, lbl in city_opts
+                    if cid != v.get("destination")
+                ],
+                require_one=True,
+                help_text="Select source cities that will send excess resources to the destination",
+            ),
         ]
+        for i in range(len(materials_names)):
+            form_fields.append(
+                Field(
+                    key=resource_keys[i],
+                    label="Keep {}".format(materials_names[i]),
+                    kind="int",
+                    default="",
+                    min_val=-1,
+                    allow_empty=True,
+                    section="Keep Limits" if i == 0 else None,
+                    help_text="Blank or -1 = keep all (ignore); 0 = send all",
+                )
+            )
         form_fields.extend([
             Field(
-                key="intervalInHours",
+                key="interval",
                 label="Interval (hours)",
                 kind="int",
                 default=1,
                 min_val=1,
                 required=True,
+                section="Schedule",
                 help_text="Run every N hours (min 1)",
             ),
             Field(
-                key="shipType",
+                key="ship_type",
                 label="Ship type",
                 kind="select",
                 default=SHIP_TYPE_TRADE_SHIPS,
@@ -287,20 +273,35 @@ async def consolidateResources(session, event, stdin_fd, predetermined_input):
         ])
 
         form_vals = await tui_form(
-            "Consolidate Resources — Limits & Schedule",
+            "Consolidate Resources",
             form_fields,
-            subtitle="Destination: {}".format(destinationCity["name"]),
+            subtitle="Configure destination, origins, keep limits, and schedule",
+            info_fn=_form_info,
             submit_label="Review Plan",
         )
         if form_vals is None:
+            return None
+
+        destination_id_str = str(form_vals["destination"])
+        selected_sources = [
+            str(cid)
+            for cid in (form_vals.get("origins") or [])
+            if str(cid) != destination_id_str
+        ]
+        if not selected_sources:
+            await tui_message(
+                "Consolidate Resources",
+                "No source cities selected (other than the destination).",
+                level="warning",
+            )
             return None
 
         limits = [
             -1 if form_vals[k] is None else int(form_vals[k])
             for k in resource_keys
         ]
-        intervalInHours = int(form_vals["intervalInHours"])
-        shipType = int(form_vals["shipType"])
+        intervalInHours = int(form_vals["interval"])
+        shipType = int(form_vals["ship_type"])
 
         summary_lines = [
             "The process will transfer everything above these limits:",
@@ -318,13 +319,16 @@ async def consolidateResources(session, event, stdin_fd, predetermined_input):
                     )
                 )
 
+        destination_name = all_cities.get(destination_id_str, {}).get(
+            "name", destination_id_str
+        )
         source_city_names_str = ", ".join(
             all_cities.get(cid, {}).get("name", cid) for cid in selected_sources
         )
         summary_lines.extend([
             "",
             "From:     {}".format(source_city_names_str),
-            "To:       {}".format(destinationCity["name"]),
+            "To:       {}".format(destination_name),
             "Interval: Every {} hour(s)".format(intervalInHours),
             "Ships:    {}".format(SHIP_TYPE_NAMES[shipType]),
         ])
@@ -345,7 +349,7 @@ async def consolidateResources(session, event, stdin_fd, predetermined_input):
         "session": session,
         "limits": limits,
         "sourceCityIds": selected_sources,
-        "destinationCityId": destinationCity["id"],
+        "destinationCityId": destination_id_str,
         "intervalInHours": intervalInHours,
         "shipType": shipType,
     }

@@ -12,10 +12,10 @@ from ikabot.helpers.botComm import sendToBot, telegramDataIsValid, updateTelegra
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.tui import (
+    Field,
     tui_confirm,
-    tui_input,
+    tui_form,
     tui_message,
-    tui_select,
     tui_view,
 )
 
@@ -77,18 +77,49 @@ async def importExportCookie(session, event, stdin_fd, predetermined_input):
     predetermined_input : list
     """
     try:
-        action = await tui_select(
+        info_text = (
+            f"{bcolors.WARNING}WARNING: INSERTING AN INVALID COOKIE WILL LOG YOU OUT "
+            f"OF YOUR OTHER SESSIONS.{bcolors.ENDC}\n"
+            "Synchronize two ikabot instances or play in browser without logging ikabot out."
+        )
+        form_data = await tui_form(
             "Import / Export Cookie",
             [
-                ("import", "Import 'ikariam' cookie"),
-                ("export", "Export 'ikariam' cookie"),
+                Field(
+                    "action",
+                    "Action",
+                    kind="select",
+                    default="import",
+                    choices=[
+                        ("import", "Import 'ikariam' cookie"),
+                        ("export", "Export 'ikariam' cookie"),
+                    ],
+                ),
+                Field(
+                    "cookie",
+                    "ikariam cookie",
+                    kind="text",
+                    default="",
+                    required=True,
+                    indent=2,
+                    visible_when=lambda v: v["action"] == "import",
+                    validator=lambda v: None
+                    if str(v).strip()
+                    else "Cookie value cannot be empty.",
+                    help_text="Paste your 'ikariam' cookie value (with or without 'ikariam=' prefix)",
+                ),
             ],
-            subtitle="Synchronize sessions or play in browser without logging ikabot out.",
-            allow_cancel=True,
-            cancel_label="Back",
+            subtitle="Import an existing session cookie or export the active cookie.",
+            info=info_text,
+            submit_label="Continue",
         )
+        if form_data is None:
+            event.set()
+            return None
+
+        action = form_data["action"]
         if action == "import":
-            await importCookie(session)
+            await importCookie(session, cookie=form_data.get("cookie"))
         elif action == "export":
             await exportCookie(session)
 
@@ -108,18 +139,36 @@ async def _extract_ikariam_cookie(session):
     return cookies.get("ikariam")
 
 
-async def importCookie(session):
-    info_text = (
-        f"{bcolors.WARNING}WARNING: INSERTING AN INVALID COOKIE WILL LOG YOU OUT "
-        f"OF YOUR OTHER SESSIONS.{bcolors.ENDC}\n\n"
-        "Export the cookie from another ikabot instance or browser, then paste your "
-        "'ikariam' cookie value below."
-    )
-    raw = await tui_input(
-        "Import Cookie",
-        "ikariam cookie",
-        info=info_text,
-    )
+async def importCookie(session, cookie=None):
+    if cookie is None:
+        info_text = (
+            f"{bcolors.WARNING}WARNING: INSERTING AN INVALID COOKIE WILL LOG YOU OUT "
+            f"OF YOUR OTHER SESSIONS.{bcolors.ENDC}\n\n"
+            "Export the cookie from another ikabot instance or browser, then paste your "
+            "'ikariam' cookie value below."
+        )
+        res = await tui_form(
+            "Import Cookie",
+            [
+                Field(
+                    "cookie",
+                    "ikariam cookie",
+                    kind="text",
+                    default="",
+                    required=True,
+                    validator=lambda v: None
+                    if str(v).strip()
+                    else "Cookie value cannot be empty.",
+                )
+            ],
+            info=info_text,
+            submit_label="Import",
+        )
+        if res is None:
+            return
+        raw = res.get("cookie")
+    else:
+        raw = cookie
     if raw is None:
         return
     newcookie = str(raw).strip()
@@ -127,6 +176,14 @@ async def importCookie(session):
         newcookie = newcookie[len("ikariam="):].strip()
     elif "ikariam=" in newcookie:
         newcookie = newcookie.replace("ikariam=", "").strip()
+
+    if not newcookie:
+        await tui_message(
+            "Cookie Import Failed",
+            "The cookie you provided is empty.",
+            level="error",
+        )
+        return
 
     result = session.import_ikariam_cookie(newcookie)
     if inspect.isawaitable(result):

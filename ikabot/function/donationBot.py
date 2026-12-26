@@ -9,7 +9,7 @@ import traceback
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity, getInventoryItem
-from ikabot.helpers.pedirInfo import getIdsOfCities
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.resources import getAvailableResources, getProductionPerHour
 from ikabot.helpers.signals import setInfoSignal
@@ -18,17 +18,14 @@ from ikabot.helpers.tui import (
     Field,
     tui_confirm,
     tui_form,
-    tui_input,
     tui_message,
-    tui_multi_select,
-    tui_select,
 )
 from ikabot.helpers.varios import wait, getDateTime
 
 
 async def _get_donation_config(cities, donate_method, cityId, *, all_cities=False):
     """
-    Get donation configuration for a city (or shared across all selected cities).
+    Get donation configuration for a single city using one dynamic form.
 
     Parameters
     ----------
@@ -57,76 +54,80 @@ async def _get_donation_config(cities, donate_method, cityId, *, all_cities=Fals
             else cities[cityId]["name"]
         )
 
-    target = await tui_select(
-        "Donation Bot — Target",
+    if donate_method == 1:
+        val_field = Field(
+            key="value",
+            label="Storage threshold (%)",
+            kind="int",
+            default=80,
+            min_val=0,
+            max_val=100,
+            indent=2,
+            allow_empty=True,
+            help_text="Max storage % to keep occupied (100 disables)",
+            visible_when=lambda v: v.get("target") != "none",
+        )
+    elif donate_method == 2:
+        val_field = Field(
+            key="value",
+            label="Production to donate (%)",
+            kind="int",
+            default=50,
+            min_val=0,
+            max_val=100,
+            indent=2,
+            allow_empty=True,
+            help_text="Percentage of wood production to donate (0 disables)",
+            visible_when=lambda v: v.get("target") != "none",
+        )
+    else:
+        val_field = Field(
+            key="value",
+            label="Fixed wood amount",
+            kind="int",
+            default=10000,
+            min_val=0,
+            indent=2,
+            allow_empty=True,
+            help_text="Fixed wood amount to donate (0 disables)",
+            visible_when=lambda v: v.get("target") != "none",
+        )
+
+    vals = await tui_form(
+        "Donation Bot — City Settings",
         [
-            ("resource", "Forest (Saw mill)"),
-            ("tradegood", "Luxury mine (Tradegood)"),
-            ("both", "Both (split 50/50)"),
-            ("none", "None (disable donation)"),
+            Field(
+                key="target",
+                label="Donation target",
+                kind="select",
+                default="both",
+                required=True,
+                choices=[
+                    ("resource", "Forest (Saw mill)"),
+                    ("tradegood", "Luxury mine (Tradegood)"),
+                    ("both", "Both (split 50/50)"),
+                    ("none", "None (disable donation)"),
+                ],
+            ),
+            val_field,
         ],
         subtitle=subtitle,
+        submit_label="Next",
     )
-    if target is None:
+    if vals is None:
         return None
+    target = vals["target"]
     if target == "none":
         return (None, None)
 
-    donation_type = target
-    if donate_method == 1:
-        percentage = await tui_input(
-            "Donation Bot — Storage Threshold",
-            "Max storage % to keep occupied (100 disables)",
-            subtitle=subtitle,
-            info="Wood exceeding this percentage of storage capacity will be donated.",
-            default=80,
-            digit=True,
-            min_val=0,
-            max_val=100,
-            allow_empty=True,
-        )
-        if percentage is None:
-            return None
-        if percentage == "":
-            percentage = 80
-        elif percentage == 100:
-            # if the user is ok with the storage being totally full, don't donate at all
-            return (None, None)
-    elif donate_method == 2:
-        percentage = await tui_input(
-            "Donation Bot — Production Percentage",
-            "Percentage of wood production to donate (0 disables)",
-            subtitle=subtitle,
-            default=50,
-            digit=True,
-            min_val=0,
-            max_val=100,
-            allow_empty=True,
-        )
-        if percentage is None:
-            return None
-        if percentage == "":
-            percentage = 50
-        elif percentage == 0:
-            return (None, None)
+    raw_val = vals.get("value")
+    if raw_val in (None, ""):
+        value = DEFAULT_PERCENTAGE[donate_method]
     else:
-        percentage = await tui_input(
-            "Donation Bot — Fixed Amount",
-            "Fixed wood amount to donate (0 disables)",
-            subtitle=subtitle,
-            default=10000,
-            digit=True,
-            min_val=0,
-            allow_empty=True,
-        )
-        if percentage is None:
-            return None
-        if percentage == "":
-            percentage = 10000
-        elif percentage == 0:
-            return (None, None)
-
-    return (donation_type, int(percentage))
+        value = int(raw_val)
+    if value == NO_DONATION_PERCENTAGE[donate_method]:
+        return (None, None)
+    return (target, value)
 
 
 DONATION_TYPES = {
@@ -359,20 +360,88 @@ async def donationBot(session, event, stdin_fd, predetermined_input):
             )
             return None
 
-        settings = await tui_form(
-            "Donation Bot — Settings",
+        city_opts = format_city_choices(cities_ids, cities)
+        all_city_ids = [cid for cid, _lbl in city_opts]
+
+        target_labels = {
+            "resource": "Forest (Saw mill)",
+            "tradegood": "Luxury mine",
+            "both": "Both (50/50)",
+        }
+
+        def _form_info(vals):
+            scope = vals.get("city_scope", "all")
+            if scope == "all":
+                city_part = "All {} cities".format(len(cities_ids))
+            elif scope == "select":
+                city_part = "{}/{} selected cities".format(
+                    len(vals.get("cities") or []), len(cities_ids)
+                )
+            else:
+                city_part = "Per-city ({} cities)".format(len(cities_ids))
+            method = vals.get("method", 1)
+            interval = vals.get("interval")
+            interval_str = "{} min".format(interval) if interval else "?"
+            if scope == "per_city":
+                return "Scope: {} | Method: {} | Every {}".format(
+                    city_part,
+                    {1: "Storage %", 2: "Production %", 3: "Fixed amount"}.get(method, ""),
+                    interval_str,
+                )
+            tgt = target_labels.get(vals.get("target", "both"), "")
+            if method == 1:
+                amt = "keep {}% storage".format(vals.get("storage_percentage"))
+            elif method == 2:
+                amt = "{}% wood prod".format(vals.get("production_percentage"))
+            else:
+                amt = "{} wood".format(vals.get("amount"))
+            return "Scope: {} | Target: {} | {} | Every {}".format(
+                city_part, tgt, amt, interval_str
+            )
+
+        form_vals = await tui_form(
+            "Donation Bot",
             [
                 Field(
-                    key="waiting_time",
-                    label="Interval (minutes)",
-                    kind="int",
-                    default=24 * 60,
-                    min_val=1,
+                    key="city_scope",
+                    label="Cities",
+                    kind="select",
+                    default="all",
                     required=True,
-                    help_text="How often to donate in minutes (default: 1440 = 1 day)",
+                    section="Cities",
+                    choices=[
+                        ("all", "All cities"),
+                        ("select", "Specific cities"),
+                        ("per_city", "Configure each city separately"),
+                    ],
                 ),
                 Field(
-                    key="donate_method",
+                    key="cities",
+                    label="Participating cities",
+                    kind="multi_select",
+                    default=all_city_ids,
+                    choices=city_opts,
+                    indent=2,
+                    require_one=True,
+                    visible_when=lambda v: v.get("city_scope") == "select",
+                    help_text="Toggle cities to participate in automatic donations",
+                ),
+                Field(
+                    key="target",
+                    label="Donation target",
+                    kind="select",
+                    default="both",
+                    required=True,
+                    section="Donation",
+                    choices=[
+                        ("resource", "Forest (Saw mill)"),
+                        ("tradegood", "Luxury mine (Tradegood)"),
+                        ("both", "Both (split 50/50)"),
+                    ],
+                    visible_when=lambda v: v.get("city_scope") != "per_city",
+                ),
+                Field(
+                    key="method",
                     label="Donation method",
                     kind="select",
                     default=1,
@@ -384,68 +453,103 @@ async def donationBot(session, event, stdin_fd, predetermined_input):
                     ],
                 ),
                 Field(
-                    key="apply_to_all",
-                    label="City configuration",
-                    kind="select",
-                    default=True,
+                    key="storage_percentage",
+                    label="Storage threshold (%)",
+                    kind="int",
+                    default=80,
+                    min_val=0,
+                    max_val=100,
+                    indent=2,
                     required=True,
-                    choices=[
-                        (True, "Apply same configuration to selected cities"),
-                        (False, "Configure each city separately"),
-                    ],
+                    visible_when=lambda v: (
+                        v.get("city_scope") != "per_city" and v.get("method") == 1
+                    ),
+                    help_text="Max storage % to keep occupied (100 disables)",
+                ),
+                Field(
+                    key="production_percentage",
+                    label="Production to donate (%)",
+                    kind="int",
+                    default=50,
+                    min_val=0,
+                    max_val=100,
+                    indent=2,
+                    required=True,
+                    visible_when=lambda v: (
+                        v.get("city_scope") != "per_city" and v.get("method") == 2
+                    ),
+                    help_text="Percentage of wood production to donate (0 disables)",
+                ),
+                Field(
+                    key="amount",
+                    label="Fixed wood amount",
+                    kind="int",
+                    default=10000,
+                    min_val=0,
+                    indent=2,
+                    required=True,
+                    visible_when=lambda v: (
+                        v.get("city_scope") != "per_city" and v.get("method") == 3
+                    ),
+                    help_text="Fixed wood amount to donate (0 disables)",
+                ),
+                Field(
+                    key="interval",
+                    label="Check interval (minutes)",
+                    kind="int",
+                    default=24 * 60,
+                    min_val=1,
+                    required=True,
+                    section="Schedule",
+                    help_text="How often to donate in minutes (default: 1440 = 1 day)",
                 ),
             ],
-            submit_label="Continue",
+            subtitle="Configure automatic island wood donations",
+            info_fn=_form_info,
+            submit_label="Start Donation Bot",
         )
-        if settings is None:
+        if form_vals is None:
             return None
 
-        waiting_time = int(settings["waiting_time"])
-        donate_method = int(settings["donate_method"])
-        apply_to_all = bool(settings["apply_to_all"])
+        city_scope = form_vals["city_scope"]
+        waiting_time = int(form_vals["interval"])
+        donate_method = int(form_vals["method"])
         cities_dict = {}
 
-        if apply_to_all:
-            city_choices = []
-            for cid in cities_ids:
-                raw_tg = cities[cid].get("tradegood", "")
-                tg_name = (
-                    materials_names[int(raw_tg)]
-                    if str(raw_tg).isdigit() and 0 <= int(raw_tg) < len(materials_names)
-                    else ""
-                )
-                label = (
-                    "{} ({})".format(cities[cid]["name"], tg_name)
-                    if tg_name
-                    else cities[cid]["name"]
-                )
-                city_choices.append((cid, label, True))
-            selected_ids = await tui_multi_select(
-                "Donation Bot — Select Cities",
-                city_choices,
-                subtitle="Toggle cities to participate in automatic donations",
-                require_one=False,
-                confirm_label="Continue",
-            )
-            if selected_ids is None:
-                return None
-            if not selected_ids:
-                await tui_message(
-                    "Donation Bot",
-                    "No cities selected.",
-                    level="warning",
-                )
-                return None
+        if city_scope in ("all", "select"):
+            if city_scope == "all":
+                selected_set = set(cities_ids)
+            else:
+                selected_ids = list(form_vals.get("cities") or [])
+                if not selected_ids:
+                    await tui_message(
+                        "Donation Bot",
+                        "No cities selected.",
+                        level="warning",
+                    )
+                    return None
+                selected_set = {str(cid) for cid in selected_ids}
 
-            cfg = await _get_donation_config(
-                cities, donate_method, selected_ids[0], all_cities=True
+            if donate_method == 1:
+                raw_val = form_vals.get("storage_percentage")
+            elif donate_method == 2:
+                raw_val = form_vals.get("production_percentage")
+            else:
+                raw_val = form_vals.get("amount")
+
+            value = (
+                DEFAULT_PERCENTAGE[donate_method]
+                if raw_val in (None, "")
+                else int(raw_val)
             )
-            if cfg is None:
-                return None
-            donation_type, percentage = cfg
-            selected_set = set(selected_ids)
+            donation_type = form_vals["target"]
+            if value == NO_DONATION_PERCENTAGE[donate_method]:
+                donation_type, percentage = None, None
+            else:
+                percentage = value
+
             for cityId in cities_ids:
-                if cityId in selected_set:
+                if str(cityId) in selected_set:
                     cities_dict[cityId] = {
                         "donation_type": donation_type,
                         "percentage": percentage,
@@ -466,41 +570,38 @@ async def donationBot(session, event, stdin_fd, predetermined_input):
                     "percentage": percentage,
                 }
 
-        method_labels = {
-            1: "Exceeding storage %",
-            2: "% of production",
-            3: "Fixed wood amount",
-        }
-        summary_lines = [
-            "Interval: Every {} minute(s)".format(waiting_time),
-            "Method:   {}".format(method_labels[donate_method]),
-            "",
-            "Cities:",
-        ]
-        for cityId in cities_ids:
-            entry = cities_dict[cityId]
-            if entry["donation_type"] is None:
-                desc = "Disabled"
-            else:
-                unit = "%" if donate_method in (1, 2) else " wood"
-                desc = "{} ({}{})".format(entry["donation_type"], entry["percentage"], unit)
-            summary_lines.append("  {}: {}".format(cities[cityId]["name"], desc))
+            method_labels = {
+                1: "Exceeding storage %",
+                2: "% of production",
+                3: "Fixed wood amount",
+            }
+            summary_lines = [
+                "Interval: Every {} minute(s)".format(waiting_time),
+                "Method:   {}".format(method_labels[donate_method]),
+                "",
+                "Cities:",
+            ]
+            for cityId in cities_ids:
+                entry = cities_dict[cityId]
+                if entry["donation_type"] is None:
+                    desc = "Disabled"
+                else:
+                    unit = "%" if donate_method in (1, 2) else " wood"
+                    desc = "{} ({}{})".format(
+                        entry["donation_type"], entry["percentage"], unit
+                    )
+                summary_lines.append("  {}: {}".format(cities[cityId]["name"], desc))
 
-        proceed = await tui_confirm(
-            "Confirm Donation Bot",
-            "\n".join(summary_lines),
-            default=True,
-            yes_label="Start Donation Bot",
-            no_label="Cancel",
-        )
-        if not proceed:
-            return None
+            proceed = await tui_confirm(
+                "Confirm Donation Bot",
+                "\n".join(summary_lines),
+                default=True,
+                yes_label="Start Donation Bot",
+                no_label="Cancel",
+            )
+            if not proceed:
+                return None
 
-        await tui_message(
-            "Donation Bot Scheduled",
-            "Will donate every {} minute(s).".format(waiting_time),
-            level="success",
-        )
     except KeyboardInterrupt:
         return None
 

@@ -391,40 +391,138 @@ def test_shipMovements_renders_via_tui_view_and_empty_message():
 
 
 def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
-    # proxyConf cancel & remove
+    # proxyConf: single dynamic tui_form (cancel, set, remove) + sync show_proxy intact
     saved = {}
     sess = SimpleNamespace(
         urlBase="https://s1-en.ikariam.gameforge.com/",
-        getSessionData=AsyncMock(return_value={"proxy": {"set": True, "conf": {"https": "http://1.2.3.4:8080"}}}),
+        getSessionData=AsyncMock(return_value={"proxy": {"set": True, "conf": {"http": "http://1.2.3.4:8080", "https": "http://1.2.3.4:8080"}}}),
         setSessionData=AsyncMock(side_effect=lambda d: saved.update(d)),
     )
-    with patch.object(proxy_mod, "tui_select", new_callable=AsyncMock, return_value=None):
+    captured_proxy = {}
+
+    async def _cap_proxy_form(title, fields, **kwargs):
+        captured_proxy["fields"] = list(fields)
+        captured_proxy["kwargs"] = kwargs
+        return None
+
+    with patch.object(proxy_mod, "tui_form", new_callable=AsyncMock, side_effect=_cap_proxy_form):
         assert asyncio.run(proxy_mod.proxyConf(sess, None, None, [])) is None
         assert saved == {}
+    p_by_key = {f.key: f for f in captured_proxy["fields"]}
+    assert "http://1.2.3.4:8080" in captured_proxy["kwargs"]["info"]
+    assert p_by_key["http_proxy"].indent == 2
+    assert p_by_key["https_proxy"].indent == 2
+    assert p_by_key["http_proxy"].visible_when({"action": "set"}) is True
+    assert p_by_key["http_proxy"].visible_when({"action": "remove"}) is False
+    assert p_by_key["https_proxy"].visible_when({"action": "set"}) is True
+    assert p_by_key["https_proxy"].visible_when({"action": "remove"}) is False
 
+    # proxyConf set action tests and saves both http & https
     with (
-        patch.object(proxy_mod, "tui_select", new_callable=AsyncMock, return_value="remove"),
+        patch.object(
+            proxy_mod,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={"action": "set", "http_proxy": "http://5.6.7.8:8080", "https_proxy": "socks5://127.0.0.1:9050"},
+        ),
+        patch.object(proxy_mod, "test_proxy", new_callable=AsyncMock, return_value=True),
+        patch.object(proxy_mod, "tui_message", new_callable=AsyncMock),
+    ):
+        assert asyncio.run(proxy_mod.proxyConf(sess, None, None, [])) is None
+        assert saved["proxy"] == {
+            "conf": {"http": "http://5.6.7.8:8080", "https": "socks5://127.0.0.1:9050"},
+            "set": True,
+        }
+
+    # proxyConf remove action disables proxy
+    with (
+        patch.object(proxy_mod, "tui_form", new_callable=AsyncMock, return_value={"action": "remove", "http_proxy": "", "https_proxy": ""}),
         patch.object(proxy_mod, "tui_message", new_callable=AsyncMock),
     ):
         assert asyncio.run(proxy_mod.proxyConf(sess, None, None, [])) is None
         assert saved["proxy"]["set"] is False
 
-    # decaptchaConf default & cancel
+    # sync show_proxy(session) stays intact
+    prev_upd_msg = config.update_msg
+    try:
+        config.update_msg = ""
+        sync_sess = SimpleNamespace(
+            urlBase="https://s1-en.ikariam.gameforge.com/",
+            getSessionData=lambda: {"proxy": {"set": True, "conf": {"https": "http://9.9.9.9:8080"}}},
+            setSessionData=MagicMock(),
+        )
+        with patch.object(proxy_mod, "_test_proxy_sync", return_value=True):
+            proxy_mod.show_proxy(sync_sess)
+        assert "using proxy: http://9.9.9.9:8080" in config.update_msg
+    finally:
+        config.update_msg = prev_upd_msg
+
+    # decaptchaConf: single dynamic tui_form (cancel, default, custom, 9kw redaction)
     dec_saved = {}
     dec_sess = SimpleNamespace(
         getSessionData=AsyncMock(return_value={"decaptcha": {"name": "custom", "endpoint": "http://x", "relevant_data": {}}}),
         setSessionData=AsyncMock(side_effect=lambda d: dec_saved.update(d)),
     )
-    with patch.object(dec_mod, "tui_select", new_callable=AsyncMock, return_value=None):
+    captured_dec = {}
+
+    async def _cap_dec_form(title, fields, **kwargs):
+        captured_dec["fields"] = list(fields)
+        captured_dec["kwargs"] = kwargs
+        return None
+
+    with patch.object(dec_mod, "tui_form", new_callable=AsyncMock, side_effect=_cap_dec_form):
         assert asyncio.run(dec_mod.decaptchaConf(dec_sess, None, None, [])) is None
         assert dec_saved == {}
+    d_by_key = {f.key: f for f in captured_dec["fields"]}
+    assert "Current service: Custom" in captured_dec["kwargs"]["info"]
+    assert callable(captured_dec["kwargs"]["info_fn"])
+    assert "9kw" in captured_dec["kwargs"]["info_fn"]({"resolver": "9kw"})
+    assert d_by_key["custom_url"].visible_when({"resolver": "custom"}) is True
+    assert d_by_key["custom_url"].visible_when({"resolver": "default"}) is False
+    assert d_by_key["send_plaintext"].visible_when({"resolver": "custom"}) is True
+    assert d_by_key["send_plaintext"].visible_when({"resolver": "9kw"}) is False
+    assert d_by_key["api_key"].visible_when({"resolver": "9kw"}) is True
+    assert d_by_key["api_key"].visible_when({"resolver": "custom"}) is False
 
     with (
-        patch.object(dec_mod, "tui_select", new_callable=AsyncMock, return_value="default"),
+        patch.object(dec_mod, "tui_form", new_callable=AsyncMock, return_value={"resolver": "default"}),
         patch.object(dec_mod, "tui_message", new_callable=AsyncMock),
     ):
         assert asyncio.run(dec_mod.decaptchaConf(dec_sess, None, None, [])) is None
         assert dec_saved["decaptcha"]["name"] == "default"
+
+    with (
+        patch.object(
+            dec_mod,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={
+                "resolver": "custom",
+                "custom_url": "https://solver.example/api",
+                "send_plaintext": True,
+                "test_custom": False,
+            },
+        ),
+        patch.object(dec_mod, "tui_message", new_callable=AsyncMock),
+    ):
+        assert asyncio.run(dec_mod.decaptchaConf(dec_sess, None, None, [])) is None
+        assert dec_saved["decaptcha"]["endpoint"] == "https://solver.example/api"
+        assert dec_saved["decaptcha"]["relevant_data"]["send_plaintext"] is True
+
+    # Verify 9kw API-key redaction in error messages
+    failing_client = MagicMock()
+    failing_client.get = AsyncMock(side_effect=RuntimeError("Connect error for apikey=SECRET9KWKEY"))
+    failing_cm = AsyncMock()
+    failing_cm.__aenter__.return_value = failing_client
+    with (
+        patch.object(dec_mod, "tui_form", new_callable=AsyncMock, return_value={"resolver": "9kw", "api_key": "SECRET9KWKEY"}),
+        patch.object(dec_mod.httpx, "AsyncClient", return_value=failing_cm),
+        patch.object(dec_mod, "tui_message", new_callable=AsyncMock) as mock_dec_err,
+    ):
+        assert asyncio.run(dec_mod.decaptchaConf(dec_sess, None, None, [])) is None
+        err_body = mock_dec_err.await_args.args[1]
+        assert "SECRET9KWKEY" not in err_body
+        assert "<apiKey>" in err_body
 
     # vacationMode cancel vs confirm
     with (
@@ -472,3 +570,153 @@ def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
     with patch.object(upd_mod, "tui_message", new_callable=AsyncMock) as mock_upd:
         assert asyncio.run(upd_mod.update(sess, None, None, [])) is None
         assert "pip install --user --upgrade ikabot" in mock_upd.await_args.args[1]
+
+
+# ---------------------------------------------------------------------------
+# viewArmy.py & stationArmy.py dynamic single-screen TUI forms
+# ---------------------------------------------------------------------------
+
+def test_viewArmy_dynamic_single_form_and_tui_view():
+    from ikabot.function import viewArmy as va_mod
+
+    own = (
+        ["101", "102"],
+        {
+            "101": {"id": "101", "name": "Athens", "tradegood": "1", "coords": "[10:10]"},
+            "102": {"id": "102", "name": "Sparta", "tradegood": "4", "coords": "[10:11]"},
+        },
+    )
+    sess = MagicMock()
+    captured = {}
+
+    async def _cap_form(title, fields, **kwargs):
+        captured["fields"] = list(fields)
+        return None
+
+    # Cancel returns None + inspect field definitions
+    with (
+        patch.object(va_mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+        patch.object(va_mod, "tui_form", new_callable=AsyncMock, side_effect=_cap_form),
+    ):
+        assert asyncio.run(va_mod.viewArmy(sess, None, None, [])) is None
+
+    by_key = {f.key: f for f in captured["fields"]}
+    assert list(by_key.keys()) == ["scope", "city", "unit_type", "view_format"]
+    assert by_key["city"].indent == 2
+    assert by_key["city"].visible_when({"scope": "all"}) is False
+    assert by_key["city"].visible_when({"scope": "single"}) is True
+    assert [v for v, _ in by_key["unit_type"].choices] == ["troops", "fleet", "both"]
+    assert [v for v, _ in by_key["view_format"].choices] == ["table", "sections"]
+
+    # Single city + Both + Sections renders ANSI-colored tui_view
+    viewed = []
+
+    async def _fake_view(title, content, **kwargs):
+        viewed.append((title, content, kwargs))
+
+    with (
+        patch.object(va_mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+        patch.object(
+            va_mod,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={"scope": "single", "city": "102", "unit_type": "both", "view_format": "sections"},
+        ),
+        patch.object(va_mod, "tui_message", new_callable=AsyncMock),
+        patch.object(
+            va_mod,
+            "_load_military_data",
+            new_callable=AsyncMock,
+            return_value=({"102": "Sparta"}, {"102": {"Hoplite": 40}}, {"102": {"Ram-Ship": 12}}),
+        ) as mock_load,
+        patch.object(va_mod, "tui_view", new_callable=AsyncMock, side_effect=_fake_view),
+    ):
+        assert asyncio.run(va_mod.viewArmy(sess, None, None, [])) is None
+        mock_load.assert_awaited_once()
+        assert mock_load.await_args.args[1] == ["102"]
+        assert len(viewed) == 1
+        title, content, kw = viewed[0]
+        assert "Sparta" in title
+        assert "Hoplite" in content
+        assert "Ram-Ship" in content
+        assert "\x1b[" in content
+        assert kw["subtitle"] == "Format: Sections"
+
+
+def test_stationArmy_dynamic_stage1_choices_fn_and_stage2_breadcrumb():
+    from ikabot.function import stationArmy as sa_mod
+
+    own = (
+        ["101", "102", "103"],
+        {
+            "101": {"id": "101", "name": "Athens", "tradegood": "1", "coords": "[10:10]"},
+            "102": {"id": "102", "name": "Sparta", "tradegood": "4", "coords": "[10:11]"},
+            "103": {"id": "103", "name": "Corinth", "tradegood": "2", "coords": "[10:12]"},
+        },
+    )
+    sess = MagicMock()
+    sess.get = AsyncMock(return_value="<html></html>")
+    captured_forms = []
+
+    async def _stage_forms(title, fields, **kwargs):
+        captured_forms.append((title, list(fields), kwargs))
+        if len(captured_forms) == 1:
+            return {"mode": "overview"}
+        if len(captured_forms) == 2:
+            return {"mode": "move", "unit_type": "troops", "origin": "101", "destination": "102"}
+        return {"unit_303": 25}
+
+    entries = [
+        {
+            "code": "303",
+            "name": "Hoplite",
+            "upkeep_key": "cargo_army_303_upkeep",
+            "upkeep": "3",
+            "qty_key": "cargo_army_303",
+            "available": 50,
+            "weight": 5,
+        }
+    ]
+    cities_fetched = [
+        {"id": "101", "name": "Athens", "islandId": "1"},
+        {"id": "102", "name": "Sparta", "islandId": "2"},
+    ]
+
+    with (
+        patch.object(sa_mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+        patch.object(sa_mod, "getCityMilitaryData", new_callable=AsyncMock, return_value=""),
+        patch.object(sa_mod, "getCity", side_effect=cities_fetched),
+        patch.object(sa_mod, "_fetch_deployment_units", new_callable=AsyncMock, return_value=(entries, 1000)),
+        patch.object(sa_mod, "tui_form", new_callable=AsyncMock, side_effect=_stage_forms),
+        patch.object(sa_mod, "tui_view", new_callable=AsyncMock) as mock_view,
+        patch.object(sa_mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+        patch.object(sa_mod, "sendArmy", new_callable=AsyncMock) as mock_send,
+        patch.object(sa_mod, "tui_message", new_callable=AsyncMock),
+    ):
+        assert asyncio.run(sa_mod.stationArmy(sess, None, None, [])) is None
+
+    mock_view.assert_awaited_once()
+    mock_send.assert_awaited_once()
+    assert mock_send.await_args.args[4]["cargo_army_303"] == "25"
+
+    # Stage 1 destination choices_fn excludes origin in move mode, keeps all in mass mode
+    s1_fields = {f.key: f for f in captured_forms[0][1]}
+    dest_move = [cid for cid, _ in s1_fields["destination"].choices_fn({"mode": "move", "origin": "101"})]
+    assert dest_move == ["102", "103"]
+    dest_mass = [cid for cid, _ in s1_fields["destination"].choices_fn({"mode": "mass", "origin": "101"})]
+    assert dest_mass == ["101", "102", "103"]
+    assert s1_fields["origin"].visible_when({"mode": "move"}) is True
+    assert s1_fields["origin"].visible_when({"mode": "mass"}) is False
+    assert s1_fields["origin"].visible_when({"mode": "overview"}) is False
+
+    # Stage 2 breadcrumb shows From -> To | Type
+    s2_info = captured_forms[2][2]["info"]
+    assert s2_info == "From: Athens -> To: Sparta | Type: Troops"
+
+    # Cancel at Stage 1 returns None
+    with (
+        patch.object(sa_mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+        patch.object(sa_mod, "getCityMilitaryData", new_callable=AsyncMock, return_value=""),
+        patch.object(sa_mod, "tui_form", new_callable=AsyncMock, return_value=None),
+    ):
+        assert asyncio.run(sa_mod.stationArmy(sess, None, None, [])) is None

@@ -10,16 +10,13 @@ from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
 from ikabot.helpers.gui import bcolors
-from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities, ignoreCities
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.tui import (
     Field,
-    tui_confirm,
     tui_form,
-    tui_input,
     tui_message,
-    tui_select,
     tui_view,
 )
 from ikabot.helpers.varios import *
@@ -526,73 +523,172 @@ async def tavernManager(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    mode = await tui_select(
+    all_city_ids, all_cities = await getIdsOfCities(session)
+    if not all_city_ids:
+        await tui_message("Tavern Wine Consumption Manager", "No cities found.", level="warning")
+        return None
+    city_opts = format_city_choices(all_city_ids, all_cities)
+    city_label_map = {cid: lbl for cid, lbl in city_opts}
+
+    def _validate_ignored(ignored_vals):
+        if len(ignored_vals or []) >= len(all_city_ids):
+            return "Cannot ignore every city; leave at least one city managed."
+        return None
+
+    def _tavern_info(values):
+        mode = values.get("mode")
+        if mode == "set":
+            pct = values.get("percentage")
+            pct_txt = f"{pct}%" if pct is not None else "?"
+            if values.get("set_scope") == "single":
+                cid = values.get("city")
+                target_txt = city_label_map.get(str(cid), str(cid or "?"))
+            else:
+                target_txt = f"All {len(all_city_ids)} cities"
+            return f"Mode: Set Tavern Level | Target: {target_txt} | Wine: {pct_txt}"
+        ignored_count = (
+            len(values.get("ignored_cities") or [])
+            if values.get("eq_scope") == "ignore"
+            else 0
+        )
+        managed_count = max(0, len(all_city_ids) - ignored_count)
+        hrs = values.get("run_hours")
+        sched = "One-time run" if hrs == 0 else (f"Every {hrs}h" if hrs is not None else "?")
+        return (
+            f"Mode: Equilibrium (sat >= +{SATISFACTION_BUFFER}) | "
+            f"Cities: {managed_count}/{len(all_city_ids)} | Schedule: {sched}"
+        )
+
+    form = await tui_form(
         "Tavern Wine Consumption Manager",
         [
-            ("set", "Set tavern level (single city or all cities)"),
-            (
-                "equilibrium",
-                f"Equilibrium mode (optimize wine, keep satisfaction >= +{SATISFACTION_BUFFER})",
+            Field(
+                "mode",
+                "Operation mode",
+                kind="select",
+                default="set",
+                choices=[
+                    ("set", "Set tavern level (simple percentage)"),
+                    (
+                        "equilibrium",
+                        f"Equilibrium mode (keep satisfaction >= +{SATISFACTION_BUFFER})",
+                    ),
+                ],
+            ),
+            Field(
+                "set_scope",
+                "Target cities",
+                kind="select",
+                default="all",
+                choices=[
+                    ("all", "All cities"),
+                    ("single", "Single city"),
+                ],
+                indent=2,
+                section="Set Tavern Level",
+                visible_when=lambda v: v.get("mode") == "set",
+            ),
+            Field(
+                "city",
+                "City",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                indent=4,
+                visible_when=lambda v: v.get("mode") == "set" and v.get("set_scope") == "single",
+            ),
+            Field(
+                "percentage",
+                "Wine consumption (%)",
+                kind="int",
+                default=100,
+                required=True,
+                min_val=0,
+                max_val=100,
+                indent=2,
+                visible_when=lambda v: v.get("mode") == "set",
+                help_text="100 = maximum, 50 = half, 0 = none",
+            ),
+            Field(
+                "notification_mode",
+                "Notifications",
+                kind="select",
+                default=2,
+                choices=[
+                    (1, "Notify on every change"),
+                    (2, "Notify only on errors"),
+                    (3, "No notifications"),
+                ],
+                indent=2,
+                section="Equilibrium Mode",
+                visible_when=lambda v: v.get("mode") == "equilibrium",
+            ),
+            Field(
+                "eq_scope",
+                "Cities",
+                kind="select",
+                default="all",
+                choices=[
+                    ("all", "All cities"),
+                    ("ignore", "Ignore specific cities"),
+                ],
+                indent=2,
+                visible_when=lambda v: v.get("mode") == "equilibrium",
+            ),
+            Field(
+                "ignored_cities",
+                "Cities to ignore",
+                kind="multi_select",
+                default=[],
+                choices=city_opts,
+                indent=4,
+                visible_when=lambda v: v.get("mode") == "equilibrium" and v.get("eq_scope") == "ignore",
+                validator=_validate_ignored,
+                help_text="Toggle cities to IGNORE with [Space]; remaining cities will be managed",
+            ),
+            Field(
+                "run_hours",
+                "Check interval (hours)",
+                kind="int",
+                default=0,
+                required=True,
+                min_val=0,
+                max_val=24,
+                indent=2,
+                visible_when=lambda v: v.get("mode") == "equilibrium",
+                help_text="0 = run once now and exit; 1-24 = run continuously every X hours",
             ),
         ],
-        subtitle="Select operation mode",
-        allow_cancel=True,
-        cancel_label="Back",
+        subtitle="Set tavern wine levels directly or maintain satisfaction equilibrium",
+        info_fn=_tavern_info,
+        submit_label="Continue",
     )
-    if mode is None:
+    if form is None:
         return None
 
-    if mode == "set":
-        await _run_set_mode(session)
+    if form["mode"] == "set":
+        await _apply_set_mode(session, form, all_city_ids, all_cities)
         return None
-    return await _run_equilibrium_mode(session)
+    return await _apply_equilibrium_mode(session, form, all_city_ids, all_cities)
 
 
-async def _run_set_mode(session):
-    city_choice = await tui_select(
-        "Set Tavern Levels — Target Cities",
-        [
-            ("single", "Single city"),
-            ("all", "All cities"),
-        ],
-        allow_cancel=True,
-        cancel_label="Back",
-    )
-    if city_choice is None:
-        return
+def _city_with_id(city_id, city_data):
+    entry = dict(city_data)
+    entry.setdefault("id", str(city_id))
+    return entry
 
-    if city_choice == "single":
-        city = await chooseCity(
-            session,
-            title="Set Tavern Level — Select City",
-            allow_none=True,
-        )
-        if city is None:
+
+async def _apply_set_mode(session, form, all_city_ids, all_cities):
+    percentage = int(form["percentage"])
+    if form.get("set_scope") == "single":
+        selected_id = str(form["city"])
+        city_data = all_cities.get(selected_id)
+        if city_data is None:
+            await tui_message("Set Tavern Levels", "Selected city was not found.", level="warning")
             return
-        cities_to_process = [city]
+        cities_to_process = [_city_with_id(selected_id, city_data)]
     else:
-        cities_ids, cities = await getIdsOfCities(session)
-        cities_to_process = [cities[cid] for cid in cities_ids]
-
-    percentage = await tui_input(
-        "Set Tavern Levels — Consumption Percentage",
-        "Consumption percentage (0-100%)",
-        subtitle="100 = maximum, 50 = half, 0 = none",
-        default=100,
-        digit=True,
-        min_val=0,
-        max_val=100,
-    )
-    if percentage is None:
-        return
-
-    proceed = await tui_confirm(
-        "Set Tavern Levels — Confirm",
-        f"Set {len(cities_to_process)} city/cities to {percentage}% wine consumption?",
-        default=True,
-    )
-    if not proceed:
-        return
+        cities_to_process = [_city_with_id(cid, all_cities[cid]) for cid in all_city_ids]
 
     mgr = TavernManager(session)
     report_lines = []
@@ -612,70 +708,21 @@ async def _run_set_mode(session):
     )
 
 
-async def _run_equilibrium_mode(session):
-    form_data = await tui_form(
-        "Tavern Equilibrium Mode",
-        [
-            Field(
-                "notification_mode",
-                "Notifications",
-                kind="select",
-                default=2,
-                choices=[
-                    (1, "Notify on every change"),
-                    (2, "Notify only on errors"),
-                    (3, "No notifications"),
-                ],
-            ),
-            Field(
-                "city_scope",
-                "Cities",
-                kind="select",
-                default="all",
-                choices=[
-                    ("specific", "Select specific cities"),
-                    ("all", "All cities"),
-                ],
-            ),
-            Field(
-                "run_hours",
-                "Check interval (hours)",
-                kind="int",
-                default=0,
-                required=True,
-                min_val=0,
-                max_val=24,
-                help_text="0 = run once now and exit; 1-24 = run continuously every X hours",
-            ),
-        ],
-        subtitle=(
-            "Optimizes wine consumption when population is maxed "
-            f"(maintains satisfaction >= +{SATISFACTION_BUFFER})"
-        ),
-        submit_label="Continue",
+async def _apply_equilibrium_mode(session, form, all_city_ids, all_cities):
+    notification_mode = int(form["notification_mode"])
+    run_hours = int(form["run_hours"])
+    ignored_set = (
+        {str(cid) for cid in (form.get("ignored_cities") or [])}
+        if form.get("eq_scope") == "ignore"
+        else set()
     )
-    if form_data is None:
+    cities_ids = [cid for cid in all_city_ids if str(cid) not in ignored_set]
+    if not cities_ids:
+        await tui_message("Tavern Equilibrium", "No cities selected.", level="warning")
         return None
 
-    notification_mode = int(form_data["notification_mode"])
-    all_cities = form_data["city_scope"] != "specific"
-    run_hours = int(form_data["run_hours"])
-
-    if not all_cities:
-        res = await ignoreCities(
-            session,
-            msg="Toggle cities to IGNORE; remaining cities will be managed.",
-            title="Tavern Equilibrium — Select Cities",
-            allow_none=True,
-        )
-        if res is None:
-            return None
-        cities_ids, cities = res
-        if not cities_ids:
-            await tui_message("Tavern Equilibrium", "No cities selected.", level="warning")
-            return None
-    else:
-        cities_ids, cities = await getIdsOfCities(session)
+    cities = {cid: all_cities[cid] for cid in cities_ids}
+    all_selected = len(cities_ids) == len(all_city_ids)
 
     mgr = TavernManager(session, notification_mode)
     results = await mgr.process_equilibrium(cities_ids, cities)
@@ -698,7 +745,7 @@ async def _run_equilibrium_mode(session):
     return {
         "session": session,
         "run_hours": run_hours,
-        "cities_ids": None if all_cities else cities_ids,
+        "cities_ids": None if all_selected else cities_ids,
         # no "cities": the task fetches them on each check, so the saved config stays small
         "notification_mode": notification_mode,
         "check_now": False,

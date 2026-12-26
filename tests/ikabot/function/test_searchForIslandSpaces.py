@@ -128,21 +128,13 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
 
-    async def test_configurator_cancel_returns_none(self):
+    async def test_configurator_cancel_and_dynamic_schema(self):
         session = MagicMock()
-        with (
-            patch(
-                "ikabot.function.searchForIslandSpaces.checkTelegramData",
-                new_callable=AsyncMock,
-                return_value=True,
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_select",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-        ):
-            self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
+        seen = {}
+
+        async def _capture(_title, fields, **_kw):
+            seen.update({f.key: f for f in fields})
+            return None
 
         with (
             patch(
@@ -150,72 +142,39 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
                 return_value=True,
             ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_select",
-                new_callable=AsyncMock,
-                return_value="custom",
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_form",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
+            patch("ikabot.function.searchForIslandSpaces.tui_form", side_effect=_capture),
         ):
             self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
 
-        with (
-            patch(
-                "ikabot.function.searchForIslandSpaces.checkTelegramData",
-                new_callable=AsyncMock,
-                return_value=True,
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_select",
-                new_callable=AsyncMock,
-                return_value="own",
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_input",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-        ):
-            self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
-
-        with (
-            patch(
-                "ikabot.function.searchForIslandSpaces.checkTelegramData",
-                new_callable=AsyncMock,
-                return_value=True,
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_select",
-                new_callable=AsyncMock,
-                return_value="own",
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_input",
-                new_callable=AsyncMock,
-                return_value=15,
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_confirm",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-        ):
-            self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
+        self.assertEqual(list(seen.keys()), ["mode", "x", "y", "waiting_time", "notify_fights"])
+        self.assertEqual(seen["x"].indent, 2)
+        self.assertEqual(seen["y"].indent, 2)
+        self.assertEqual(seen["waiting_time"].default, 20)
+        self.assertEqual(seen["waiting_time"].min_val, 3)
+        self.assertFalse(seen["x"].visible_when({"mode": "own"}))
+        self.assertTrue(seen["x"].visible_when({"mode": "custom"}))
+        self.assertFalse(seen["y"].visible_when({"mode": "own"}))
+        self.assertTrue(seen["y"].visible_when({"mode": "custom"}))
 
     async def test_configurator_own_islands_round_trips_through_prepare(self):
         session = MagicMock()
         with (
             patch("ikabot.function.searchForIslandSpaces.checkTelegramData", new_callable=AsyncMock, return_value=True),
-            patch("ikabot.function.searchForIslandSpaces.tui_select", new_callable=AsyncMock, return_value="own"),
-            patch("ikabot.function.searchForIslandSpaces.tui_input", new_callable=AsyncMock, return_value=15),
-            patch("ikabot.function.searchForIslandSpaces.tui_confirm", new_callable=AsyncMock, return_value=False),
+            patch(
+                "ikabot.function.searchForIslandSpaces.tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "mode": "own",
+                    "x": None,
+                    "y": None,
+                    "waiting_time": 15,
+                    "notify_fights": False,
+                },
+            ) as mock_form,
             patch("ikabot.function.searchForIslandSpaces.tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await searchForIslandSpaces(session, None, None, [])
+        mock_form.assert_awaited_once()
         self.assertEqual(
             cfg,
             {"session": session, "islandList": [], "time": 15, "fights": "n"},
@@ -227,38 +186,56 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(prepared, {"time": 15, "islandList": [], "fights": "n"})
 
-    async def test_configurator_custom_islands_retry_and_prepare_round_trip(self):
+    async def test_configurator_custom_islands_retry_preserves_defaults_and_subtitle_error(self):
         session = MagicMock()
+        calls = []
+
+        async def _fake_form(title, fields, **kwargs):
+            calls.append(({f.key: f.default for f in fields}, kwargs.get("subtitle")))
+            if len(calls) == 1:
+                return {
+                    "mode": "custom",
+                    "x": 99,
+                    "y": 99,
+                    "waiting_time": 10,
+                    "notify_fights": True,
+                }
+            return {
+                "mode": "custom",
+                "x": 50,
+                "y": 60,
+                "waiting_time": 10,
+                "notify_fights": True,
+            }
+
         with (
             patch("ikabot.function.searchForIslandSpaces.checkTelegramData", new_callable=AsyncMock, return_value=True),
-            patch("ikabot.function.searchForIslandSpaces.tui_select", new_callable=AsyncMock, return_value="custom"),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_form",
-                new_callable=AsyncMock,
-                side_effect=[{"x": 99, "y": 99}, {"x": 50, "y": 60}],
-            ),
+            patch("ikabot.function.searchForIslandSpaces.tui_form", side_effect=_fake_form),
             patch(
                 "ikabot.function.searchForIslandSpaces.islandIdFromCoords",
                 new_callable=AsyncMock,
                 side_effect=[ValueError("no island found at 99:99"), "4321"],
             ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.tui_confirm",
-                new_callable=AsyncMock,
-                side_effect=[False, True],  # add_more=False, notify_fights=True
-            ),
-            patch("ikabot.function.searchForIslandSpaces.tui_input", new_callable=AsyncMock, return_value=10),
             patch("ikabot.function.searchForIslandSpaces.tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await searchForIslandSpaces(session, None, None, [])
+
+        self.assertEqual(len(calls), 2)
+        # Second form call preserves user's previous entries as defaults and surfaces error in subtitle!
+        retry_defaults, retry_subtitle = calls[1]
+        self.assertEqual(retry_defaults["mode"], "custom")
+        self.assertEqual(retry_defaults["x"], 99)
+        self.assertEqual(retry_defaults["y"], 99)
+        self.assertEqual(retry_defaults["waiting_time"], 10)
+        self.assertTrue(retry_defaults["notify_fights"])
+        self.assertIn("no island found at 99:99", retry_subtitle)
+
         self.assertEqual(
             cfg,
             {"session": session, "islandList": ["4321"], "time": 10, "fights": "y"},
         )
-        # First message is the error for 99:99, second is the success confirmation
-        self.assertEqual(mock_msg.await_count, 2)
-        self.assertEqual(mock_msg.await_args_list[0].kwargs.get("level"), "error")
-        self.assertEqual(mock_msg.await_args_list[1].kwargs.get("level"), "success")
+        mock_msg.assert_awaited_once()
+        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
 
         with patch("ikabot.function.searchForIslandSpaces.requireNotifications"):
             prepared = await prepare_searchForIslandSpaces(

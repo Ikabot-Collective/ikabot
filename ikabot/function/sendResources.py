@@ -8,12 +8,12 @@ from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getCity, getIsland
-from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.planRoutes import executeRoutes
 from ikabot.helpers.resources import *
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, asId, asInt, getCityById, requireOwnCity
-from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message, tui_select
 from ikabot.helpers.varios import addThousandSeparator, decodeUnicodeEscape
 
 
@@ -178,27 +178,104 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
     try:
-        useFreighters = await tui_confirm(
-            "Send Resources — Ship Type",
-            "Use freighters instead of trade ships?",
-            default=False,
-            yes_label="Freighters",
-            no_label="Trade ships",
-        )
-        if useFreighters is None:
+        own_ids, own_cities = await getIdsOfCities(session)
+        if not own_ids:
+            await tui_message(
+                "Send Resources",
+                "No cities found for this account.",
+                level="warning",
+            )
             return None
 
+        city_opts = format_city_choices(own_ids, own_cities)
+        useFreighters = False
         routes = []
+
         while True:
-            try:
-                cityO = await chooseCity(
-                    session,
-                    title="Send Resources — Origin City",
-                    allow_none=True,
+            dest_type_choices = (
+                [
+                    ("own", "Own city"),
+                    ("foreign", "Foreign city (island coordinates)"),
+                ]
+                if len(city_opts) > 1
+                else [("foreign", "Foreign city (island coordinates)")]
+            )
+            stage1_info = (
+                "Queued shipments: {} | Ships: {}".format(
+                    len(routes),
+                    "Freighters" if useFreighters else "Trade ships",
                 )
-            except KeyboardInterrupt:
-                cityO = None
-            if cityO is None:
+                if routes
+                else None
+            )
+            stage1 = await tui_form(
+                "Send Resources — Route",
+                [
+                    Field(
+                        key="origin",
+                        label="Origin city",
+                        kind="select",
+                        default=city_opts[0][0],
+                        required=True,
+                        choices=city_opts,
+                    ),
+                    Field(
+                        key="destination_type",
+                        label="Destination type",
+                        kind="select",
+                        default="own" if len(city_opts) > 1 else "foreign",
+                        required=True,
+                        choices=dest_type_choices,
+                    ),
+                    Field(
+                        key="destination",
+                        label="Destination city",
+                        kind="select",
+                        default=city_opts[1][0] if len(city_opts) > 1 else None,
+                        required=True,
+                        indent=2,
+                        choices_fn=lambda v: [
+                            (cid, lbl)
+                            for cid, lbl in city_opts
+                            if cid != v.get("origin")
+                        ],
+                        visible_when=lambda v: v.get("destination_type") == "own",
+                    ),
+                    Field(
+                        key="x",
+                        label="Coordinate X",
+                        kind="int",
+                        default="",
+                        min_val=0,
+                        max_val=100,
+                        required=True,
+                        indent=2,
+                        visible_when=lambda v: v.get("destination_type") == "foreign",
+                    ),
+                    Field(
+                        key="y",
+                        label="Coordinate Y",
+                        kind="int",
+                        default="",
+                        min_val=0,
+                        max_val=100,
+                        required=True,
+                        indent=2,
+                        visible_when=lambda v: v.get("destination_type") == "foreign",
+                    ),
+                    Field(
+                        key="use_freighters",
+                        label="Use freighters",
+                        kind="bool",
+                        default=useFreighters,
+                        help_text="No = Trade ships | Yes = Freighters",
+                    ),
+                ],
+                subtitle="Choose origin, destination, and ship type",
+                info=stage1_info,
+                submit_label="Next",
+            )
+            if stage1 is None:
                 if routes:
                     send_now = await tui_confirm(
                         "Send Resources",
@@ -211,19 +288,101 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
                         break
                 return None
 
-            try:
-                cityD = await chooseCity(
-                    session,
-                    foreign=True,
-                    title="Send Resources — Destination City",
-                    allow_none=True,
-                )
-            except KeyboardInterrupt:
-                cityD = None
-            if cityD is None:
-                continue
+            origin_id = str(stage1["origin"])
+            useFreighters = bool(stage1["use_freighters"])
+            ship_label = "Freighters" if useFreighters else "Trade ships"
+            origin_name = decodeUnicodeEscape(
+                str(own_cities.get(origin_id, {}).get("name", origin_id))
+            )
 
-            idIsland = cityD["islandId"]
+            if stage1["destination_type"] == "foreign":
+                x_coord = int(stage1["x"])
+                y_coord = int(stage1["y"])
+                html = await session.get(
+                    "view=island&xcoord={}&ycoord={}".format(x_coord, y_coord)
+                )
+                try:
+                    island = getIsland(html)
+                except Exception:
+                    await tui_message(
+                        "Send Resources",
+                        "Incorrect coordinates [{}:{}]. Please try again.".format(
+                            x_coord, y_coord
+                        ),
+                        level="error",
+                    )
+                    continue
+
+                username = getattr(session, "username", None)
+                city_options = [
+                    c
+                    for c in island.get("cities", [])
+                    if c.get("type") == "city"
+                    and c.get("state", "") == ""
+                    and (not username or c.get("Name") != username)
+                    and str(c.get("id")) != origin_id
+                ]
+                if not city_options:
+                    await tui_message(
+                        "Send Resources",
+                        "There are no cities where to send resources on island [{}:{}].".format(
+                            x_coord, y_coord
+                        ),
+                        level="warning",
+                    )
+                    continue
+
+                foreign_choices = []
+                for c in city_options:
+                    cname = decodeUnicodeEscape(str(c.get("name", c.get("id", ""))))
+                    owner = decodeUnicodeEscape(str(c.get("Name", "")))
+                    lbl = "{} ({})".format(cname, owner) if owner else cname
+                    foreign_choices.append((c, lbl))
+
+                picked = await tui_select(
+                    "Send Resources — Foreign City on [{}:{}]".format(x_coord, y_coord),
+                    foreign_choices,
+                    subtitle="Select destination city",
+                    info="From: {} | Island: [{}:{}] | Ships: {}".format(
+                        origin_name, x_coord, y_coord, ship_label
+                    ),
+                    allow_cancel=True,
+                    cancel_label="Back",
+                )
+                if picked is None:
+                    continue
+
+                cityD = {
+                    "id": str(picked["id"]),
+                    "cityName": decodeUnicodeEscape(str(picked.get("name", picked["id"]))),
+                    "islandId": str(island["id"]),
+                    "isOwnCity": False,
+                }
+            else:
+                dest_id = str(stage1["destination"])
+                if dest_id == origin_id:
+                    await tui_message(
+                        "Send Resources",
+                        "Origin and destination cities must be different.",
+                        level="warning",
+                    )
+                    continue
+                cityD = dict(await getCityById(session, dest_id))
+                cityD["id"] = str(cityD.get("id", dest_id))
+                cityD["isOwnCity"] = True
+                if "cityName" not in cityD:
+                    cityD["cityName"] = decodeUnicodeEscape(
+                        str(cityD.get("name", own_cities.get(dest_id, {}).get("name", dest_id)))
+                    )
+
+            cityO = dict(await getCityById(session, origin_id))
+            cityO["id"] = str(cityO.get("id", origin_id))
+            if "cityName" not in cityO:
+                cityO["cityName"] = decodeUnicodeEscape(
+                    str(cityO.get("name", origin_name))
+                )
+
+            idIsland = str(cityD["islandId"])
             if cityO["id"] == cityD["id"]:
                 await tui_message(
                     "Send Resources",
@@ -235,38 +394,39 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
             resources_left = list(cityO["availableResources"])
             free_space = (
                 list(cityD["freeSpaceForResources"])
-                if cityD["isOwnCity"]
+                if cityD.get("isOwnCity") and "freeSpaceForResources" in cityD
                 else None
             )
             for route in routes:
                 (origin_city, destination_city, __, *toSend) = route
-                if origin_city["id"] == cityO["id"]:
+                if str(origin_city["id"]) == cityO["id"]:
                     for i in range(len(materials_names)):
                         resources_left[i] -= toSend[i]
 
-                # the destination city might be from another player
                 if (
-                    cityD["isOwnCity"]
+                    cityD.get("isOwnCity")
                     and free_space is not None
-                    and destination_city["id"] == cityD["id"]
+                    and str(destination_city["id"]) == cityD["id"]
                 ):
                     for i in range(len(materials_names)):
                         free_space[i] -= toSend[i]
 
+            avail_str = " | ".join(
+                "{}: {}".format(
+                    materials_names[i],
+                    addThousandSeparator(max(0, int(resources_left[i]))),
+                )
+                for i in range(len(materials_names))
+            )
             info_lines = [
-                "Available in {}: {}".format(
+                "Route: {} -> {} | Ships: {} | Available: {}".format(
                     cityO["cityName"],
-                    " | ".join(
-                        "{}: {}".format(
-                            materials_names[i],
-                            addThousandSeparator(max(0, int(resources_left[i]))),
-                        )
-                        for i in range(len(materials_names))
-                    ),
+                    cityD["cityName"],
+                    ship_label,
+                    avail_str,
                 )
             ]
-            # the destination city might be from another player
-            if cityD["isOwnCity"] and free_space is not None:
+            if cityD.get("isOwnCity") and free_space is not None:
                 cap_limits = []
                 for i in range(len(materials_names)):
                     if resources_left[i] > free_space[i]:
@@ -281,7 +441,7 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
                         "Destination free space limit: " + ", ".join(cap_limits)
                     )
 
-            fields = [
+            stage2_fields = [
                 Field(
                     key=RESOURCE_KEYS[i],
                     label=materials_names[i],
@@ -296,15 +456,35 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
                 )
                 for i in range(len(materials_names))
             ]
+            stage2_fields.append(
+                Field(
+                    key="add_another",
+                    label="Add another shipment",
+                    kind="bool",
+                    default=False,
+                    section="Next Action",
+                    help_text="Yes = configure another route after this | No = review & send",
+                )
+            )
             form_vals = await tui_form(
                 "Send Resources — Amounts",
-                fields,
+                stage2_fields,
                 subtitle="{} -> {}".format(cityO["cityName"], cityD["cityName"]),
                 info="\n".join(info_lines),
-                submit_label="Review Shipment",
+                submit_label="Continue",
             )
             if form_vals is None:
-                continue
+                if routes:
+                    send_now = await tui_confirm(
+                        "Send Resources",
+                        "Send the {} queued shipment(s) now?".format(len(routes)),
+                        default=True,
+                        yes_label="Send",
+                        no_label="Discard",
+                    )
+                    if send_now:
+                        break
+                return None
 
             send = [int(form_vals.get(k) or 0) for k in RESOURCE_KEYS]
             if sum(send) == 0:
@@ -315,43 +495,33 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
                 )
                 continue
 
-            summary_lines = [
-                "From: {}".format(cityO["cityName"]),
-                "To:   {}".format(cityD["cityName"]),
-                "Ship: {}".format("Freighters" if useFreighters else "Trade ships"),
-                "",
-            ]
-            for i in range(len(materials_names)):
-                if send[i] > 0:
+            routes.append((cityO, cityD, idIsland, *send))
+            if not bool(form_vals.get("add_another")):
+                summary_lines = [
+                    "Ships: {}".format("Freighters" if useFreighters else "Trade ships"),
+                    "Shipments ({}):".format(len(routes)),
+                ]
+                for (orig, dest, _isl, *amounts) in routes:
+                    res_parts = [
+                        "{} {}".format(addThousandSeparator(amounts[i]), materials_names[i])
+                        for i in range(len(materials_names))
+                        if amounts[i] > 0
+                    ]
                     summary_lines.append(
-                        "  {}: {}".format(
-                            materials_names[i], addThousandSeparator(send[i])
+                        "  {} -> {}: {}".format(
+                            orig["cityName"], dest["cityName"], ", ".join(res_parts)
                         )
                     )
-
-            proceed = await tui_confirm(
-                "Confirm Shipment",
-                "\n".join(summary_lines),
-                default=True,
-                yes_label="Add Shipment",
-                no_label="Discard",
-            )
-            if proceed is None:
-                continue
-            if proceed:
-                route = (cityO, cityD, idIsland, *send)
-                routes.append(route)
-                another = await tui_confirm(
-                    "Send Resources",
-                    "{} shipment(s) queued. Add another shipment?".format(len(routes)),
-                    default=False,
-                    yes_label="Add Another",
-                    no_label="Start Sending",
+                proceed = await tui_confirm(
+                    "Confirm Shipments",
+                    "\n".join(summary_lines),
+                    default=True,
+                    yes_label="Start Sending",
+                    no_label="Cancel",
                 )
-                if another is None:
+                if not proceed:
                     return None
-                if not another:
-                    break
+                break
     except KeyboardInterrupt:
         return None
 
@@ -361,9 +531,9 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
     # the task fetches the cities again: the saved config only holds their ids
     saved_routes = []
     for (origin_city, destination_city, island_id, *send) in routes:
-        route = {"from": origin_city["id"], "to": destination_city["id"], "resources": send}
-        if not destination_city["isOwnCity"]:
-            route["island"] = island_id
+        route = {"from": str(origin_city["id"]), "to": str(destination_city["id"]), "resources": send}
+        if not destination_city.get("isOwnCity", True):
+            route["island"] = str(island_id)
         saved_routes.append(route)
     return {
         "session": session,

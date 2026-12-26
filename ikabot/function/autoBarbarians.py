@@ -13,18 +13,22 @@ from collections import defaultdict
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
-from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
+from ikabot.helpers.getJson import getCity, getIsland
+from ikabot.helpers.gui import bcolors
 from ikabot.helpers.naval import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import (
+    format_city_choices,
+    getIdsOfCities,
+    getIslandsIds,
+    getShipCapacity,
+)
 from ikabot.helpers.planRoutes import waitForArrival
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.varios import *
-from ikabot.helpers.pedirInfo import getShipCapacity
 
 from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
-from ikabot.helpers.tui import tui_confirm, tui_message, tui_select
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message, tui_select
 from ikabot.function.activateMiracle import obtainMiraclesAvailable
 from ikabot.function.sendResources import get_island
 from ikabot.function.attackBarbarians import (
@@ -159,42 +163,75 @@ DEVELOPMENT = False
 
 
 
-async def choose_island(session):
+async def _load_islands(session):
     idsIslands = await getIslandsIds(session)
     islands = []
     for idIsland in idsIslands:
-        html = await session.get(island_url + idIsland)
+        html = await session.get(island_url + str(idIsland))
         island = getIsland(html)
         islands.append(island)
+    islands.sort(key=lambda island: island["id"])
+    return islands
 
+
+def _format_island_choices(islands):
+    longest_name = max((len(str(island.get("name", ""))) for island in islands), default=0)
+    choices = []
+    for island in islands:
+        name = str(island.get("name", ""))
+        pad_name = " " * (longest_name - len(name)) + name
+        barb = island.get("barbarians") or {}
+        warn = " (currently destroyed)" if barb.get("destroyed") == 1 else ""
+        tg = island.get("tradegood")
+        tg_char = (
+            materials_names[int(tg)][0].upper()
+            if tg is not None and str(tg).isdigit() and 0 <= int(tg) < len(materials_names)
+            else "?"
+        )
+        label = "[{}:{}] {} ({}) : barbarians lv: {} ({}){}".format(
+            island.get("x", "?"),
+            island.get("y", "?"),
+            pad_name,
+            tg_char,
+            barb.get("level", "?"),
+            barb.get("city", ""),
+            warn,
+        )
+        choices.append((str(island["id"]), label))
+    return choices
+
+
+def _build_auto_breadcrumb(island, city, *, send_notifications=None, float_city=None):
+    barb = island.get("barbarians") or {}
+    parts = [
+        "Island: [{}:{}] {}".format(
+            island.get("x", "?"),
+            island.get("y", "?"),
+            decodeUnicodeEscape(str(island.get("name", island.get("id", "")))),
+        ),
+        "Origin: {}".format(decodeUnicodeEscape(str(city.get("name", city.get("id", ""))))),
+        "Barbarians: Lv.{}".format(barb.get("level", "?")),
+    ]
+    if float_city is not None:
+        parts.append(
+            "Float: {}".format(
+                decodeUnicodeEscape(str(float_city.get("name", float_city.get("id", ""))))
+            )
+        )
+    if send_notifications is not None:
+        parts.append("Notifications: {}".format("On" if send_notifications else "Off"))
+    return " | ".join(parts)
+
+
+async def choose_island(session):
+    islands = await _load_islands(session)
     if not islands:
         await tui_message("Auto Barbarians", "No islands found.", level="warning")
         return None
-
     if len(islands) == 1:
         return islands[0]
-
-    islands.sort(key=lambda island: island["id"])
-
-    longest_island_name_length = max(len(island["name"]) for island in islands)
-
-    def pad(island_name):
-        return " " * (longest_island_name_length - len(island_name)) + island_name
-
-    choices = []
-    for island in islands:
-        warn = " (currently destroyed)" if island["barbarians"]["destroyed"] == 1 else ""
-        label = "[{}:{}] {} ({}) : barbarians lv: {} ({}){}".format(
-            island["x"],
-            island["y"],
-            pad(island["name"]),
-            materials_names[int(island["tradegood"])][0].upper(),
-            island["barbarians"]["level"],
-            island["barbarians"]["city"],
-            warn,
-        )
-        choices.append((island, label))
-
+    island_by_id = {str(isl["id"]): isl for isl in islands}
+    choices = [(island_by_id[iid], lbl) for iid, lbl in _format_island_choices(islands)]
     return await tui_select(
         "Auto Barbarians — Select Island",
         choices,
@@ -232,7 +269,7 @@ def check_need_float_city(schematic):
     )
 
 
-async def choose_float_city(session, island):
+async def choose_float_city(session, island, *, info=None):
     ids, cities = await getIdsOfCities(session)
     inslands_cities = {}
     for city_id in cities:
@@ -267,6 +304,7 @@ async def choose_float_city(session, island):
         "Auto Barbarians — Float City",
         choices,
         subtitle="Select the city where the float will be located",
+        info=info,
         allow_cancel=True,
         cancel_label="Cancel",
     )
@@ -1112,55 +1150,106 @@ async def wait_for_looting(session, city, island):
 @configurator
 async def autoBarbarians(session, event, stdin_fd, predetermined_input):
     ship_capacity, _freighter_capacity = await getShipCapacity(session)
-    warning_msg = (
-        "{}BEWARE — THE BARBARIAN GRIND REQUIRES THE FOLLOWING RESOURCES:{}\n\n"
-        "- Leave at least 3 merchant ships available.\n"
-        "- Leave 2 extra battering rams available in the city of origin.\n"
-        "- Avoid using merchant ships during the grind for maximum efficiency.\n\n"
-        "Do you agree that failure to comply with these rules may result in losing out on resources?"
-    ).format(bcolors.WARNING, bcolors.ENDC)
-    agreed = await tui_confirm(
-        "Auto Barbarians — Requirements",
-        warning_msg,
-        default=False,
-        yes_label="Agree & Continue",
-        no_label="Cancel",
+    islands = await _load_islands(session)
+    if not islands:
+        await tui_message("Auto Barbarians", "No islands found.", level="warning")
+        return None
+
+    all_ids, all_cities = await getIdsOfCities(session)
+    if not all_ids:
+        await tui_message("Auto Barbarians", "No cities found.", level="warning")
+        return None
+
+    island_by_id = {str(isl["id"]): isl for isl in islands}
+    island_choices = _format_island_choices(islands)
+    city_opts = format_city_choices(all_ids, all_cities)
+
+    requirements_info = (
+        f"{bcolors.WARNING}BEWARE — REQUIREMENTS FOR BARBARIAN GRIND:{bcolors.ENDC}\n"
+        "- Leave at least 3 merchant ships & 2 extra battering rams available.\n"
+        "- Avoid using merchant ships during the grind for maximum efficiency."
     )
-    if not agreed:
-        return None
 
-    island = await choose_island(session)
-    if island is None:
-        return None
-
-    city = await chooseCity(
-        session,
-        title="Auto Barbarians — Origin City",
-        allow_none=True,
-    )
-    if city is None:
-        return None
-
-    has_rams = await has_units_in_city(session, city, {"307": 1})
-    if has_rams is False:
-        cont_rams = await tui_confirm(
-            "Auto Barbarians — Missing Battering Rams",
-            "You do not have 2 or more battering rams in this city. Without them, "
-            "you may not be able to collect all resources from the barbarian village.\n\n"
-            "Are you sure you want to continue anyway?",
-            default=False,
+    def _stage1_info(vals):
+        isl = island_by_id.get(str(vals.get("island") or ""))
+        cid = str(vals.get("city") or "")
+        cname = decodeUnicodeEscape(str((all_cities.get(cid) or {}).get("name", cid)))
+        if not isl:
+            return f"Origin: {cname}"
+        barb = isl.get("barbarians") or {}
+        warn = " (DESTROYED)" if barb.get("destroyed") == 1 else ""
+        return (
+            f"Target: [{isl.get('x', '?')}:{isl.get('y', '?')}] "
+            f"{decodeUnicodeEscape(str(isl.get('name', '')))} — "
+            f"Barbarians Lv.{barb.get('level', '?')}{warn} | Origin: {cname}"
         )
-        if not cont_rams:
-            return None
+
+    stage1 = await tui_form(
+        "Auto Barbarians",
+        [
+            Field(
+                "island",
+                "Target island",
+                kind="select",
+                default=island_choices[0][0],
+                choices=island_choices,
+                help_text="Island with the barbarian village to grind",
+            ),
+            Field(
+                "city",
+                "Origin city",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                help_text="City from which your troops will launch",
+            ),
+            Field(
+                "send_notifications",
+                "Send notifications",
+                kind="bool",
+                default=True,
+                section="Preferences",
+                help_text="Receive Telegram/Discord notifications for this grind",
+            ),
+            Field(
+                "agree_requirements",
+                "Agree to requirements",
+                kind="bool",
+                default=False,
+                validator=lambda v: None
+                if v
+                else "You must agree to the barbarian grind requirements to continue.",
+                help_text="Acknowledge the merchant ship & battering ram rules above",
+            ),
+        ],
+        subtitle="Configure target island, origin city, and preferences",
+        info=requirements_info,
+        info_fn=_stage1_info,
+        submit_label="Check Garrison",
+    )
+    if stage1 is None or not stage1.get("agree_requirements"):
+        return None
+
+    island = island_by_id[str(stage1["island"])]
+    selected_city_id = str(stage1["city"])
+    send_notifications = bool(stage1.get("send_notifications", True))
+
+    city = getCity(await session.get(city_url + selected_city_id))
+    has_rams = await has_units_in_city(session, city, {"307": 1})
+
+    breadcrumb = _build_auto_breadcrumb(
+        island, city, send_notifications=send_notifications
+    )
 
     auto_activate_hephaestus = False
     if DEVELOPMENT is True:
-        islands = await obtainMiraclesAvailable(session)
-        hephaestus_max = is_hephaestus_max(islands)
+        miracle_islands = await obtainMiraclesAvailable(session)
+        hephaestus_max = is_hephaestus_max(miracle_islands)
         if hephaestus_max:
             hep_choice = await tui_confirm(
                 "Auto Barbarians — Hephaestus",
                 "Do you want to keep activating your Hephaestus to maximize the grind?",
+                info=breadcrumb,
                 default=True,
             )
             if hep_choice is None:
@@ -1196,45 +1285,53 @@ async def autoBarbarians(session, event, stdin_fd, predetermined_input):
     grid_text = format_grid_units(
         schematic_units["total"], main_city_units, schematic_ships, ships_available
     )
-    if success is False:
-        cont_units = await tui_confirm(
-            "Auto Barbarians — Unit Requirements",
-            "Required troops & ships:\n\n{}\n\n"
-            "You do not have all the units needed to start this attack sequence. "
-            "Continue executing the attack only as far as possible?".format(grid_text),
-            default=True,
-        )
-        if not cont_units:
-            return None
-    else:
-        cont_units = await tui_confirm(
-            "Auto Barbarians — Unit Requirements",
-            "Required troops & ships:\n\n{}\n\n"
-            "All required units are available. Proceed?".format(grid_text),
-            default=True,
-        )
-        if not cont_units:
-            return None
 
     need_float_city = check_need_float_city(schematic)
     float_city = None
     if need_float_city is True:
-        float_city = await choose_float_city(session, island)
+        float_city = await choose_float_city(session, island, info=breadcrumb)
         if float_city is None:
             return None
+        breadcrumb = _build_auto_breadcrumb(
+            island,
+            city,
+            send_notifications=send_notifications,
+            float_city=float_city,
+        )
 
-    send_notifications = await tui_confirm(
-        "Auto Barbarians — Notifications",
-        "Do you want to receive Telegram/Discord notifications for this grind?",
-        default=True,
+    review_lines = []
+    if has_rams is False:
+        review_lines.append(
+            f"{bcolors.WARNING}[WARNING] Missing Battering Rams:{bcolors.ENDC} "
+            "You do not have 2 or more battering rams in this city. Without them, "
+            "you may not be able to collect all resources from the barbarian village."
+        )
+        review_lines.append("")
+    review_lines.append("Required troops & ships:")
+    review_lines.append("")
+    review_lines.append(grid_text)
+    review_lines.append("")
+    if success is False:
+        review_lines.append(
+            "You do not have all the units needed to start this attack sequence. "
+            "Continue executing the attack only as far as possible?"
+        )
+    else:
+        review_lines.append("All required units are available. Start barbarian grind?")
+
+    confirmed = await tui_confirm(
+        "Auto Barbarians — Review & Confirm",
+        "\n".join(review_lines),
+        info=breadcrumb,
+        default=bool(has_rams),
     )
-    if send_notifications is None:
+    if not confirmed:
         return None
 
     await tui_message(
         "Auto Barbarians",
         "Auto-grinding barbarians on [{}:{}] from {}.".format(
-            island["x"], island["y"], city.get("name", city["id"])
+            island["x"], island["y"], decodeUnicodeEscape(str(city.get("name", city["id"])))
         ),
         level="success",
     )

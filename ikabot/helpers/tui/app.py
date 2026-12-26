@@ -39,7 +39,10 @@ from ikabot.helpers.logging import getLogger
 from ikabot.helpers.tui.components import (
     TUI_STYLE,
     _format_header_bar,
+    get_tui_output,
+    render_tui_loading,
     tui_message,
+    tui_screen_session,
 )
 from ikabot.helpers.tui.prompts import (
     enter_async,
@@ -1480,6 +1483,8 @@ class IkabotTUI:
             )
             if is_interactive_tty() and not is_native_tui:
                 clear()
+            elif is_native_tui and get_tui_output() is not None:
+                render_tui_loading(getattr(fn, "__name__", "Loading"), "Loading...")
 
             async def _invoke_cfg():
                 if is_cfg:
@@ -1549,6 +1554,8 @@ class IkabotTUI:
 
         clean_config = {k: v for k, v in result.items() if k != "session"}
         task_name = getattr(fn, "_task_name", None) or getattr(fn, "__name__", "")
+        if get_tui_output() is not None:
+            render_tui_loading(task_name, f"Starting {task_name}...")
         try:
             started = await self.client.start_task(
                 task=task_name,
@@ -1731,7 +1738,7 @@ class IkabotTUI:
                 style=Style.from_dict(TUI_STYLE),
                 full_screen=True,
                 input=input,
-                output=output,
+                output=get_tui_output(output),
             )
 
             monitor_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
@@ -1968,7 +1975,7 @@ class IkabotTUI:
             style=style,
             full_screen=True,
             input=input,
-            output=output,
+            output=get_tui_output(output),
         )
 
     async def _resolve_menu_selection(self, item: Dict[str, Any]) -> Optional[Callable[..., Any]]:
@@ -2070,73 +2077,73 @@ class IkabotTUI:
     async def run(self) -> None:
         """Run the interactive multi-account TUI loop."""
         prev_banner_sess = gui.get_active_session()
-        await self.connect()
         try:
-            # Startup: if >1 active accounts or 0 active accounts, show Account Manager;
-            # if exactly 1 active account is already attached, attach immediately with zero re-login!
-            if len(self.state.sessions) != 1:
-                self._sync_active_banner_session()
-                ok = await self.account_manager_flow(startup=True)
-                if not ok:
-                    return
-            else:
-                only_ak = next(iter(self.state.sessions))
-                self.select_account(only_ak)
-
-            while True:
-                if self.state.executor_stopping:
-                    break
-                if self.state.active_account_key is None and not self.state.sessions:
+            with tui_screen_session():
+                render_tui_loading("Connecting", "Connecting to Ikabot Executor...")
+                await self.connect()
+                # Startup: if >1 active accounts or 0 active accounts, show Account Manager;
+                # if exactly 1 active account is already attached, attach immediately with zero re-login!
+                if len(self.state.sessions) != 1:
                     self._sync_active_banner_session()
                     ok = await self.account_manager_flow(startup=True)
                     if not ok:
+                        return
+                else:
+                    only_ak = next(iter(self.state.sessions))
+                    self.select_account(only_ak)
+
+                while True:
+                    if self.state.executor_stopping:
                         break
+                    if self.state.active_account_key is None and not self.state.sessions:
+                        self._sync_active_banner_session()
+                        ok = await self.account_manager_flow(startup=True)
+                        if not ok:
+                            break
 
-                self._sync_active_banner_session()
-                app = self.build_dashboard_app()
-                self._active_app = app
-                try:
-                    result = await app.run_async()
-                finally:
-                    self._active_app = None
+                    self._sync_active_banner_session()
+                    app = self.build_dashboard_app()
+                    self._active_app = app
+                    try:
+                        result = await app.run_async()
+                    finally:
+                        self._active_app = None
 
-                if not result:
-                    break
-                cmd, payload = result
+                    if not result:
+                        break
+                    cmd, payload = result
 
-                if cmd == "quit":
-                    break
-                try:
-                    if cmd == "accounts":
-                        await self.account_manager_flow(startup=False)
-                    elif cmd == "switch":
-                        await self._quick_switch_flow()
-                    elif cmd == "stop_task":
-                        await self._quick_stop_task_flow()
-                    elif cmd == "reauth":
-                        expired = self.state.expired_accounts()
-                        target_ak = None
-                        if self.state.active_account_key in {ak for ak, _, _ in expired}:
-                            target_ak = self.state.active_account_key
-                        elif expired:
-                            target_ak = expired[0][0]
-                        elif self.state.active_account_key is not None:
-                            target_ak = self.state.active_account_key
-                        if target_ak is not None:
-                            await self.reauth_account(target_ak)
-                    elif cmd == "menu":
-                        fn = await self._resolve_menu_selection(payload)
-                        if fn is not None:
-                            await self.run_configurator(fn)
-                except KeyboardInterrupt:
-                    self.state.notice = "Action cancelled."
+                    if cmd == "quit":
+                        break
+                    try:
+                        if cmd == "accounts":
+                            await self.account_manager_flow(startup=False)
+                        elif cmd == "switch":
+                            await self._quick_switch_flow()
+                        elif cmd == "stop_task":
+                            await self._quick_stop_task_flow()
+                        elif cmd == "reauth":
+                            expired = self.state.expired_accounts()
+                            target_ak = None
+                            if self.state.active_account_key in {ak for ak, _, _ in expired}:
+                                target_ak = self.state.active_account_key
+                            elif expired:
+                                target_ak = expired[0][0]
+                            elif self.state.active_account_key is not None:
+                                target_ak = self.state.active_account_key
+                            if target_ak is not None:
+                                await self.reauth_account(target_ak)
+                        elif cmd == "menu":
+                            fn = await self._resolve_menu_selection(payload)
+                            if fn is not None:
+                                await self.run_configurator(fn)
+                    except KeyboardInterrupt:
+                        self.state.notice = "Action cancelled."
         finally:
             gui.set_active_session(prev_banner_sess)
             running_count = self.state.running_task_count()
             exec_pid = self.state.executor_pid
             await self.close()
-            if is_interactive_tty():
-                clear()
             print(
                 f"Exited Ikabot TUI. Background Executor (PID {exec_pid or '?'}) "
                 f"and {running_count} running task(s) remain active."

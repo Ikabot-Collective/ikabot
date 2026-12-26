@@ -126,57 +126,59 @@ class TestAutoBarbariansConfigurator(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_returns_none(self):
         from ikabot.function import autoBarbarians as mod
 
+        island = dict(ISLAND, name="BarbIsle", tradegood="1", barbarians={"level": 12, "destroyed": 0, "underAttack": 0, "city": "Barbarian Village"})
         session = MagicMock()
-        # Cancel at requirements prompt
+        session.get = AsyncMock(return_value="<html></html>")
+
+        # Cancel at Stage 1 dynamic form
         with (
             patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
+            patch.object(mod, "_load_islands", new_callable=AsyncMock, return_value=[island]),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.autoBarbarians(session, None, None, []))
+
+        # Disagree with requirements returns None
+        with (
+            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
+            patch.object(mod, "_load_islands", new_callable=AsyncMock, return_value=[island]),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={
+                "island": "4415", "city": "111", "send_notifications": True, "agree_requirements": False,
+            }),
+        ):
+            self.assertIsNone(await mod.autoBarbarians(session, None, None, []))
+
+        # Cancel at Stage 2 review & confirm
+        schem_info = {
+            "schematic_units": {"main": {"302": 90}, "float": {}, "total": {"302": 90}},
+            "main_city_units": UNITS,
+            "float_city_units": {},
+            "schematic_ships": 5,
+            "units_data": {},
+        }
+        with (
+            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
+            patch.object(mod, "_load_islands", new_callable=AsyncMock, return_value=[island]),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={
+                "island": "4415", "city": "111", "send_notifications": True, "agree_requirements": True,
+            }),
+            patch.object(mod, "getCity", return_value={"id": "111", "name": "Alpha", "islandId": "4415"}),
+            patch.object(mod, "has_units_in_city", new_callable=AsyncMock, return_value=True),
+            patch.object(mod, "get_schematic_information", new_callable=AsyncMock, return_value=(True, schem_info)),
+            patch.object(mod, "getAvailableShips", new_callable=AsyncMock, return_value=20),
             patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
         ):
             self.assertIsNone(await mod.autoBarbarians(session, None, None, []))
 
-        # Cancel at island selection
-        with (
-            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
-            patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.autoBarbarians(session, None, None, []))
-
-        # Cancel at city selection
-        with (
-            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
-            patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=ISLAND),
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.autoBarbarians(session, None, None, []))
-
-        # Cancel at notifications confirmation (None != False)
-        confirms = iter([True, True, None])
-        schem_info = {
-            "schematic_units": {"main": {"302": 90}, "float": {}, "total": {"302": 90}},
-            "main_city_units": UNITS,
-            "float_city_units": {},
-            "schematic_ships": 5,
-            "units_data": {},
-        }
-        with (
-            patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, side_effect=lambda *a, **k: next(confirms)),
-            patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=ISLAND),
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value={"id": "111", "name": "Alpha", "islandId": "4415"}),
-            patch.object(mod, "has_units_in_city", new_callable=AsyncMock, return_value=True),
-            patch.object(mod, "get_schematic_information", new_callable=AsyncMock, return_value=(True, schem_info)),
-            patch.object(mod, "getAvailableShips", new_callable=AsyncMock, return_value=20),
-        ):
-            self.assertIsNone(await mod.autoBarbarians(session, None, None, []))
-
-    async def test_valid_config_round_trip_through_prepare(self):
+    async def test_valid_config_round_trip_and_breadcrumbs_through_prepare(self):
         from ikabot.function import autoBarbarians as mod
 
+        island = dict(ISLAND, name="BarbIsle", tradegood="1", barbarians={"level": 12, "destroyed": 0, "underAttack": 0, "city": "Barbarian Village"})
         session = MagicMock()
-        # Agree=True, Proceed with unit grid=True, Notifications=False (must NOT cancel!)
-        confirms = iter([True, True, False])
+        session.get = AsyncMock(return_value="<html></html>")
         schem_info = {
             "schematic_units": {"main": {"302": 90}, "float": {}, "total": {"302": 90}},
             "main_city_units": UNITS,
@@ -184,18 +186,32 @@ class TestAutoBarbariansConfigurator(unittest.IsolatedAsyncioTestCase):
             "schematic_ships": 5,
             "units_data": {},
         }
+        captured_stage1 = {}
+
+        async def _capture_stage1(title, fields, **kwargs):
+            captured_stage1["fields"] = list(fields)
+            captured_stage1["kwargs"] = kwargs
+            return {
+                "island": "4415",
+                "city": "111",
+                "send_notifications": False,
+                "agree_requirements": True,
+            }
+
         with (
             patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, side_effect=lambda *a, **k: next(confirms)),
+            patch.object(mod, "_load_islands", new_callable=AsyncMock, return_value=[island]),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=_capture_stage1),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True) as mock_confirm,
             patch.object(mod, "tui_message", new_callable=AsyncMock),
-            patch.object(mod, "choose_island", new_callable=AsyncMock, return_value=ISLAND),
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value={"id": "111", "name": "Alpha", "islandId": "4415"}),
-            patch.object(mod, "has_units_in_city", new_callable=AsyncMock, return_value=True),
+            patch.object(mod, "getCity", return_value={"id": "111", "name": "Alpha", "islandId": "4415"}),
+            patch.object(mod, "has_units_in_city", new_callable=AsyncMock, return_value=False),
             patch.object(mod, "get_schematic_information", new_callable=AsyncMock, return_value=(True, schem_info)),
             patch.object(mod, "getAvailableShips", new_callable=AsyncMock, return_value=20),
             patch.object(mod, "get_units", new_callable=AsyncMock, return_value=UNITS),
             patch.object(mod, "getCityById", new_callable=AsyncMock, return_value={"id": "111", "islandId": "4415"}),
-            patch.object(mod, "get_island", new_callable=AsyncMock, return_value=ISLAND),
+            patch.object(mod, "get_island", new_callable=AsyncMock, return_value=island),
             patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
         ):
             cfg = await mod.autoBarbarians(session, None, None, [])
@@ -210,6 +226,22 @@ class TestAutoBarbariansConfigurator(unittest.IsolatedAsyncioTestCase):
                 "schematic": "default",
                 "send_notifications": False,
             })
+
+            # Verify Stage 1 dynamic form fields, live info_fn & Stage 2 persistent breadcrumb + missing rams warning
+            by_key = {f.key: f for f in captured_stage1["fields"]}
+            self.assertEqual(
+                list(by_key.keys()),
+                ["island", "city", "send_notifications", "agree_requirements"],
+            )
+            self.assertIsNotNone(by_key["agree_requirements"].validator(False))
+            self.assertIsNone(by_key["agree_requirements"].validator(True))
+            self.assertIn("BarbIsle", captured_stage1["kwargs"]["info_fn"]({"island": "4415", "city": "111"}))
+            confirm_info = mock_confirm.await_args.kwargs["info"]
+            self.assertIn("Island: [50:60] BarbIsle", confirm_info)
+            self.assertIn("Origin: Alpha", confirm_info)
+            self.assertIn("Barbarians: Lv.12", confirm_info)
+            self.assertIn("Notifications: Off", confirm_info)
+            self.assertIn("Missing Battering Rams", mock_confirm.await_args.args[1])
 
 
 if __name__ == "__main__":

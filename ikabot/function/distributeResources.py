@@ -7,13 +7,13 @@ from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.pedirInfo import getIdsOfCities, ignoreCities
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.planRoutes import executeRoutes
 from ikabot.helpers.process import set_child_mode
 from ikabot.helpers.resources import *
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, requireOwnCity
-from ikabot.helpers.tui import tui_confirm, tui_message, tui_select
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
 from ikabot.helpers.varios import addThousandSeparator, getDateTime
 from ikabot.function.sendResources import RESOURCE_KEYS
 
@@ -161,51 +161,108 @@ async def distributeResources(session, event, stdin_fd, predetermined_input):
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
     try:
-        useFreighters = await tui_select(
-            "Distribute Resources — Ship Type",
-            [
-                (False, "Trade ships (default)"),
-                (True, "Freighters"),
-            ],
-            subtitle="What type of ships do you want to use?",
-        )
-        if useFreighters is None:
-            return None
-
-        resource = await tui_select(
-            "Distribute Resources — Resource",
-            [(i, name) for i, name in enumerate(materials_names)],
-            subtitle="What resource do you want to distribute?",
-        )
-        if resource is None:
-            return None
-
-        if resource == 0:
-            mode = "even"
-        else:
-            mode = await tui_select(
-                "Distribute Resources — Mode",
-                [
-                    ("producers", "From producing cities to non-producing cities"),
-                    ("even", "Evenly among all participating cities"),
-                ],
-                subtitle="How do you want to distribute {}?".format(
-                    materials_names[resource]
-                ),
+        own_ids, own_cities = await getIdsOfCities(session)
+        if len(own_ids) < 2:
+            await tui_message(
+                "Distribute Resources",
+                "You need at least two cities to distribute resources.",
+                level="warning",
             )
-            if mode is None:
-                return None
-
-        distribution_msg = "Toggle cities to EXCLUDE from distribution (unchecked cities participate):"
-        ignored_result = await ignoreCities(
-            session,
-            msg=distribution_msg,
-            title="Distribute Resources — Excluded Cities",
-            allow_none=True,
-        )
-        if ignored_result is None:
             return None
-        cities_ids, _cities = ignored_result
+
+        city_opts = format_city_choices(own_ids, own_cities)
+
+        def _validate_ignored(ignored_vals):
+            ignored_set = {str(cid) for cid in (ignored_vals or [])}
+            remaining = [cid for cid in own_ids if str(cid) not in ignored_set]
+            if len(remaining) < 2:
+                return "At least 2 cities must participate."
+            return None
+
+        def _form_info(vals):
+            res_idx = vals.get("resource")
+            res_name = (
+                materials_names[res_idx]
+                if isinstance(res_idx, int) and 0 <= res_idx < len(materials_names)
+                else ""
+            )
+            eff_mode = "even" if res_idx == 0 else vals.get("mode", "even")
+            ignored_set = {str(cid) for cid in (vals.get("ignored_cities") or [])}
+            participating = sum(1 for cid in own_ids if str(cid) not in ignored_set)
+            ship_lbl = "Freighters" if vals.get("ship_type") else "Trade ships"
+            return "Ships: {} | Resource: {} ({}) | Participating: {}/{} cities".format(
+                ship_lbl,
+                res_name,
+                "evenly" if eff_mode == "even" else "from producers",
+                participating,
+                len(own_ids),
+            )
+
+        form_vals = await tui_form(
+            "Distribute Resources",
+            [
+                Field(
+                    key="ship_type",
+                    label="Ship type",
+                    kind="select",
+                    default=False,
+                    required=True,
+                    choices=[
+                        (False, "Trade ships (default)"),
+                        (True, "Freighters"),
+                    ],
+                ),
+                Field(
+                    key="resource",
+                    label="Resource",
+                    kind="select",
+                    default=0,
+                    required=True,
+                    choices=[(i, name) for i, name in enumerate(materials_names)],
+                ),
+                Field(
+                    key="mode",
+                    label="Distribution mode",
+                    kind="select",
+                    default="even",
+                    required=True,
+                    indent=2,
+                    choices=[
+                        ("even", "Evenly among all participating cities"),
+                        ("producers", "From producing cities to non-producing cities"),
+                    ],
+                    visible_when=lambda v: v.get("resource") != 0,
+                ),
+                Field(
+                    key="ignored_cities",
+                    label="Excluded cities",
+                    kind="multi_select",
+                    default=[],
+                    choices=city_opts,
+                    help_text="Toggle cities to EXCLUDE from distribution (unchecked cities participate)",
+                    validator=_validate_ignored,
+                ),
+            ],
+            subtitle="Configure ship type, resource, mode, and participating cities",
+            info_fn=_form_info,
+            submit_label="Preview Shipments",
+        )
+        if form_vals is None:
+            return None
+
+        useFreighters = bool(form_vals["ship_type"])
+        resource = int(form_vals["resource"])
+        mode = "even" if resource == 0 else str(form_vals["mode"])
+        ignored_set = {str(cid) for cid in (form_vals.get("ignored_cities") or [])}
+        cities_ids = [cid for cid in own_ids if str(cid) not in ignored_set]
+
+        if len(cities_ids) < 2:
+            await tui_message(
+                "Distribute Resources",
+                "At least two participating cities are required to distribute resources.",
+                level="warning",
+            )
+            return None
 
         try:
             routes = await plan_routes(session, resource, mode, cities_ids)
@@ -217,9 +274,20 @@ async def distributeResources(session, event, stdin_fd, predetermined_input):
             )
             return None
 
+        mode_label = (
+            "Evenly among all participating cities"
+            if mode == "even"
+            else "From producing cities to non-producing cities"
+        )
+        excluded_note = (
+            " ({} excluded)".format(len(own_ids) - len(cities_ids))
+            if len(cities_ids) < len(own_ids)
+            else ""
+        )
         summary_lines = [
             "Ship type: {}".format("Freighters" if useFreighters else "Trade ships"),
-            "Resource:  {} ({})".format(materials_names[resource], mode),
+            "Resource:  {} ({})".format(materials_names[resource], mode_label),
+            "Cities:    {} participating{}".format(len(cities_ids), excluded_note),
             "",
             "Planned shipments:",
         ]

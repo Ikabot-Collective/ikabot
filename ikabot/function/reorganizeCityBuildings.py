@@ -8,8 +8,8 @@ from collections import defaultdict
 from ikabot.config import *
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.pedirInfo import chooseCity, ignoreCities
-from ikabot.helpers.tui import tui_confirm, tui_message, tui_select
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
 
 
 # palace and palaceColony occupy the same logical role — treat as equivalent
@@ -89,6 +89,23 @@ def _slot_label(slot):
     return f"Pos {slot['position']:>2} | {slot['name']} (lv {slot.get('level', 0)})"
 
 
+def _city_display(city, meta=None):
+    name = (
+        city.get("cityName")
+        or city.get("name")
+        or (meta or {}).get("name")
+        or str(city.get("id", ""))
+    )
+    coords = ""
+    if meta and meta.get("coords"):
+        coords = str(meta["coords"]).strip()
+    elif city.get("x") not in (None, "") and city.get("y") not in (None, ""):
+        coords = f"[{city['x']}:{city['y']}]"
+    elif city.get("islandXCoord") not in (None, "") and city.get("islandYCoord") not in (None, ""):
+        coords = f"[{city['islandXCoord']}:{city['islandYCoord']}]"
+    return f"{name} {coords}" if coords else name
+
+
 async def _apply_moves(session, city_id, moves):
     # Open the reorganization dialog (mimics clicking the button in-game)
     dialog_params = (
@@ -133,27 +150,89 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
     stdin_fd : int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    mode = await tui_select(
+    ids, cities = await getIdsOfCities(session)
+    if not ids:
+        await tui_message("Reorganize City Buildings", "No cities found.", level="warning")
+        return None
+    city_opts = format_city_choices(ids, cities)
+    default_mode = "template" if len(ids) > 1 else "swap"
+
+    def _stage1_info(values):
+        mode = values.get("mode")
+        if mode == "swap":
+            cid = str(values.get("swap_city") or "")
+            disp = _city_display(cities.get(cid, {"id": cid}), cities.get(cid))
+            return f"Mode: Swap Two Slots | City: {disp}"
+        tpl_id = str(values.get("template_city") or "")
+        disp = _city_display(cities.get(tpl_id, {"id": tpl_id}), cities.get(tpl_id))
+        targets = [str(c) for c in (values.get("target_cities") or []) if str(c) != tpl_id]
+        if len(ids) < 2:
+            return f"Mode: Copy Template Layout | Template: {disp} (need >= 2 cities)"
+        return f"Mode: Copy Template Layout | Template: {disp} | Targets: {len(targets)} city/cities"
+
+    stage1 = await tui_form(
         "Reorganize City Buildings",
         [
-            ("template", "Copy layout from a template city to target cities"),
-            ("swap", "Swap two building slots in a single city"),
+            Field(
+                "mode",
+                "Mode",
+                kind="select",
+                default=default_mode,
+                choices=[
+                    ("template", "Copy layout from a template city to target cities"),
+                    ("swap", "Swap two building slots in a single city"),
+                ],
+            ),
+            Field(
+                "swap_city",
+                "City",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                indent=2,
+                section="Swap Two Slots",
+                visible_when=lambda v: v.get("mode") == "swap",
+            ),
+            Field(
+                "template_city",
+                "Template city",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                indent=2,
+                section="Copy Template Layout",
+                visible_when=lambda v: v.get("mode") == "template",
+            ),
+            Field(
+                "target_cities",
+                "Target cities",
+                kind="multi_select",
+                default=[str(cid) for cid in ids],
+                choices_fn=lambda v: [
+                    (cid, lbl)
+                    for cid, lbl in city_opts
+                    if str(cid) != str(v.get("template_city"))
+                ],
+                require_one=True,
+                indent=2,
+                visible_when=lambda v: v.get("mode") == "template",
+                help_text="Toggle target cities with [Space] (template city excluded automatically)",
+            ),
         ],
-        subtitle="Select reorganization mode",
-        allow_cancel=True,
-        cancel_label="Back",
+        subtitle="Choose reorganization mode and target city/cities",
+        info_fn=_stage1_info,
+        submit_label="Continue",
     )
-    if mode is None:
+    if stage1 is None:
         return None
 
+    mode = stage1["mode"]
+
     if mode == "swap":
-        city = await chooseCity(
-            session,
-            title="Reorganize Buildings — Select City",
-            allow_none=True,
-        )
-        if city is None:
-            return None
+        swap_cid = str(stage1["swap_city"])
+        html = await session.get(city_url + swap_cid)
+        city = getCity(html)
+        city_disp = _city_display(city, cities.get(swap_cid))
 
         source_choices = [
             (slot["position"], _slot_label(slot))
@@ -163,43 +242,69 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
         if not source_choices:
             await tui_message(
                 "Reorganize City Buildings",
-                f"No buildings found in {city['cityName']}.",
+                f"No buildings found in {city_disp}.",
                 level="warning",
             )
             return None
 
-        from_pos = await tui_select(
-            f"Reorganize {city['cityName']} — Source Building",
-            source_choices,
-            subtitle="Select the building slot to move",
-            allow_cancel=True,
-            cancel_label="Cancel",
+        slot_by_pos = {slot["position"]: slot for slot in city["position"]}
+        breadcrumb = f"Mode: Swap Two Slots | City: {city_disp}"
+
+        def _swap_info(values):
+            f_slot = slot_by_pos.get(values.get("from_pos"))
+            t_slot = slot_by_pos.get(values.get("to_pos"))
+            lines = [breadcrumb]
+            if f_slot is not None and t_slot is not None:
+                lines.append(f"  From: {_slot_label(f_slot)}")
+                lines.append(f"  To:   {_slot_label(t_slot)}")
+            return "\n".join(lines)
+
+        swap_form = await tui_form(
+            f"Reorganize {city['cityName']} — Swap Slots",
+            [
+                Field(
+                    "from_pos",
+                    "Source building",
+                    kind="select",
+                    default=source_choices[0][0],
+                    choices=source_choices,
+                    help_text="Building slot to move",
+                ),
+                Field(
+                    "to_pos",
+                    "Target slot",
+                    kind="select",
+                    choices_fn=lambda v: [
+                        (slot["position"], _slot_label(slot))
+                        for slot in city["position"]
+                        if slot["position"] != v.get("from_pos")
+                    ],
+                    help_text="Destination slot to swap with",
+                ),
+            ],
+            subtitle="Select the source building and target slot to swap",
+            info_fn=_swap_info,
+            submit_label="Continue",
         )
-        if from_pos is None:
+        if swap_form is None:
             return None
 
-        from_slot = next(s for s in city["position"] if s["position"] == from_pos)
-        target_choices = [
-            (slot["position"], _slot_label(slot))
-            for slot in city["position"]
-            if slot["position"] != from_pos
-        ]
-        to_pos = await tui_select(
-            f"Reorganize {city['cityName']} — Target Slot",
-            target_choices,
-            subtitle=f"Moving: {_slot_label(from_slot)}",
-            allow_cancel=True,
-            cancel_label="Cancel",
-        )
-        if to_pos is None:
+        from_pos = swap_form["from_pos"]
+        to_pos = swap_form["to_pos"]
+        if from_pos is None or to_pos is None or from_pos == to_pos:
             return None
 
-        to_slot = next(s for s in city["position"] if s["position"] == to_pos)
+        from_slot = slot_by_pos[from_pos]
+        to_slot = slot_by_pos[to_pos]
         confirmed = await tui_confirm(
             "Confirm Building Swap",
             f"Swap these two slots in {city['cityName']}?",
             default=True,
-            info=f"  From: {_slot_label(from_slot)}\n  To:   {_slot_label(to_slot)}",
+            info=(
+                f"{breadcrumb}\n"
+                f"  From: {_slot_label(from_slot)}\n"
+                f"  To:   {_slot_label(to_slot)}"
+            ),
         )
         if not confirmed:
             return None
@@ -207,31 +312,14 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
         await _apply_moves(session, city["id"], [(from_pos, to_pos)])
         await tui_message(
             "Reorganization Complete",
-            f"{city['cityName']}: swapped position {from_pos} with position {to_pos}.",
+            f"{city_disp}: swapped position {from_pos} with position {to_pos}.",
             level="success",
         )
         return None
 
-    template_city = await chooseCity(
-        session,
-        title="Reorganize Buildings — Select Template City",
-        allow_none=True,
-    )
-    if template_city is None:
-        return None
-
-    selected_res = await ignoreCities(
-        session,
-        msg="Toggle cities to IGNORE; remaining cities will be reorganized to match the template.",
-        title="Reorganize Buildings — Select Target Cities",
-        allow_none=True,
-    )
-    if selected_res is None:
-        return None
-    target_city_ids, _ = selected_res
-
+    template_cid = str(stage1["template_city"])
     target_ids = [
-        cid for cid in target_city_ids if str(cid) != str(template_city['id'])
+        str(cid) for cid in (stage1.get("target_cities") or []) if str(cid) != template_cid
     ]
     if not target_ids:
         await tui_message(
@@ -240,6 +328,10 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
             level="warning",
         )
         return None
+
+    template_html = await session.get(city_url + template_cid)
+    template_city = getCity(template_html)
+    template_disp = _city_display(template_city, cities.get(template_cid))
 
     plan = []
     plan_lines = []
@@ -259,20 +351,24 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
             )
 
     actionable = [(cid, tc, m) for cid, tc, m in plan if m]
-    plan_text = f"Template: {template_city['cityName']}\n\n" + "\n".join(plan_lines)
+    breadcrumb = (
+        f"Mode: Copy Template Layout | Template: {template_disp} | "
+        f"Targets: {len(target_ids)} city/cities"
+    )
+    plan_body = "\n".join(plan_lines)
     if not actionable:
         await tui_message(
             "Reorganize City Buildings",
-            plan_text + "\n\nNo changes needed.",
+            f"{breadcrumb}\n\n{plan_body}\n\nNo changes needed.",
             level="info",
         )
         return None
 
     confirmed = await tui_confirm(
         "Confirm Reorganization Plan",
-        f"Apply building moves to {len(actionable)} city/cities?",
+        f"Apply building moves to {len(actionable)} city/cities?\n\n{plan_body}",
         default=True,
-        info=plan_text,
+        info=breadcrumb,
     )
     if not confirmed:
         return None
@@ -289,7 +385,7 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
 
     await tui_message(
         "Reorganization Complete",
-        "\n".join(result_lines),
+        f"{breadcrumb}\n\n" + "\n".join(result_lines),
         level="success",
     )
     return None

@@ -128,122 +128,133 @@ async def dumpWorld(session, event, stdin_fd, predetermined_input):
         await view_dump(session)
         return None
 
-    proceed = await tui_confirm(
-        "Dump World — Privacy & Duration Warning",
-        f"{bcolors.WARNING}BEWARE: THE RESULTING DUMP CONTAINS ACCOUNT IDENTIFYING INFORMATION{bcolors.ENDC}\n\n"
-        "A full world dump can take a couple of hours to complete.\n"
-        "Are you sure you want to initiate a data dump now?",
-        default=False,
-        yes_label="Continue",
-        no_label="Cancel",
+    warning_info = (
+        f"{bcolors.WARNING}BEWARE: THE RESULTING DUMP CONTAINS ACCOUNT IDENTIFYING INFORMATION{bcolors.ENDC}\n"
+        "A full world dump can take a couple of hours to complete."
     )
-    if not proceed:
-        return None
+    defaults = {
+        "delay_ms": 1500,
+        "shallow": False,
+        "partial": False,
+        "x": "",
+        "y": "",
+        "radius": 15,
+        "non_empty": False,
+    }
+    subtitle = "Configure dump speed, depth, and optional partial map filter."
 
-    basic = await tui_form(
-        "Dump World — Settings",
-        [
-            Field(
-                "waiting_ms",
-                "Request delay (ms)",
-                kind="int",
-                default=1500,
-                required=True,
-                min_val=0,
-                max_val=10000,
-                help_text="Waiting time between requests in milliseconds (0-10000, default 1500)",
-            ),
-            Field(
-                "shallow",
-                "Shallow dump only",
-                kind="bool",
-                default=False,
-                help_text="Fast map-only dump; cannot search by player or alliance",
-            ),
-        ],
-        subtitle="Configure dump speed and detail level.",
-        submit_label="Continue",
-    )
-    if basic is None:
-        return None
-
-    waiting_time = int(basic["waiting_ms"]) / 1000
-    shallow = bool(basic["shallow"])
-    coords = None
-    radius = None
-    non_empty_islands = False
-
-    if not shallow:
-        partial = await tui_confirm(
-            "Dump World — Scope",
-            "Do you want to dump only a part of the map?",
-            default=False,
-            yes_label="Partial map",
-            no_label="Whole map",
+    while True:
+        form = await tui_form(
+            "Dump World — Configure Dump",
+            [
+                Field(
+                    "delay_ms",
+                    "Request delay (ms)",
+                    kind="int",
+                    default=defaults["delay_ms"],
+                    required=True,
+                    min_val=0,
+                    max_val=10000,
+                    help_text="Waiting time between requests in milliseconds (0-10000, default 1500)",
+                ),
+                Field(
+                    "shallow",
+                    "Shallow dump only",
+                    kind="bool",
+                    default=defaults["shallow"],
+                    help_text="Fast map-only dump; cannot search by player or alliance",
+                ),
+                Field(
+                    "partial",
+                    "Partial map filter",
+                    kind="bool",
+                    default=defaults["partial"],
+                    visible_when=lambda v: not v["shallow"],
+                    help_text="Dump only a region or non-empty islands",
+                ),
+                Field(
+                    "x",
+                    "Center X (optional)",
+                    kind="int",
+                    default=defaults["x"],
+                    allow_empty=True,
+                    min_val=0,
+                    max_val=100,
+                    indent=2,
+                    visible_when=lambda v: not v["shallow"] and v["partial"],
+                    help_text="Leave blank to skip coordinate/radius filtering",
+                ),
+                Field(
+                    "y",
+                    "Center Y (optional)",
+                    kind="int",
+                    default=defaults["y"],
+                    allow_empty=True,
+                    min_val=0,
+                    max_val=100,
+                    indent=2,
+                    visible_when=lambda v: not v["shallow"] and v["partial"],
+                    help_text="Required when Center X is set",
+                ),
+                Field(
+                    "radius",
+                    "Max radius",
+                    kind="int",
+                    default=defaults["radius"],
+                    min_val=0,
+                    max_val=200,
+                    indent=2,
+                    visible_when=lambda v: not v["shallow"] and v["partial"],
+                    help_text="Max distance from center point (default 15)",
+                ),
+                Field(
+                    "non_empty",
+                    "Non-empty islands only",
+                    kind="bool",
+                    default=defaults["non_empty"],
+                    indent=2,
+                    visible_when=lambda v: not v["shallow"] and v["partial"],
+                    help_text="Only dump islands with at least 1 town",
+                ),
+            ],
+            subtitle=subtitle,
+            info=warning_info,
+            submit_label="Start Dump",
         )
-        if partial is None:
+        if form is None:
             return None
-        if partial:
-            while True:
-                scope = await tui_form(
-                    "Dump World — Partial Map Filter",
-                    [
-                        Field(
-                            "x",
-                            "Center X (optional)",
-                            kind="int",
-                            default="",
-                            allow_empty=True,
-                            min_val=0,
-                            max_val=100,
-                            help_text="Leave blank to skip coordinate/radius filtering",
-                        ),
-                        Field(
-                            "y",
-                            "Center Y (optional)",
-                            kind="int",
-                            default="",
-                            allow_empty=True,
-                            min_val=0,
-                            max_val=100,
-                            help_text="Required when Center X is set",
-                        ),
-                        Field(
-                            "radius",
-                            "Max radius",
-                            kind="int",
-                            default=15,
-                            min_val=0,
-                            max_val=200,
-                            help_text="Max distance from center point (default 15)",
-                        ),
-                        Field(
-                            "non_empty_islands",
-                            "Non-empty islands only",
-                            kind="bool",
-                            default=False,
-                            help_text="Only dump islands with at least 1 town",
-                        ),
-                    ],
-                    subtitle="Filter dumped islands by area and occupancy.",
-                    submit_label="Continue",
-                )
-                if scope is None:
-                    return None
-                if (scope["x"] is None) != (scope["y"] is None):
-                    await tui_message(
-                        "Dump World",
-                        "Please enter both Center X and Center Y, or leave both blank.",
-                        level="warning",
-                    )
-                    continue
-                if scope["x"] is not None and scope["y"] is not None:
-                    coords = (int(scope["x"]), int(scope["y"]))
-                    radius = int(scope["radius"]) if scope["radius"] is not None else 15
-                non_empty_islands = bool(scope["non_empty_islands"])
-                break
 
-    mode_str = "shallow" if shallow else ("partial" if (coords is not None or non_empty_islands) else "full")
+        defaults = {
+            "delay_ms": form["delay_ms"],
+            "shallow": bool(form["shallow"]),
+            "partial": bool(form["partial"]),
+            "x": form["x"] if form["x"] is not None else "",
+            "y": form["y"] if form["y"] is not None else "",
+            "radius": form["radius"] if form["radius"] is not None else 15,
+            "non_empty": bool(form["non_empty"]),
+        }
+
+        waiting_time = int(form["delay_ms"]) / 1000
+        shallow = bool(form["shallow"])
+        coords = None
+        radius = None
+        non_empty_islands = False
+
+        if not shallow and form["partial"]:
+            if (form["x"] is None) != (form["y"] is None):
+                subtitle = "Error: Please enter both Center X and Center Y, or leave both blank."
+                continue
+            if form["x"] is not None and form["y"] is not None:
+                coords = (int(form["x"]), int(form["y"]))
+                radius = int(form["radius"]) if form["radius"] is not None else 15
+            non_empty_islands = bool(form["non_empty"])
+        break
+
+    mode_str = (
+        "shallow"
+        if shallow
+        else ("partial" if (coords is not None or non_empty_islands) else "full")
+    )
     summary_lines = [
         f"Mode: {mode_str}",
         f"Waiting time: {waiting_time:.2f}s per request",

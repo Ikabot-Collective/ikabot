@@ -172,6 +172,7 @@ class TestSellTask(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["resource"] for p in posted], [1000, 500])
 
 
+@patch("ikabot.function.sellResources.getGold", new_callable=AsyncMock, return_value=(250000, 0))
 @patch("ikabot.function.sellResources.getOffers", new_callable=AsyncMock, return_value=[buy_offer(12, 400, city_id=1), buy_offer(10, 5000, city_id=2)])
 @patch("ikabot.function.sellResources.market_city", new_callable=AsyncMock, side_effect=lambda session, city_id: dict(MARKET))
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
@@ -189,34 +190,45 @@ class TestSellResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await sellResources(session, None, None, []))
         mock_msg.assert_awaited_once()
 
-        # Cancel on resource select
+        # Cancel on Stage 1 form
         with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
-                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await sellResources(session, None, None, []))
-
-        # Cancel on multi-select offers
-        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
-                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "sell_to_offers"]), \
-                patch("ikabot.function.sellResources.tui_multi_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await sellResources(session, None, None, []))
-
-        # Cancel on create_offer form
-        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
-                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "create_offer"]), \
                 patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await sellResources(session, None, None, []))
 
-    async def test_sell_to_offers_round_trips_through_prepare(self, *_):
-        session = MagicMock()
+        # Cancel on Stage 2 sell_to_offers form
+        stage1_sell = {"city_id": "111", "resource": 0, "mode": "sell_to_offers"}
         with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
-                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "sell_to_offers"]), \
-                patch("ikabot.function.sellResources.tui_multi_select", new_callable=AsyncMock, return_value=[0, 1]), \
-                patch("ikabot.function.sellResources.tui_input", new_callable=AsyncMock, return_value=3000), \
+                patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, side_effect=[stage1_sell, None]):
+            self.assertIsNone(await sellResources(session, None, None, []))
+
+        # Cancel on Stage 2 create_offer form
+        stage1_create = {"city_id": "111", "resource": 0, "mode": "create_offer"}
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, side_effect=[stage1_create, None]):
+            self.assertIsNone(await sellResources(session, None, None, []))
+
+    async def test_sell_to_offers_two_stage_breadcrumb_and_round_trip(self, *_):
+        session = MagicMock()
+        stage1 = {"city_id": "111", "resource": 0, "mode": "sell_to_offers"}
+        stage2 = {"selected_offers": [0, 1], "amount": 3000}
+        with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
+                patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, side_effect=[stage1, stage2]) as mock_form, \
                 patch("ikabot.function.sellResources.tui_confirm", new_callable=AsyncMock, return_value=True):
             cfg = await sellResources(session, None, None, [])
 
         self.assertIsNotNone(cfg)
         self.assertIs(cfg["session"], session)
+        self.assertEqual(mock_form.await_count, 2)
+        s1_fields = {f.key: f for f in mock_form.await_args_list[0].args[1]}
+        self.assertEqual(list(s1_fields.keys()), ["city_id", "resource", "mode"])
+        s2_call = mock_form.await_args_list[1]
+        s2_fields = {f.key: f for f in s2_call.args[1]}
+        self.assertEqual(list(s2_fields.keys()), ["selected_offers", "amount"])
+        self.assertEqual(s2_fields["selected_offers"].kind, "multi_select")
+        self.assertTrue(s2_fields["selected_offers"].require_one)
+        self.assertIn("City: Alpha | Resource: Wood | Gold: 250.000", s2_call.kwargs["info"])
+        self.assertIn("5.400", s2_call.kwargs["info_fn"](stage2))
+
         clean = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_sellResources(session, **clean)
         self.assertEqual(
@@ -231,15 +243,21 @@ class TestSellResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_create_offer_round_trips_through_prepare(self, *_):
+    async def test_create_offer_two_stage_breadcrumb_and_round_trip(self, *_):
         session = MagicMock()
+        stage1 = {"city_id": "111", "resource": 0, "mode": "create_offer"}
+        stage2 = {"amount": 2500, "price": 9}
         with patch("ikabot.function.sellResources.getCommercialCities", new_callable=AsyncMock, return_value=[dict(MARKET)]), \
-                patch("ikabot.function.sellResources.tui_select", new_callable=AsyncMock, side_effect=[0, "create_offer"]), \
-                patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, return_value={"amount": 2500, "price": 9}), \
+                patch("ikabot.function.sellResources.tui_form", new_callable=AsyncMock, side_effect=[stage1, stage2]) as mock_form, \
                 patch("ikabot.function.sellResources.tui_confirm", new_callable=AsyncMock, return_value=True):
             cfg = await sellResources(session, None, None, [])
 
         self.assertIsNotNone(cfg)
+        self.assertEqual(mock_form.await_count, 2)
+        s2_call = mock_form.await_args_list[1]
+        self.assertIn("City: Alpha | Resource: Wood | Gold: 250.000", s2_call.kwargs["info"])
+        self.assertIn("22.500 gold", s2_call.kwargs["info_fn"](stage2))
+
         clean = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_sellResources(session, **clean)
         self.assertEqual(

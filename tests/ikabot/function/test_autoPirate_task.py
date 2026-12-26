@@ -198,79 +198,11 @@ class TestAutoPirateAsyncHelpers(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAutoPirateConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_configurator_cancel_at_each_step_returns_none(self):
+    async def test_configurator_cancel_no_fortress_and_dynamic_schema(self):
         session = MagicMock()
 
-        # Cancel at general settings form
-        with patch.object(autoPirate_mod, "tui_form", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
-
-        # Cancel at mission selection
+        # No fortress at pre-fetch -> error + None (never opens form)
         with (
-            patch.object(
-                autoPirate_mod,
-                "tui_form",
-                new_callable=AsyncMock,
-                return_value={
-                    "pirateCount": 5,
-                    "pirateSchedule": False,
-                    "autoConvert": False,
-                    "maxRandomWaitingTime": 0,
-                },
-            ),
-            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
-
-        # Cancel at schedule form
-        with patch.object(
-            autoPirate_mod,
-            "tui_form",
-            new_callable=AsyncMock,
-            side_effect=[
-                {
-                    "pirateCount": 5,
-                    "pirateSchedule": True,
-                    "autoConvert": False,
-                    "maxRandomWaitingTime": 0,
-                },
-                None,
-            ],
-        ):
-            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
-
-        # Cancel at capture-point conversion input
-        with (
-            patch.object(
-                autoPirate_mod,
-                "tui_form",
-                new_callable=AsyncMock,
-                return_value={
-                    "pirateCount": 5,
-                    "pirateSchedule": False,
-                    "autoConvert": True,
-                    "maxRandomWaitingTime": 0,
-                },
-            ),
-            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=1),
-            patch.object(autoPirate_mod, "tui_input", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
-
-        # No capable pirate fortress -> error message and None
-        with (
-            patch.object(
-                autoPirate_mod,
-                "tui_form",
-                new_callable=AsyncMock,
-                return_value={
-                    "pirateCount": 5,
-                    "pirateSchedule": False,
-                    "autoConvert": False,
-                    "maxRandomWaitingTime": 0,
-                },
-            ),
-            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=9),
             patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=[]),
             patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
@@ -278,27 +210,101 @@ class TestAutoPirateConfigurator(unittest.IsolatedAsyncioTestCase):
         mock_msg.assert_awaited_once()
         self.assertEqual(mock_msg.await_args.kwargs.get("level"), "error")
 
-    async def test_configurator_unscheduled_round_trips_through_prepare(self):
-        session = MagicMock()
+        # Cancel single dynamic form -> None, and inspect dynamic schema & info banner
+        seen = {}
+
+        async def _capture(_title, fields, **kwargs):
+            seen["fields"] = {f.key: f for f in fields}
+            seen["info"] = kwargs.get("info", "")
+            return None
+
         with (
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
+            patch.object(autoPirate_mod, "tui_form", side_effect=_capture),
+        ):
+            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
+
+        self.assertIn("Alpha", seen["info"])
+        fmap = seen["fields"]
+        # Validate pirateCount accepts positive ints and 'all'/'ALL', rejects 0/bad
+        self.assertIsNone(fmap["pirateCount"].validator("25"))
+        self.assertIsNone(fmap["pirateCount"].validator("all"))
+        self.assertIsNone(fmap["pirateCount"].validator("ALL"))
+        self.assertIsNotNone(fmap["pirateCount"].validator("0"))
+        self.assertIsNotNone(fmap["pirateCount"].validator("nope"))
+        # Conditional visibility checks
+        self.assertTrue(fmap["mission"].visible_when({"use_schedule": False}))
+        self.assertFalse(fmap["mission"].visible_when({"use_schedule": True}))
+        self.assertFalse(fmap["pirateMissionDayChoice"].visible_when({"use_schedule": False}))
+        self.assertTrue(fmap["pirateMissionDayChoice"].visible_when({"use_schedule": True}))
+        self.assertFalse(fmap["convertPerMission"].visible_when({"auto_convert": False}))
+        self.assertTrue(fmap["convertPerMission"].visible_when({"auto_convert": True}))
+        self.assertFalse(fmap["maxRandomWaitingTime"].visible_when({"random_wait": False}))
+        self.assertTrue(fmap["maxRandomWaitingTime"].visible_when({"random_wait": True}))
+
+        # Fortress insufficient for mission 9 -> error message and None
+        with (
+            patch.object(
+                autoPirate_mod,
+                "getPiracyCities",
+                new_callable=AsyncMock,
+                side_effect=[FORTRESS_CITY, []],
+            ),
             patch.object(
                 autoPirate_mod,
                 "tui_form",
                 new_callable=AsyncMock,
                 return_value={
-                    "pirateCount": 25,
-                    "pirateSchedule": False,
-                    "autoConvert": True,
+                    "pirateCount": "5",
+                    "use_schedule": False,
+                    "mission": 9,
+                    "pirateMissionDayChoice": 1,
+                    "dayStart": 10,
+                    "dayEnd": 18,
+                    "pirateMissionNightChoice": 5,
+                    "nightStart": 19,
+                    "nightEnd": 9,
+                    "auto_convert": False,
+                    "convertPerMission": "all",
+                    "random_wait": False,
                     "maxRandomWaitingTime": 30,
                 },
             ),
-            patch.object(autoPirate_mod, "tui_select", new_callable=AsyncMock, return_value=2),
-            patch.object(autoPirate_mod, "tui_input", new_callable=AsyncMock, return_value="ALL"),
+            patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            self.assertIsNone(await autoPirate_mod.autoPirate(session, None, None, []))
+        mock_msg.assert_awaited_once()
+        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "error")
+
+    async def test_configurator_unscheduled_and_all_runs_round_trips_through_prepare(self):
+        session = MagicMock()
+        with (
             patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
+            patch.object(
+                autoPirate_mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "pirateCount": "25",
+                    "use_schedule": False,
+                    "mission": 2,
+                    "pirateMissionDayChoice": 1,
+                    "dayStart": 10,
+                    "dayEnd": 18,
+                    "pirateMissionNightChoice": 5,
+                    "nightStart": 19,
+                    "nightEnd": 9,
+                    "auto_convert": True,
+                    "convertPerMission": "ALL",
+                    "random_wait": True,
+                    "maxRandomWaitingTime": 30,
+                },
+            ) as mock_form,
             patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await autoPirate_mod.autoPirate(session, None, None, [])
 
+        mock_form.assert_awaited_once()
         self.assertEqual(
             cfg,
             {
@@ -335,42 +341,87 @@ class TestAutoPirateConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared["convertPerMission"], "all")
         self.assertEqual(prepared["piracyCities"], [{"id": "7665"}])
 
+        # Also verify 'all' pirateCount parses cleanly and round-trips through prepare_autoPirate
+        with (
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
+            patch.object(
+                autoPirate_mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "pirateCount": "all",
+                    "use_schedule": False,
+                    "mission": 1,
+                    "pirateMissionDayChoice": 1,
+                    "dayStart": 10,
+                    "dayEnd": 18,
+                    "pirateMissionNightChoice": 5,
+                    "nightStart": 19,
+                    "nightEnd": 9,
+                    "auto_convert": False,
+                    "convertPerMission": "all",
+                    "random_wait": False,
+                    "maxRandomWaitingTime": 30,
+                },
+            ),
+            patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock),
+        ):
+            cfg_all = await autoPirate_mod.autoPirate(session, None, None, [])
+        self.assertGreater(cfg_all["pirateCount"], 0)
+        self.assertEqual(cfg_all["maxRandomWaitingTime"], 0)
+        with (
+            patch.object(autoPirate_mod, "updateProcessList", return_value=[]),
+            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
+        ):
+            prepared_all = await prepare_autoPirate(
+                session, **{k: v for k, v in cfg_all.items() if k != "session"}
+            )
+        self.assertEqual(prepared_all["pirateCount"], cfg_all["pirateCount"])
+
     async def test_configurator_scheduled_round_trips_through_prepare(self):
         session = MagicMock()
         with (
             patch.object(
                 autoPirate_mod,
+                "getPiracyCities",
+                new_callable=AsyncMock,
+                return_value=FORTRESS_CITY,
+            ) as mock_cities,
+            patch.object(
+                autoPirate_mod,
                 "tui_form",
                 new_callable=AsyncMock,
-                side_effect=[
-                    {
-                        "pirateCount": 12,
-                        "pirateSchedule": True,
-                        "autoConvert": False,
-                        "maxRandomWaitingTime": 5,
-                    },
-                    {
-                        "pirateMissionDayChoice": 1,
-                        "dayStart": 10,
-                        "dayEnd": 18,
-                        "pirateMissionNightChoice": 5,
-                        "nightStart": 19,
-                        "nightEnd": 9,
-                    },
-                ],
-            ),
-            patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY) as mock_cities,
+                return_value={
+                    "pirateCount": "12",
+                    "use_schedule": True,
+                    "mission": 1,
+                    "pirateMissionDayChoice": 1,
+                    "dayStart": 10,
+                    "dayEnd": 18,
+                    "pirateMissionNightChoice": 5,
+                    "nightStart": 19,
+                    "nightEnd": 9,
+                    "auto_convert": False,
+                    "convertPerMission": "all",
+                    "random_wait": True,
+                    "maxRandomWaitingTime": 5,
+                },
+            ) as mock_form,
             patch.object(autoPirate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await autoPirate_mod.autoPirate(session, None, None, [])
 
-        mock_cities.assert_awaited_once_with(session, 5)
+        mock_form.assert_awaited_once()
+        # Pre-fetches mission 1 then checks hardest mission 5
+        self.assertEqual(mock_cities.await_args_list[0].args, (session, 1))
+        self.assertEqual(mock_cities.await_args_list[1].args, (session, 5))
         mock_msg.assert_awaited_once()
         self.assertEqual(cfg["pirateSchedule"], True)
         self.assertEqual(cfg["pirateMissionDayChoice"], 1)
         self.assertEqual(cfg["pirateMissionNightChoice"], 5)
         self.assertEqual(cfg["autoConvert"], "n")
         self.assertEqual(cfg["convertPerMission"], 0)
+        self.assertEqual(cfg["maxRandomWaitingTime"], 5)
 
         with (
             patch.object(autoPirate_mod, "updateProcessList", return_value=[]),

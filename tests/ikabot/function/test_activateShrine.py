@@ -54,42 +54,46 @@ class TestActivateShrineTask(unittest.IsolatedAsyncioTestCase):
 
 
 class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_cancel_at_each_step_returns_none(self):
+    async def test_cancel_at_dynamic_form_returns_none(self):
         from ikabot.function import activateShrine as mod
 
         session = MagicMock()
-        with patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await mod.activateShrine(session, None, None, []))
-
-        with (
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[1, 2]),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.activateShrine(session, None, None, []))
-
-        with (
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[1]),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=1),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
-        ):
+        with patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await mod.activateShrine(session, None, None, []))
 
     @patch("ikabot.function.activateShrine.findShrine", new_callable=AsyncMock, return_value=("111", 7))
-    async def test_valid_configs_round_trip_through_prepare(self, _mock_shrine):
+    async def test_valid_configs_and_dynamic_form_round_trip_through_prepare(self, _mock_shrine):
         from ikabot.function import activateShrine as mod
 
         session = MagicMock()
+        captured = {}
 
-        # Mode 2 (every 70h): times=0, no tui_input call
+        async def fake_form(title, fields, **kwargs):
+            captured["fields"] = {f.key: f for f in fields}
+            captured["kwargs"] = kwargs
+            return {"gods": [2, 4], "mode": 2, "times": 1}
+
+        # Mode 2 (every 70h): single tui_form call, times hidden and forced to 0
         with (
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[2, 4]),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=2),
-            patch.object(mod, "tui_input", new_callable=AsyncMock) as mock_input,
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=fake_form) as mock_form,
             patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await mod.activateShrine(session, None, None, [])
-        mock_input.assert_not_awaited()
+        mock_form.assert_awaited_once()
         mock_msg.assert_awaited_once()
+
+        fields = captured["fields"]
+        self.assertEqual(fields["gods"].kind, "multi_select")
+        self.assertTrue(fields["gods"].require_one)
+        self.assertEqual(len(fields["gods"].choices), 6)
+        self.assertEqual(fields["times"].indent, 2)
+        self.assertEqual((fields["times"].min_val, fields["times"].max_val), (1, 10))
+        self.assertTrue(fields["times"].visible_when({"mode": 1}))
+        self.assertFalse(fields["times"].visible_when({"mode": 2}))
+        self.assertTrue(fields["times"].visible_when({"mode": 3}))
+        info_fn = captured["kwargs"]["info_fn"]
+        self.assertIn("200 favor", info_fn({"gods": [2, 4], "mode": 2, "times": 1}))
+
         clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
         self.assertEqual(
             clean_cfg,
@@ -107,11 +111,14 @@ class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared["times"], 0)
         self.assertEqual(prepared["selected_gods"], "Dionysus, Plutus")
 
-        # Mode 3 (both): asks times via tui_input
+        # Mode 3 (both): preserves times from single form
         with (
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[1, 6]),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=3),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=5),
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={"gods": [1, 6], "mode": 3, "times": 5},
+            ),
             patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             cfg3 = await mod.activateShrine(session, None, None, [])
@@ -124,6 +131,37 @@ class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
                 "mode": 3,
                 "times": 5,
                 "selected_gods": "Pan, Hephaestus",
+                "wait_time": WAIT_TIME,
+            },
+        )
+
+    async def test_interactive_tty_dynamic_form_hides_times_in_mode_two(self):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from ikabot.function import activateShrine as mod
+        from ikabot.helpers.tui import tui_form as real_tui_form
+
+        session = MagicMock()
+        with create_pipe_input() as pipe:
+            # Select Pan (Space), Tab -> mode, Space -> mode 2 (hides times), Ctrl+S -> submit!
+            pipe.send_text(" \t \x13")
+
+            async def tty_form(*args, **kwargs):
+                return await real_tui_form(*args, input=pipe, output=DummyOutput(), **kwargs)
+
+            with (
+                patch.object(mod, "tui_form", side_effect=tty_form),
+                patch.object(mod, "tui_message", new_callable=AsyncMock),
+            ):
+                cfg = await mod.activateShrine(session, None, None, [])
+
+        self.assertEqual(
+            {k: v for k, v in cfg.items() if k != "session"},
+            {
+                "godids": (1,),
+                "mode": 2,
+                "times": 0,
+                "selected_gods": "Pan",
                 "wait_time": WAIT_TIME,
             },
         )

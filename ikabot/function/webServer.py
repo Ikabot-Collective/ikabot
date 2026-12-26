@@ -27,7 +27,7 @@ from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import *
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.process import run, updateProcessList
-from ikabot.helpers.tui import tui_confirm, tui_input, tui_message
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
 from ikabot.web.session import SyncSessionBridge
 
 
@@ -149,39 +149,13 @@ def is_port_in_use(port: int) -> bool:
         return True
 
 
-_PORT_CANCELLED = object()
-
-
-async def ask_for_port():
-    """Asks the user for the web server port until a free one is given.
-
-    Returns
-    -------
-    port : str or None or _PORT_CANCELLED
-        ``None`` when the answer is empty or 0, ``_PORT_CANCELLED`` when cancelled.
-    """
-    def _validate_port(val):
-        if val == "" or val == 0:
-            return None
-        if is_port_in_use(int(val)):
-            return f"Port {val} is already in use, try another port."
+def _validate_port_value(val):
+    if val is None or val == "" or val == 0:
         return None
-
-    port = await tui_input(
-        "Ikabot Web Server",
-        "Port number",
-        info="Enter a port number (1 - 65535), or leave empty / 0 for an automatic port.",
-        digit=True,
-        min_val=0,
-        max_val=65535,
-        allow_empty=True,
-        validator=_validate_port,
-    )
-    if port is None:
-        return _PORT_CANCELLED
-    if port == "" or port == 0:
-        return None
-    return str(int(port))
+    port_int = int(val)
+    if is_port_in_use(port_int):
+        return f"Port {port_int} is already in use, try another port."
+    return None
 
 
 def get_env_port():
@@ -590,50 +564,82 @@ async def webServer(session, event, stdin_fd, predetermined_input, port=None):
             )
             return None
 
-    # IKABOT_WEB_PORT=ask prompts for the port, a number fixes it, unset derives it from the account
-    port_setting = config.IKABOT_WEB_PORT.lower()
-    if port is None and port_setting == "ask":
-        port = await ask_for_port()
-        if port is _PORT_CANCELLED:
-            return None
-    elif port is None and port_setting:
-        port = get_env_port()
-    elif port is None and getattr(config, "enable_CustomPort", False) is True:
-        port = await ask_for_port()
-        if port is _PORT_CANCELLED:
-            return None
-    if port is None:
-        port = derived_port(session)
+    # Determine default port (explicit arg > IKABOT_WEB_PORT env > account-derived port)
+    port_setting = (config.IKABOT_WEB_PORT or "").strip()
+    if port is not None:
+        default_port = str(int(port))
+        port_source = "provided"
+    elif port_setting and port_setting.lower() != "ask":
+        env_port = get_env_port()
+        if env_port:
+            default_port = env_port
+            port_source = f"IKABOT_WEB_PORT={port_setting}"
+        else:
+            default_port = derived_port(session)
+            port_source = "derived from account (IKABOT_WEB_PORT unavailable)"
+    else:
+        default_port = derived_port(session)
+        port_source = "derived from account"
 
     # try to get local network ip if possible
     local_network_ip = get_local_network_ip()
-    lan_part = (
-        f" and {bcolors.BLUE}http://{local_network_ip}:{port}{bcolors.ENDC}"
-        if local_network_ip
-        else ""
-    )
-    info_body = (
-        f"Ikabot web server will run on {bcolors.BLUE}http://127.0.0.1:{port}{bcolors.ENDC}{lan_part}\n\n"
-        "You can use this link in your browser to play Ikariam without logging ikabot out.\n\n"
-        "To access from another network, run one of these in a separate terminal:\n"
-        f"  {bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} serveo.net{bcolors.ENDC}\n"
-        f"  {bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} nokey@localhost.run{bcolors.ENDC}\n\n"
-        f"{bcolors.WARNING}[WARNING]{bcolors.ENDC} Make sure you don't share this link with anyone you don't trust!"
-    )
 
-    confirmed = await tui_confirm(
+    def _info_fn(vals):
+        raw_p = vals.get("port")
+        eff_port = default_port if (raw_p in (None, "", 0)) else str(raw_p)
+        lan_part = (
+            f" and {bcolors.BLUE}http://{local_network_ip}:{eff_port}{bcolors.ENDC}"
+            if local_network_ip
+            else ""
+        )
+        return (
+            f"Default port: {default_port} ({port_source})\n"
+            f"Server URL: {bcolors.BLUE}http://127.0.0.1:{eff_port}{bcolors.ENDC}{lan_part}\n"
+            f"Remote SSH: {bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{eff_port} serveo.net{bcolors.ENDC}\n"
+            f"{bcolors.WARNING}[WARNING]{bcolors.ENDC} Make sure you don't share this link with anyone you don't trust!"
+        )
+
+    fields = [
+        Field(
+            "port",
+            "Port number",
+            kind="int",
+            default=int(default_port),
+            min_val=0,
+            max_val=65535,
+            allow_empty=True,
+            validator=_validate_port_value,
+            help_text=f"1 - 65535, or blank / 0 to use {default_port} ({port_source})",
+        ),
+        Field(
+            "confirm_start",
+            "Start Web Server now",
+            kind="bool",
+            default=True,
+            help_text="Play Ikariam in browser without logging ikabot out",
+        ),
+    ]
+
+    form_data = await tui_form(
         "Ikabot Web Server",
-        info_body,
-        default=True,
-        yes_label="Start Web Server",
-        no_label="Cancel",
+        fields,
+        subtitle="Configure listening port and start the Ikabot web server",
+        info_fn=_info_fn,
+        submit_label="Start Web Server",
     )
-    if not confirmed:
+    if form_data is None or not form_data.get("confirm_start", True):
         return None
+
+    chosen_raw = form_data.get("port")
+    chosen_port = (
+        default_port
+        if chosen_raw in (None, "", 0)
+        else str(int(chosen_raw))
+    )
 
     return {
         "session": session,
-        "port": str(port),
+        "port": chosen_port,
         "local_network_ip": local_network_ip,
     }
 

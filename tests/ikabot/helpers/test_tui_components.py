@@ -1116,3 +1116,935 @@ def test_botcomm_discord_and_telegram_tty_and_non_tty(monkeypatch):
             assert stored["discord"]["webhookUrl"] == "https://discord.example/non-tty"
 
     asyncio.run(_run())
+
+
+def test_selection_highlight_style_soft_grey_everywhere():
+    """Selection and focused toggle styles must use a softer greyish highlight
+    instead of bright 'reverse bold' across the entire TUI."""
+    assert TUI_STYLE["selected"] == "bg:#a8a8a8 fg:#111111"
+    assert TUI_STYLE["toggle.focused"] == TUI_STYLE["selected"]
+    assert "reverse" not in TUI_STYLE["selected"]
+    assert "reverse" not in TUI_STYLE["toggle.focused"]
+
+
+def test_tui_screen_session_keeps_single_alternate_screen_across_screens():
+    """Consecutive full-screen components inside tui_screen_session() must enter
+    alternate screen once, never quit it between screens or loading renders, and
+    quit it once when leaving the session."""
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from ikabot.helpers.tui import get_tui_output, render_tui_loading, tui_screen_session
+
+    calls = []
+
+    class _SpyOutput(DummyOutput):
+        def enter_alternate_screen(self):
+            calls.append("enter_alt")
+
+        def quit_alternate_screen(self):
+            calls.append("quit_alt")
+
+        def write(self, data):
+            calls.append(("write", data))
+
+        def write_raw(self, data):
+            calls.append(("write_raw", data))
+
+    spy = _SpyOutput()
+
+    async def _run():
+        assert get_tui_output() is None
+        with tui_screen_session(output=spy) as active:
+            assert active is not None
+            assert get_tui_output() is active
+            assert calls.count("enter_alt") == 1
+            assert calls.count("quit_alt") == 0
+
+            with create_pipe_input() as pi:
+                pi.send_text("\r")
+                picked = await tui_select("First", [("a", "Alpha")], input=pi)
+                assert picked == "a"
+
+            render_tui_loading("autoPirate", "Starting autoPirate...")
+            assert calls.count("enter_alt") == 1
+            assert calls.count("quit_alt") == 0
+
+            with create_pipe_input() as pi:
+                pi.send_text("\r")
+                await tui_message("Auto Pirate", "YARR!", level="success", input=pi)
+
+            assert calls.count("enter_alt") == 1
+            assert calls.count("quit_alt") == 0
+
+        assert get_tui_output() is None
+        assert calls.count("enter_alt") == 1
+        assert calls.count("quit_alt") == 1
+
+    asyncio.run(_run())
+
+
+def test_tui_screen_session_and_loading_are_lazy_on_non_tty():
+    """Calling tui_screen_session() + render_tui_loading() on non-TTY must be a
+    no-op and must never import prompt_toolkit."""
+    code = (
+        "import sys; "
+        "from ikabot.helpers.tui import tui_screen_session, render_tui_loading; "
+        "exec('with tui_screen_session() as out:\\n assert out is None\\n render_tui_loading(\"T\", \"M\")'); "
+        "assert 'prompt_toolkit' not in sys.modules, [k for k in sys.modules if 'prompt_toolkit' in k]"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+
+
+# ---------------------------------------------------------------------------
+# 10. Upgraded Dynamic tui_form (visible_when, multi_select, choices_fn,
+#     indent, section, info_fn, scrolling) & pedirInfo.format_city_choices
+# ---------------------------------------------------------------------------
+
+class _Vt100ScreenCapture:
+    """Captures exact 2D rendered frames (text + cell styles) on a real Vt100_Output."""
+
+    def __init__(self, rows: int = 24, columns: int = 80):
+        from prompt_toolkit.data_structures import Size
+        from prompt_toolkit.output.vt100 import Vt100_Output
+
+        self.rows = rows
+        self.columns = columns
+        self.raw_buf = io.StringIO()
+        self.output = Vt100_Output(
+            self.raw_buf, get_size=lambda: Size(rows=rows, columns=columns)
+        )
+        self.last_screen = None
+
+    def attach(self):
+        import prompt_toolkit.application as pt_app_mod
+
+        real_app = pt_app_mod.Application
+        cap = self
+
+        def _spy(*args, **kwargs):
+            app = real_app(*args, **kwargs)
+
+            def _on_render(a):
+                cap.last_screen = a.renderer.last_rendered_screen
+
+            app.after_render += _on_render
+            return app
+
+        return patch.object(pt_app_mod, "Application", side_effect=_spy)
+
+    def lines(self):
+        screen = self.last_screen
+        if screen is None:
+            return []
+        return [
+            "".join(screen.data_buffer[y][x].char for x in range(self.columns)).rstrip()
+            for y in range(self.rows)
+        ]
+
+    def text(self):
+        return "\n".join(self.lines())
+
+    def style_of(self, needle: str):
+        screen = self.last_screen
+        if screen is None:
+            return None
+        for y in range(self.rows):
+            row = screen.data_buffer[y]
+            line = "".join(row[x].char for x in range(self.columns))
+            pos = line.find(needle)
+            if pos != -1:
+                return row[pos].style
+        return None
+
+
+async def _wait_for_screen(cap: _Vt100ScreenCapture, predicate, timeout: float = 1.5):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if cap.last_screen is not None and predicate(cap):
+            return True
+        await asyncio.sleep(0.015)
+    return bool(cap.last_screen is not None and predicate(cap))
+
+
+def test_tui_form_visible_when_dynamic_tty_and_non_tty(monkeypatch):
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    fields = [
+        Field("enable", "Enable Extra", kind="bool", default=False),
+        Field(
+            "secret_code",
+            "Secret Code",
+            kind="text",
+            default="def_code",
+            required=True,
+            indent=2,
+            visible_when=lambda v: v["enable"],
+        ),
+        Field(
+            "limit",
+            "Limit",
+            kind="int",
+            default=50,
+            min_val=10,
+            indent=2,
+            visible_when=lambda v: v["enable"],
+        ),
+        Field(
+            "opt_empty_int",
+            "Empty Int",
+            kind="int",
+            default="",
+            indent=2,
+            visible_when=lambda v: v["enable"],
+        ),
+        Field(
+            "hidden_multi",
+            "Hidden Multi",
+            kind="multi_select",
+            default=["a"],
+            choices=[("a", "Alpha"), ("b", "Beta")],
+            require_one=True,
+            indent=2,
+            visible_when=lambda v: v["enable"],
+        ),
+        Field(
+            "hidden_bool",
+            "Hidden Bool",
+            kind="bool",
+            default=True,
+            indent=2,
+            visible_when=lambda v: v["enable"],
+        ),
+        Field("note", "Note", kind="text", default="ok"),
+    ]
+
+    expected_hidden_result = {
+        "enable": False,
+        "secret_code": "def_code",
+        "limit": 50,
+        "opt_empty_int": None,
+        "hidden_multi": ["a"],
+        "hidden_bool": True,
+        "note": "ok",
+    }
+
+    async def _run_tty():
+        # 1) Hidden fields are omitted from rendered UI, skipped by Down arrow,
+        #    do not fail required/require_one validation, and return normalized defaults.
+        cap = _Vt100ScreenCapture(24, 80)
+        with cap.attach(), create_pipe_input() as pi:
+            async def _drive_hidden():
+                try:
+                    assert await _wait_for_screen(cap, lambda c: "Enable Extra" in c.text())
+                    screen_txt = cap.text()
+                    assert "Note" in screen_txt
+                    assert "Secret Code" not in screen_txt
+                    assert "Hidden Multi" not in screen_txt
+                    # Down skips all 5 hidden fields straight to Note; append "!" and Enter submits!
+                    pi.send_text("\x1b[B!\r")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver = asyncio.create_task(_drive_hidden())
+            res = await asyncio.wait_for(
+                tui_form("Conditional Form", fields, input=pi, output=cap.output),
+                timeout=3.0,
+            )
+            await driver
+            assert res == {**expected_hidden_result, "note": "ok!"}
+
+        # 2) Toggling bool with Space immediately reveals conditional fields on the same screen!
+        cap2 = _Vt100ScreenCapture(24, 80)
+        with cap2.attach(), create_pipe_input() as pi:
+            async def _drive_reveal():
+                try:
+                    assert await _wait_for_screen(cap2, lambda c: "Enable Extra" in c.text())
+                    assert "Secret Code" not in cap2.text()
+                    # Toggle enable -> True
+                    pi.send_text(" ")
+                    assert await _wait_for_screen(cap2, lambda c: "Secret Code" in c.text())
+                    revealed = cap2.text()
+                    assert "Limit" in revealed
+                    assert "Hidden Multi" in revealed
+                    assert "   Secret Code*:" in revealed
+                    # Down -> Secret Code (replace "def_code" with "XYZ")
+                    # Enter -> Limit (replace "50" with "25")
+                    # Enter -> Empty Int (type "7")
+                    # Enter -> Hidden Multi (Space untoggles "a", Down toggles "b", Enter -> Hidden Bool)
+                    # Space toggles Hidden Bool True->False, Enter -> Note, Enter -> submits!
+                    pi.send_text(
+                        "\x1b[B"
+                        + "\x7f" * 8
+                        + "XYZ\r"
+                        + "\x7f\x7f25\r"
+                        + "7\r"
+                        + " \x1b[B \r"
+                        + " \r"
+                        + "\r"
+                    )
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver2 = asyncio.create_task(_drive_reveal())
+            res2 = await asyncio.wait_for(
+                tui_form("Reveal Form", fields, input=pi, output=cap2.output),
+                timeout=3.0,
+            )
+            await driver2
+            assert res2 == {
+                "enable": True,
+                "secret_code": "XYZ",
+                "limit": 25,
+                "opt_empty_int": 7,
+                "hidden_multi": ["b"],
+                "hidden_bool": False,
+                "note": "ok",
+            }
+
+        # 3) Reveal -> clear required field -> hide again -> hidden required field does NOT block submit
+        with create_pipe_input() as pi:
+            # Space (enable=True) -> Down (Secret Code) -> clear default -> Up (enable) -> Space (enable=False) -> Ctrl+S
+            pi.send_text(" \x1b[B" + "\x7f" * 8 + "\x1b[A \x13")
+            res3 = await asyncio.wait_for(
+                tui_form("Rehide Form", fields, input=pi, output=DummyOutput()),
+                timeout=3.0,
+            )
+            assert res3 == expected_hidden_result
+
+        # 4) First field initially hidden -> focus starts on first visible field
+        first_hidden = [
+            Field("h0", "Hidden First", kind="text", default="d0", required=True, visible_when=lambda _v: False),
+            Field("v1", "Visible Second", kind="text", default="init"),
+        ]
+        with create_pipe_input() as pi:
+            pi.send_text("_ok\r")
+            res4 = await asyncio.wait_for(
+                tui_form("First Hidden", first_hidden, input=pi, output=DummyOutput()),
+                timeout=3.0,
+            )
+            assert res4 == {"h0": "d0", "v1": "init_ok"}
+
+        # 5) All fields hidden -> starts focused on Submit button, Enter submits normalized defaults
+        all_hidden = [
+            Field("a", "A", kind="int", default=5, visible_when=lambda _v: False),
+            Field("b", "B", kind="multi_select", visible_when=lambda _v: False),
+        ]
+        with create_pipe_input() as pi:
+            pi.send_text("\r")
+            res5 = await asyncio.wait_for(
+                tui_form("All Hidden", all_hidden, input=pi, output=DummyOutput()),
+                timeout=3.0,
+            )
+            assert res5 == {"a": 5, "b": []}
+
+        # 6) Focused field becoming hidden dynamically auto-moves focus to nearest visible field
+        self_hide = [
+            Field("vanish", "Vanish", kind="bool", default=False, visible_when=lambda v: not v["vanish"]),
+            Field("stay", "Stay", kind="text", default="here"),
+        ]
+        with create_pipe_input() as pi:
+            # Space sets vanish=True -> vanish hides itself -> focus moves to Stay -> type "!" + Enter submits
+            pi.send_text(" !\r")
+            res6 = await asyncio.wait_for(
+                tui_form("Self Hide", self_hide, input=pi, output=DummyOutput()),
+                timeout=3.0,
+            )
+            assert res6 == {"vanish": False, "stay": "here!"}
+
+    asyncio.run(_run_tty())
+
+    # 7) Non-TTY fallback: skips hidden fields and returns IDENTICAL keys & defaults
+    _set_non_tty(monkeypatch, pred=["n", "ok"])
+    with patch("prompt_toolkit.application.Application", side_effect=AssertionError("No PTK")):
+        res_nt_hidden = asyncio.run(tui_form("Non-TTY Hidden", fields))
+        assert res_nt_hidden == expected_hidden_result
+        assert config.predetermined_input == []
+
+        # Non-TTY with enable=True prompts revealed fields cleanly
+        _set_non_tty(monkeypatch, pred=["y", "XYZ", "25", "7", "2", "n", "done"])
+        res_nt_shown = asyncio.run(tui_form("Non-TTY Shown", fields))
+        assert res_nt_shown == {
+            "enable": True,
+            "secret_code": "XYZ",
+            "limit": 25,
+            "opt_empty_int": 7,
+            "hidden_multi": ["b"],
+            "hidden_bool": False,
+            "note": "done",
+        }
+
+
+def test_tui_form_multi_select_inline_tty_and_non_tty(monkeypatch):
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    city_opts = [("101", "Athens"), ("102", "Sparta"), ("103", "Corinth")]
+    fields = [
+        Field("before", "Before", kind="text", default="pre"),
+        Field(
+            "cities",
+            "Origin Cities",
+            kind="multi_select",
+            choices=city_opts,
+            require_one=True,
+            help_text="Pick at least one city",
+        ),
+        Field("after", "After", kind="text", default="post"),
+    ]
+
+    async def _run_tty():
+        # 1) require_one=True rejects empty with inline error, then Up/Down stepping +
+        #    Space toggle + moving Up past option 0 + moving Down past last option works!
+        cap = _Vt100ScreenCapture(24, 80)
+        with cap.attach(), create_pipe_input() as pi:
+            async def _drive():
+                try:
+                    assert await _wait_for_screen(cap, lambda c: "Origin Cities" in c.text())
+                    init_txt = cap.text()
+                    assert "(0/3 selected)" in init_txt
+                    assert "[ ] Athens" in init_txt
+                    assert "[ ] Sparta" in init_txt
+                    assert "[ ] Corinth" in init_txt
+
+                    # Ctrl+S with 0 selected -> inline error + focuses Origin Cities (option 0 highlighted)!
+                    pi.send_text("\x13")
+                    assert await _wait_for_screen(
+                        cap, lambda c: "Select at least one option." in c.text()
+                    )
+                    # Highlighted option row uses class:selected
+                    assert "selected" in (cap.style_of("Athens") or "")
+
+                    # Currently on cities option 0 (Athens):
+                    # Down -> option 1 (Sparta) -> Down -> option 2 (Corinth) -> Space (check Corinth)
+                    # Up -> option 1 -> Up -> option 0 -> Space (check Athens)
+                    pi.send_text("\x1b[B\x1b[B \x1b[A\x1b[A ")
+                    assert await _wait_for_screen(cap, lambda c: "(2/3 selected)" in c.text())
+                    checked_txt = cap.text()
+                    assert "[x] Athens" in checked_txt
+                    assert "[x] Corinth" in checked_txt
+
+                    # Up past option 0 -> steps to Before! Append "1"
+                    # Down -> re-enters cities at option 0 -> Down x3 past option 2 -> steps to After! Append "2"
+                    # Enter on After (last visible field) -> submits!
+                    pi.send_text("\x1b[A1\x1b[B\x1b[B\x1b[B\x1b[B2\r")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver = asyncio.create_task(_drive())
+            res = await asyncio.wait_for(
+                tui_form("Multi Inline", fields, input=pi, output=cap.output),
+                timeout=3.0,
+            )
+            await driver
+            assert res == {
+                "before": "pre1",
+                "cities": ["101", "103"],
+                "after": "post2",
+            }
+
+        # 2) 'a' toggles all on / all off, Tab & Shift+Tab jump cleanly as a whole
+        with create_pipe_input() as pi:
+            # Tab to cities -> 'a' selects all 3 -> Tab jumps straight to After ->
+            # Shift+Tab jumps back to cities -> 'a' deselects all -> 'a' selects all ->
+            # Space untoggles option 0 (Athens) -> Ctrl+S submits ["102", "103"]!
+            pi.send_text("\ta\t\x1b[Zaa \x13")
+            res2 = await asyncio.wait_for(
+                tui_form("Multi All/Tab", fields, input=pi, output=DummyOutput()),
+                timeout=3.0,
+            )
+            assert res2 == {
+                "before": "pre",
+                "cities": ["102", "103"],
+                "after": "post",
+            }
+
+        # 3) multi_select as last field: Down past last option steps to Submit button,
+        #    Up from Submit re-enters multi_select at its LAST option!
+        last_ms = [
+            Field("cities", "Cities", kind="multi_select", choices=city_opts, require_one=False),
+        ]
+        with create_pipe_input() as pi:
+            # Down x3 (opt 0 -> 1 -> 2 -> Submit) -> Up (back to opt 2 Corinth) ->
+            # Space (check Corinth) -> Down (Submit) -> Enter (submits!)
+            pi.send_text("\x1b[B\x1b[B\x1b[B\x1b[A \x1b[B\r")
+            res3 = await asyncio.wait_for(
+                tui_form("Multi Last", last_ms, input=pi, output=DummyOutput()),
+                timeout=3.0,
+            )
+            assert res3 == {"cities": ["103"]}
+
+    asyncio.run(_run_tty())
+
+    # 4) Non-TTY fallback delegates to tui_multi_select(..., require_one=f.require_one)
+    _set_non_tty(monkeypatch, pred=["pre_nt", "1,3", "post_nt"])
+    with patch("prompt_toolkit.application.Application", side_effect=AssertionError("No PTK")):
+        res_nt = asyncio.run(tui_form("Non-TTY Multi", fields))
+        assert res_nt == {
+            "before": "pre_nt",
+            "cities": ["101", "103"],
+            "after": "post_nt",
+        }
+
+        # Verify require_one=True is forwarded to tui_multi_select
+        import ikabot.helpers.tui.components as comp_mod
+
+        seen_kwargs = []
+        orig_ms = comp_mod.tui_multi_select
+
+        async def _spy_ms(*args, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            return await orig_ms(*args, **kwargs)
+
+        _set_non_tty(monkeypatch, pred=["x", "all", "y"])
+        with patch.object(comp_mod, "tui_multi_select", side_effect=_spy_ms):
+            res_all = asyncio.run(tui_form("Non-TTY Multi Spy", fields))
+            assert res_all["cities"] == ["101", "102", "103"]
+            assert seen_kwargs and seen_kwargs[0]["require_one"] is True
+
+        # Cancel on multi_select returns None
+        _set_non_tty(monkeypatch, pred=["x", "0"])
+        assert asyncio.run(tui_form("Non-TTY Cancel", fields)) is None
+
+
+def test_tui_form_choices_fn_dynamic_recomputation(monkeypatch):
+    from prompt_toolkit.input.defaults import create_pipe_input
+
+    all_cities = [
+        ("101", "Athens (W) [10:10]"),
+        ("102", "Sparta (M) [10:11]"),
+        ("103", "Corinth (C) [10:12]"),
+    ]
+    fields = [
+        Field("dest", "Destination", kind="select", choices=all_cities),
+        Field(
+            "backup",
+            "Backup City",
+            kind="select",
+            choices_fn=lambda v: [c for c in all_cities if c[0] != v["dest"]],
+        ),
+        Field(
+            "origins",
+            "Origin Cities",
+            kind="multi_select",
+            default=["102", "103"],
+            choices_fn=lambda v: [c for c in all_cities if c[0] != v["dest"]],
+        ),
+    ]
+
+    async def _run_tty():
+        cap = _Vt100ScreenCapture(24, 80)
+        with cap.attach(), create_pipe_input() as pi:
+            async def _drive():
+                try:
+                    assert await _wait_for_screen(
+                        cap, lambda c: "< (1/3) Athens (W) [10:10] >" in c.text()
+                    )
+                    snap1 = cap.text()
+                    assert "< (1/2) Sparta (M) [10:11] >" in snap1
+                    assert "(2/2 selected)" in snap1
+                    # Focused select uses class:selected
+                    assert "selected" in (cap.style_of("(1/3)") or "")
+
+                    # Cycle dest right: "101" -> "102" (Sparta)
+                    # backup previously had "102" -> snaps cleanly to index 0 ("101" Athens)!
+                    # origins drops "102" from rendered rows & filtered selection -> only ["103"]!
+                    pi.send_text("\x1b[C")
+                    assert await _wait_for_screen(
+                        cap, lambda c: "< (2/3) Sparta (M) [10:11] >" in c.text()
+                    )
+                    snap2 = cap.text()
+                    assert "< (1/2) Athens (W) [10:10] >" in snap2
+                    assert "(1/2 selected)" in snap2
+                    assert "[ ] Athens (W) [10:10]" in snap2
+                    assert "[x] Corinth (C) [10:12]" in snap2
+                    assert "[x] Sparta (M) [10:11]" not in snap2
+                    pi.send_text("\x13")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver = asyncio.create_task(_drive())
+            res = await asyncio.wait_for(
+                tui_form("Dynamic Choices", fields, input=pi, output=cap.output),
+                timeout=3.0,
+            )
+            await driver
+            assert res == {
+                "dest": "102",
+                "backup": "101",
+                "origins": ["103"],
+            }
+
+        # Empty dynamic choices snap select to None and multi_select to [] cleanly
+        empty_dyn = [
+            Field("mode", "Mode", kind="bool", default=False),
+            Field(
+                "pick",
+                "Pick",
+                kind="select",
+                choices_fn=lambda v: [("x", "Only X")] if v["mode"] else [],
+            ),
+            Field(
+                "many",
+                "Many",
+                kind="multi_select",
+                choices_fn=lambda v: [("x", "Only X")] if v["mode"] else [],
+            ),
+        ]
+        cap_e = _Vt100ScreenCapture(24, 80)
+        with cap_e.attach(), create_pipe_input() as pi:
+            async def _drive_empty():
+                try:
+                    assert await _wait_for_screen(cap_e, lambda c: "(no options)" in c.text())
+                    pi.send_text("\x13")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver_e = asyncio.create_task(_drive_empty())
+            res_e = await asyncio.wait_for(
+                tui_form("Empty Dyn", empty_dyn, input=pi, output=cap_e.output),
+                timeout=3.0,
+            )
+            await driver_e
+            assert res_e == {"mode": False, "pick": None, "many": []}
+
+        # Single-choice select omits (1/1) count and renders "< Only X >"
+        cap_s = _Vt100ScreenCapture(24, 80)
+        with cap_s.attach(), create_pipe_input() as pi:
+            async def _drive_single():
+                try:
+                    assert await _wait_for_screen(cap_s, lambda c: "(no options)" in c.text())
+                    pi.send_text(" ")  # mode=True -> choices has 1 item ("Only X")
+                    assert await _wait_for_screen(cap_s, lambda c: "< Only X >" in c.text())
+                    assert "(1/1)" not in cap_s.text()
+                    pi.send_text("\x13")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver_s = asyncio.create_task(_drive_single())
+            res_s = await asyncio.wait_for(
+                tui_form("Single Dyn", empty_dyn, input=pi, output=cap_s.output),
+                timeout=3.0,
+            )
+            await driver_s
+            assert res_s == {"mode": True, "pick": "x", "many": []}
+
+    asyncio.run(_run_tty())
+
+    # Non-TTY dynamic choices_fn recomputation
+    _set_non_tty(monkeypatch, pred=["2", "1", "all"])
+    with patch("prompt_toolkit.application.Application", side_effect=AssertionError("No PTK")):
+        res_nt = asyncio.run(tui_form("Non-TTY Dyn", fields))
+        # dest=2 -> "102"; backup remaining=["101","103"] -> 1 is "101"; origins remaining=["101","103"] -> "all"
+        assert res_nt == {
+            "dest": "102",
+            "backup": "101",
+            "origins": ["101", "103"],
+        }
+
+
+def test_tui_form_indent_section_info_fn_and_tall_scrolling_vt100():
+    from prompt_toolkit.input.defaults import create_pipe_input
+
+    async def _run():
+        # 1) indent, conditional section visibility, and reactive info_fn
+        fields = [
+            Field("show_adv", "Show Extra", kind="bool", default=False, section="Basic"),
+            Field(
+                "adv_a",
+                "Adv Option A",
+                kind="text",
+                default="alpha",
+                indent=2,
+                section="Advanced Settings",
+                visible_when=lambda v: v["show_adv"],
+            ),
+            Field(
+                "adv_b",
+                "Adv Option B",
+                kind="int",
+                default=10,
+                indent=4,
+                visible_when=lambda v: v["show_adv"],
+            ),
+            Field(
+                "alt_first",
+                "Alt Hidden First",
+                kind="text",
+                default="x",
+                section="Always Visible Group",
+                visible_when=lambda _v: False,
+            ),
+            Field(
+                "alt_second",
+                "Alt Visible Second",
+                kind="text",
+                default="y",
+            ),
+        ]
+        cap = _Vt100ScreenCapture(24, 80)
+        with cap.attach(), create_pipe_input() as pi:
+            async def _drive():
+                try:
+                    assert await _wait_for_screen(cap, lambda c: "Live: adv=False" in c.text())
+                    snap1 = cap.text()
+                    # Header & Basic section visible; Advanced Settings section completely hidden!
+                    assert "Basic" in snap1
+                    assert "section" in (cap.style_of("Basic") or "")
+                    assert "Advanced Settings" not in snap1
+                    # Section whose 1st field is hidden but 2nd field is visible STILL renders!
+                    assert "Always Visible Group" in snap1
+                    assert "Alt Visible Second" in snap1
+                    assert "Alt Hidden First" not in snap1
+                    # info + info_fn combined dynamically
+                    assert "Static banner" in snap1
+
+                    # Toggle show_adv -> True: Advanced Settings section, indented fields, and info_fn update immediately!
+                    pi.send_text(" ")
+                    assert await _wait_for_screen(
+                        cap, lambda c: "Live: adv=True (limit=10)" in c.text()
+                    )
+                    snap2 = cap.text()
+                    assert "Advanced Settings" in snap2
+                    assert "section" in (cap.style_of("Advanced Settings") or "")
+                    assert "   Adv Option A" in snap2
+                    assert "     Adv Option B" in snap2
+                    pi.send_text("\x13")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver = asyncio.create_task(_drive())
+            res = await asyncio.wait_for(
+                tui_form(
+                    "Sections & Info",
+                    fields,
+                    info="Static banner",
+                    info_fn=lambda v: (
+                        f"Live: adv=True (limit={v['adv_b']})"
+                        if v["show_adv"]
+                        else "Live: adv=False"
+                    ),
+                    input=pi,
+                    output=cap.output,
+                ),
+                timeout=3.0,
+            )
+            await driver
+            assert res == {
+                "show_adv": True,
+                "adv_a": "alpha",
+                "adv_b": 10,
+                "alt_first": "x",
+                "alt_second": "y",
+            }
+
+        # 2) Tall 15-field form (with help_text -> >30 rows) scrolling on 24x80 Vt100_Output
+        tall_fields = [
+            Field(
+                f"field_{i:02d}",
+                f"Setting {i:02d}",
+                kind="text",
+                default=f"val{i}",
+                help_text=f"Help line for setting {i:02d}",
+                section=f"Group {(i - 1) // 5 + 1}" if (i - 1) % 5 == 0 else None,
+            )
+            for i in range(1, 16)
+        ]
+        cap_tall = _Vt100ScreenCapture(24, 80)
+        with cap_tall.attach(), create_pipe_input() as pi:
+            async def _drive_tall():
+                try:
+                    assert await _wait_for_screen(cap_tall, lambda c: "Setting 01" in c.text())
+                    top_lines = cap_tall.lines()
+                    assert "Ikabot | Tall 15-Field Form" in top_lines[0]
+                    assert "[Esc] Cancel" in top_lines[23]
+                    assert "Setting 15" not in cap_tall.text()
+
+                    # Step down 14 times to reach Setting 15 (scrolls body into view!)
+                    pi.send_text("\x1b[B" * 14)
+                    assert await _wait_for_screen(cap_tall, lambda c: "Setting 15" in c.text())
+                    # Header bar and Footer bar stay pinned at row 0 and row 23 while body scrolls!
+                    mid_lines = cap_tall.lines()
+                    assert "Ikabot | Tall 15-Field Form" in mid_lines[0]
+                    assert "[Esc] Cancel" in mid_lines[23]
+
+                    # Step down 1 more time to Submit button, then press Enter!
+                    pi.send_text("\x1b[B")
+                    assert await _wait_for_screen(cap_tall, lambda c: "Save All" in c.text())
+                    assert "Cancel" in cap_tall.text()
+                    pi.send_text("\r")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver_t = asyncio.create_task(_drive_tall())
+            res_t = await asyncio.wait_for(
+                tui_form(
+                    "Tall 15-Field Form",
+                    tall_fields,
+                    submit_label="Save All",
+                    input=pi,
+                    output=cap_tall.output,
+                ),
+                timeout=3.0,
+            )
+            await driver_t
+            assert len(res_t) == 15
+            assert res_t["field_01"] == "val1"
+            assert res_t["field_15"] == "val15"
+
+        # 3) Tall 20-city multi_select scrolls smoothly on 24x80 Vt100_Output
+        twenty_cities = [
+            (str(100 + i), f"TallCity_{i:02d} (W) [{i}:{i}]") for i in range(1, 21)
+        ]
+        ms_tall_fields = [
+            Field("label", "Plan Name", kind="text", default="raid", section="Header"),
+            Field(
+                "origins",
+                "Origin Cities",
+                kind="multi_select",
+                choices=twenty_cities,
+                require_one=True,
+                section="Cities",
+            ),
+            Field("tail", "Notes", kind="text", default="end", section="Footer"),
+        ]
+        cap_ms = _Vt100ScreenCapture(24, 80)
+        with cap_ms.attach(), create_pipe_input() as pi:
+            async def _drive_ms_tall():
+                try:
+                    assert await _wait_for_screen(cap_ms, lambda c: "TallCity_01" in c.text())
+                    assert "TallCity_20" not in cap_ms.text()
+                    # Down to origins option 0, then Down 19 times to TallCity_20, Space toggles it!
+                    pi.send_text("\x1b[B" + "\x1b[B" * 19 + " ")
+                    assert await _wait_for_screen(
+                        cap_ms, lambda c: "[x] TallCity_20 (W) [20:20]" in c.text()
+                    )
+                    # Header & footer remain pinned while multi_select scrolls!
+                    ms_lines = cap_ms.lines()
+                    assert "Ikabot | Tall Multi" in ms_lines[0]
+                    assert "[a] All/None" in ms_lines[23]
+                    # Down past last option -> moves to Notes field ("tail"), append "!" + Enter submits!
+                    pi.send_text("\x1b[B!\r")
+                except Exception:
+                    pi.send_text("\x1b")
+                    raise
+
+            driver_ms = asyncio.create_task(_drive_ms_tall())
+            res_ms = await asyncio.wait_for(
+                tui_form("Tall Multi", ms_tall_fields, input=pi, output=cap_ms.output),
+                timeout=3.0,
+            )
+            await driver_ms
+            assert res_ms == {
+                "label": "raid",
+                "origins": ["120"],
+                "tail": "end!",
+            }
+
+    asyncio.run(_run())
+
+
+def test_pedirinfo_format_city_choices_and_reuse():
+    # Empty input returns []
+    assert pedirInfo.format_city_choices([], {}) == []
+
+    ids = ["101", "102", "103", "104", "105"]
+    cities = {
+        "101": {"name": "Athens", "tradegood": "1", "coords": "[10:10] "},
+        "102": {"name": "Nu00e9stor", "tradegood": 2, "coords": "[10:11]"},
+        "103": {"name": "Constantinople", "tradegood": "3", "coords": "[10:12]"},
+        "104": {"name": "Rho", "tradegood": 4, "coords": ""},
+        "105": {"name": "Plain", "tradegood": "", "coords": ""},
+    }
+    choices = pedirInfo.format_city_choices(ids, cities)
+    assert [cid for cid, _lbl in choices] == ["101", "102", "103", "104", "105"]
+
+    labels = dict(choices)
+    assert "(W)" in labels["101"] and "[10:10]" in labels["101"]
+    assert "Néstor" in labels["102"] and "(M)" in labels["102"] and "[10:11]" in labels["102"]
+    assert "(C)" in labels["103"] and "[10:12]" in labels["103"]
+    assert "(S)" in labels["104"] and labels["104"].endswith("(S)")
+    assert labels["105"] == "Plain"
+
+    # Verify consistent padded alignment across all tradegood abbreviations
+    abbr_cols = {
+        labels["101"].index("(W)"),
+        labels["102"].index("(M)"),
+        labels["103"].index("(C)"),
+        labels["104"].index("(S)"),
+    }
+    assert len(abbr_cols) == 1
+
+    # Verify chooseCity and ignoreCities produce identical city labels via format_city_choices
+    pedirInfo.clear_city_cache()
+    html_cities = _make_city_html(
+        '{\\"city_101\\":{\\"id\\":\\"101\\",\\"name\\":\\"Athens\\",\\"coords\\":\\"[10:10]\\",\\"tradegood\\":\\"1\\",\\"relationship\\":\\"ownCity\\"},'
+        '\\"city_102\\":{\\"id\\":\\"102\\",\\"name\\":\\"Sparta\\",\\"coords\\":\\"[10:11]\\",\\"tradegood\\":\\"2\\",\\"relationship\\":\\"ownCity\\"}'
+    )
+    sess = MagicMock(mail="fmt@e.com", username="Hero", mundo="1", servidor="en", padre=True)
+    sess.get = AsyncMock(side_effect=lambda url="": html_cities if url == "" else "CITY")
+
+    async def _run_reuse():
+        with (
+            patch("ikabot.helpers.tui.prompts.is_interactive_tty", return_value=True),
+            patch("ikabot.helpers.tui.components.tui_select", new_callable=AsyncMock, return_value="101") as mock_sel,
+            patch("ikabot.helpers.tui.components.tui_multi_select", new_callable=AsyncMock, return_value=[]) as mock_ms,
+            patch.object(pedirInfo, "getCity", return_value={"id": "101"}),
+        ):
+            await pedirInfo.chooseCity(sess)
+            await pedirInfo.ignoreCities(sess)
+            choose_labels = [(cid, lbl) for cid, lbl in mock_sel.await_args.args[1]]
+            ignore_labels = [(cid, lbl) for cid, lbl, _pre in mock_ms.await_args.args[1]]
+            assert choose_labels == ignore_labels
+            ids_f, cities_f = await pedirInfo.getIdsOfCities(sess)
+            assert choose_labels == pedirInfo.format_city_choices(ids_f, cities_f)
+
+    try:
+        asyncio.run(_run_reuse())
+    finally:
+        pedirInfo.clear_city_cache()
+
+
+def test_dynamic_form_and_format_city_choices_never_import_prompt_toolkit_on_non_tty():
+    script = (
+        "import asyncio, sys\n"
+        "from ikabot import config\n"
+        "from ikabot.helpers import pedirInfo\n"
+        "from ikabot.helpers.tui import Field, tui_form\n"
+        "config.predetermined_input = ['n', '1,2']\n"
+        "choices = pedirInfo.format_city_choices(['1', '2'], {\n"
+        "    '1': {'name': 'Athens', 'tradegood': '1', 'coords': '[1:1]'},\n"
+        "    '2': {'name': 'Sparta', 'tradegood': '2', 'coords': '[1:2]'},\n"
+        "})\n"
+        "fields = [\n"
+        "    Field('flag', 'Flag', kind='bool', default=False, section='S1'),\n"
+        "    Field('hidden', 'Hidden', kind='text', required=True, indent=2, visible_when=lambda v: v['flag']),\n"
+        "    Field('cities', 'Cities', kind='multi_select', choices_fn=lambda _v: choices, require_one=True),\n"
+        "]\n"
+        "res = asyncio.run(tui_form('NonTTY', fields, info_fn=lambda v: f'flag={v[\"flag\"]}'))\n"
+        "assert res == {'flag': False, 'hidden': '', 'cities': ['1', '2']}, res\n"
+        "assert 'prompt_toolkit' not in sys.modules, [m for m in sys.modules if 'prompt_toolkit' in m]\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        stdin=subprocess.DEVNULL,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, (proc.stdout or "") + "\n" + (proc.stderr or "")

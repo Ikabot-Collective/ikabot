@@ -101,44 +101,82 @@ class TestDistributeResourcesTask(unittest.IsolatedAsyncioTestCase):
 @patch("ikabot.function.distributeResources.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
 class TestDistributeResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_fewer_than_two_cities_warns_and_returns_none(self, _task_ids, mock_ids, _plan):
+        mock_ids.return_value = (["111"], {"111": {"name": "Alpha", "tradegood": 1}})
+        with patch("ikabot.function.distributeResources.tui_message", new_callable=AsyncMock) as mock_msg:
+            self.assertIsNone(await distributeResources(MagicMock(), None, None, []))
+        mock_msg.assert_awaited_once()
+
     async def test_cancel_at_any_step_returns_none(self, *_mocks):
         session = MagicMock()
-        # Cancel on ship type
-        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await distributeResources(session, None, None, []))
-        # Cancel on ignoreCities
-        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[False, 0]), \
-                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=None):
+        # Cancel on single dynamic form
+        with patch("ikabot.function.distributeResources.tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await distributeResources(session, None, None, []))
         # Cancel on final confirm
-        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[False, 0]), \
-                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})), \
+        form_vals = {"ship_type": False, "resource": 0, "mode": "even", "ignored_cities": []}
+        with patch("ikabot.function.distributeResources.tui_form", new_callable=AsyncMock, return_value=form_vals), \
                 patch("ikabot.function.distributeResources.tui_confirm", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await distributeResources(session, None, None, []))
 
     async def test_nothing_to_distribute_shows_message_and_returns_none(self, _ids, _own, mock_plan):
         mock_plan.side_effect = ValueError("there is nothing to distribute")
         session = MagicMock()
-        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[False, 1, "producers"]), \
-                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})), \
+        form_vals = {"ship_type": False, "resource": 1, "mode": "producers", "ignored_cities": ["333"]}
+        with patch("ikabot.function.distributeResources.tui_form", new_callable=AsyncMock, return_value=form_vals), \
                 patch("ikabot.function.distributeResources.tui_message", new_callable=AsyncMock) as mock_msg:
             cfg = await distributeResources(session, None, None, [])
         self.assertIsNone(cfg)
         mock_msg.assert_awaited_once()
 
-    async def test_valid_config_round_trips_through_prepare(self, *_mocks):
+    async def test_single_dynamic_form_schema_and_round_trip(self, *_mocks):
         session = MagicMock()
-        with patch("ikabot.function.distributeResources.tui_select", new_callable=AsyncMock, side_effect=[True, 1, "producers"]), \
-                patch("ikabot.function.distributeResources.ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})), \
-                patch("ikabot.function.distributeResources.tui_confirm", new_callable=AsyncMock, return_value=True):
+        form_vals = {"ship_type": True, "resource": 1, "mode": "producers", "ignored_cities": ["333"]}
+        with patch("ikabot.function.distributeResources.tui_form", new_callable=AsyncMock, return_value=form_vals) as mock_form, \
+                patch("ikabot.function.distributeResources.tui_confirm", new_callable=AsyncMock, return_value=True) as mock_confirm:
             cfg = await distributeResources(session, None, None, [])
+
         self.assertIsNotNone(cfg)
         self.assertIs(cfg["session"], session)
+        mock_form.assert_awaited_once()
+        fields = {f.key: f for f in mock_form.await_args.args[1]}
+        self.assertEqual(list(fields.keys()), ["ship_type", "resource", "mode", "ignored_cities"])
+        self.assertEqual(fields["ignored_cities"].kind, "multi_select")
+        self.assertEqual(fields["ignored_cities"].default, [])
+        # mode hides when Wood (0) is selected and appears indented for luxury goods
+        self.assertFalse(fields["mode"].visible_when({"resource": 0}))
+        self.assertTrue(fields["mode"].visible_when({"resource": 1}))
+        self.assertEqual(fields["mode"].indent, 2)
+        # validator rejects leaving fewer than 2 participating cities
+        self.assertIsNotNone(fields["ignored_cities"].validator(["111", "222"]))
+        self.assertIsNone(fields["ignored_cities"].validator(["333"]))
+        # info_fn formats live summary cleanly
+        info_fn = mock_form.await_args.kwargs["info_fn"]
+        self.assertIn("2/3 cities", info_fn(form_vals))
+        self.assertIn("evenly", info_fn({"ship_type": False, "resource": 0, "mode": "producers", "ignored_cities": []}))
+        # confirm preview includes ship type, resource, mode, and planned route
+        confirm_body = mock_confirm.await_args.args[1]
+        self.assertIn("Freighters", confirm_body)
+        self.assertIn("Alpha -> Beta", confirm_body)
+
         clean = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_distributeResources(session, **clean)
         self.assertEqual(
             prepared,
             {"resource": "wine", "mode": "producers", "cities_ids": ["111", "222"], "useFreighters": True},
+        )
+
+    async def test_wood_forces_even_mode_and_round_trips(self, *_mocks):
+        session = MagicMock()
+        form_vals = {"ship_type": False, "resource": 0, "mode": "producers", "ignored_cities": []}
+        with patch("ikabot.function.distributeResources.tui_form", new_callable=AsyncMock, return_value=form_vals), \
+                patch("ikabot.function.distributeResources.tui_confirm", new_callable=AsyncMock, return_value=True):
+            cfg = await distributeResources(session, None, None, [])
+        self.assertEqual(cfg["mode"], "even")
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_distributeResources(session, **clean)
+        self.assertEqual(
+            prepared,
+            {"resource": "wood", "mode": "even", "cities_ids": ["111", "222", "333"], "useFreighters": False},
         )
 
 

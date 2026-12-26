@@ -106,39 +106,52 @@ class TestDonationBotTask(unittest.IsolatedAsyncioTestCase):
 class TestDonationBotConfigurator(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_at_any_step_returns_none(self, *_mocks):
         session = MagicMock()
-        # Cancel on settings form
+        # Cancel on single dynamic form
         with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await donationBot(session, None, None, []))
-        # Cancel on city multi-select
-        settings = {"waiting_time": 60, "donate_method": 1, "apply_to_all": True}
-        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=settings), \
-                patch("ikabot.function.donationBot.tui_multi_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await donationBot(session, None, None, []))
-        # Cancel on donation target select
-        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=settings), \
-                patch("ikabot.function.donationBot.tui_multi_select", new_callable=AsyncMock, return_value=["111", "222"]), \
-                patch("ikabot.function.donationBot.tui_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await donationBot(session, None, None, []))
-        # Cancel on threshold input
-        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=settings), \
-                patch("ikabot.function.donationBot.tui_multi_select", new_callable=AsyncMock, return_value=["111", "222"]), \
-                patch("ikabot.function.donationBot.tui_select", new_callable=AsyncMock, return_value="both"), \
-                patch("ikabot.function.donationBot.tui_input", new_callable=AsyncMock, return_value=None):
+        # Cancel during per-city form
+        per_city = {"city_scope": "per_city", "method": 1, "interval": 60}
+        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, side_effect=[per_city, None]):
             self.assertIsNone(await donationBot(session, None, None, []))
 
-    async def test_apply_to_selected_cities_round_trips_through_prepare(self, *_mocks):
+    async def test_single_dynamic_form_visibility_and_select_cities_round_trip(self, *_mocks):
         session = MagicMock()
-        settings = {"waiting_time": 120, "donate_method": 1, "apply_to_all": True}
-        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=settings), \
-                patch("ikabot.function.donationBot.tui_multi_select", new_callable=AsyncMock, return_value=["111"]), \
-                patch("ikabot.function.donationBot.tui_select", new_callable=AsyncMock, return_value="both"), \
-                patch("ikabot.function.donationBot.tui_input", new_callable=AsyncMock, return_value=75), \
-                patch("ikabot.function.donationBot.tui_confirm", new_callable=AsyncMock, return_value=True), \
-                patch("ikabot.function.donationBot.tui_message", new_callable=AsyncMock):
+        form_vals = {
+            "city_scope": "select",
+            "cities": ["111"],
+            "target": "both",
+            "method": 1,
+            "storage_percentage": 75,
+            "production_percentage": 50,
+            "amount": 10000,
+            "interval": 120,
+        }
+        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=form_vals) as mock_form:
             cfg = await donationBot(session, None, None, [])
 
         self.assertIsNotNone(cfg)
         self.assertIs(cfg["session"], session)
+        mock_form.assert_awaited_once()
+        fields = {f.key: f for f in mock_form.await_args.args[1]}
+        self.assertEqual(fields["cities"].kind, "multi_select")
+        self.assertEqual(fields["cities"].indent, 2)
+        self.assertTrue(fields["cities"].require_one)
+        self.assertFalse(fields["cities"].visible_when({"city_scope": "all"}))
+        self.assertTrue(fields["cities"].visible_when({"city_scope": "select"}))
+        self.assertFalse(fields["cities"].visible_when({"city_scope": "per_city"}))
+        # Method-specific indented threshold fields toggle cleanly
+        self.assertEqual(fields["storage_percentage"].indent, 2)
+        self.assertEqual(fields["production_percentage"].indent, 2)
+        self.assertEqual(fields["amount"].indent, 2)
+        self.assertTrue(fields["storage_percentage"].visible_when({"city_scope": "all", "method": 1}))
+        self.assertFalse(fields["storage_percentage"].visible_when({"city_scope": "all", "method": 2}))
+        self.assertTrue(fields["production_percentage"].visible_when({"city_scope": "select", "method": 2}))
+        self.assertTrue(fields["amount"].visible_when({"city_scope": "all", "method": 3}))
+        # info_fn formats live summary across scopes and methods
+        info_fn = mock_form.await_args.kwargs["info_fn"]
+        self.assertIn("1/2 selected cities", info_fn(form_vals))
+        self.assertIn("All 2 cities", info_fn({"city_scope": "all", "target": "resource", "method": 3, "amount": 5000, "interval": 60}))
+
         clean = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_donationBot(session, **clean)
         self.assertEqual(
@@ -154,14 +167,43 @@ class TestDonationBotConfigurator(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_all_cities_fixed_amount_round_trips_through_prepare(self, *_mocks):
+        session = MagicMock()
+        form_vals = {
+            "city_scope": "all",
+            "cities": ["111", "222"],
+            "target": "resource",
+            "method": 3,
+            "storage_percentage": 80,
+            "production_percentage": 50,
+            "amount": 5000,
+            "interval": 60,
+        }
+        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=form_vals):
+            cfg = await donationBot(session, None, None, [])
+
+        clean = {k: v for k, v in cfg.items() if k != "session"}
+        prepared = await prepare_donationBot(session, **clean)
+        self.assertEqual(
+            prepared,
+            {
+                "cities_ids": ["111", "222"],
+                "cities_dict": {
+                    "111": {"donation_type": "resource", "percentage": 5000},
+                    "222": {"donation_type": "resource", "percentage": 5000},
+                },
+                "waiting_time": 60,
+                "donate_method": 3,
+            },
+        )
+
     async def test_per_city_configuration_round_trips_through_prepare(self, *_mocks):
         session = MagicMock()
-        settings = {"waiting_time": 30, "donate_method": 3, "apply_to_all": False}
-        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, return_value=settings), \
-                patch("ikabot.function.donationBot.tui_select", new_callable=AsyncMock, side_effect=["resource", "tradegood"]), \
-                patch("ikabot.function.donationBot.tui_input", new_callable=AsyncMock, side_effect=[5000, 0]), \
-                patch("ikabot.function.donationBot.tui_confirm", new_callable=AsyncMock, return_value=True), \
-                patch("ikabot.function.donationBot.tui_message", new_callable=AsyncMock):
+        main_form = {"city_scope": "per_city", "method": 3, "interval": 30}
+        city1_form = {"target": "resource", "value": 5000}
+        city2_form = {"target": "tradegood", "value": 0}
+        with patch("ikabot.function.donationBot.tui_form", new_callable=AsyncMock, side_effect=[main_form, city1_form, city2_form]), \
+                patch("ikabot.function.donationBot.tui_confirm", new_callable=AsyncMock, return_value=True):
             cfg = await donationBot(session, None, None, [])
 
         self.assertIsNotNone(cfg)

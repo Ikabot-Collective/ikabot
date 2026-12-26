@@ -120,65 +120,110 @@ class TestSendResourcesTask(unittest.IsolatedAsyncioTestCase):
 @patch("ikabot.function.sendResources.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
 class TestSendResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_cancel_on_ship_type_returns_none(self, *_mocks):
+    async def test_cancel_at_stage1_or_stage2_returns_none(self, *_mocks):
         session = _mock_session()
-        with patch("ikabot.function.sendResources.tui_confirm", new_callable=AsyncMock, return_value=None):
-            cfg = await sendResources(session, None, None, [])
-        self.assertIsNone(cfg)
+        # Cancel on Stage 1 dynamic route form
+        with patch("ikabot.function.sendResources.tui_form", new_callable=AsyncMock, return_value=None):
+            self.assertIsNone(await sendResources(session, None, None, []))
+        # Cancel on Stage 2 amounts form
+        stage1 = {
+            "origin": "111",
+            "destination_type": "own",
+            "destination": "222",
+            "x": None,
+            "y": None,
+            "use_freighters": False,
+        }
+        with patch("ikabot.function.sendResources.tui_form", new_callable=AsyncMock, side_effect=[stage1, None]):
+            self.assertIsNone(await sendResources(session, None, None, []))
 
-    async def test_cancel_on_origin_city_returns_none(self, *_mocks):
+    async def test_valid_own_and_foreign_routes_dynamic_forms_breadcrumbs_and_round_trip(self, *_mocks):
         session = _mock_session()
-        with patch("ikabot.function.sendResources.tui_confirm", new_callable=AsyncMock, return_value=False), \
-                patch("ikabot.function.sendResources.chooseCity", new_callable=AsyncMock, return_value=None):
-            cfg = await sendResources(session, None, None, [])
-        self.assertIsNone(cfg)
+        session.username = "Alice"
+        foreign_city = {"type": "city", "id": 9000, "name": "Foreign", "Name": "Bob", "state": ""}
 
-    async def test_valid_own_and_foreign_routes_round_trip_through_prepare(self, *_mocks):
-        session = _mock_session()
-        city_alpha = {
-            "id": "111",
-            "cityName": "Alpha",
-            "islandId": "77",
-            "isOwnCity": True,
-            "availableResources": [10000, 5000, 0, 0, 0],
-            "freeSpaceForResources": [50000, 50000, 50000, 50000, 50000],
-        }
-        city_beta = {
-            "id": "222",
-            "cityName": "Néstor",
-            "islandId": "77",
-            "isOwnCity": True,
-            "availableResources": [0, 0, 0, 0, 0],
-            "freeSpaceForResources": [8000, 8000, 8000, 8000, 8000],
-        }
-        city_foreign = {
-            "id": "9000",
-            "cityName": "Foreign",
-            "islandId": "4415",
-            "isOwnCity": False,
-        }
-        # Route 1: Alpha -> Beta (3000 wood); Route 2: Alpha -> Foreign (1000 wine)
-        choose_seq = [city_alpha, city_beta, city_alpha, city_foreign]
+        # Route 1: own Alpha -> Néstor (3000 wood, add_another=True)
+        # Route 2: foreign Alpha -> Foreign on [50:60] (1000 wine, add_another=False)
         form_seq = [
-            {"wood": 3000, "wine": 0, "marble": None, "crystal": 0, "sulfur": 0},
-            {"wood": 0, "wine": 1000, "marble": 0, "crystal": 0, "sulfur": 0},
+            {
+                "origin": "111",
+                "destination_type": "own",
+                "destination": "222",
+                "x": None,
+                "y": None,
+                "use_freighters": True,
+            },
+            {
+                "wood": 3000,
+                "wine": 0,
+                "marble": None,
+                "crystal": 0,
+                "sulfur": 0,
+                "add_another": True,
+            },
+            {
+                "origin": "111",
+                "destination_type": "foreign",
+                "destination": None,
+                "x": 50,
+                "y": 60,
+                "use_freighters": True,
+            },
+            {
+                "wood": 0,
+                "wine": 1000,
+                "marble": 0,
+                "crystal": 0,
+                "sulfur": 0,
+                "add_another": False,
+            },
         ]
-        # tui_confirm calls: useFreighters=True, proceed1=True, another1=True, proceed2=True, another2=False
-        confirm_seq = [True, True, True, True, False]
 
-        with patch("ikabot.function.sendResources.chooseCity", new_callable=AsyncMock, side_effect=choose_seq), \
-                patch("ikabot.function.sendResources.tui_form", new_callable=AsyncMock, side_effect=form_seq) as mock_form, \
-                patch("ikabot.function.sendResources.tui_confirm", new_callable=AsyncMock, side_effect=confirm_seq):
+        with patch("ikabot.function.sendResources.tui_form", new_callable=AsyncMock, side_effect=form_seq) as mock_form, \
+                patch("ikabot.function.sendResources.tui_select", new_callable=AsyncMock, return_value=foreign_city) as mock_sel, \
+                patch("ikabot.function.sendResources.tui_confirm", new_callable=AsyncMock, return_value=True):
             cfg = await sendResources(session, None, None, [])
 
         self.assertIsNotNone(cfg)
         self.assertIs(cfg["session"], session)
         self.assertIs(cfg["useFreighters"], True)
-        # Verify info displayed available resources and 5 int fields were passed
-        first_fields = mock_form.await_args_list[0].args[1]
-        self.assertEqual(len(first_fields), 5)
-        self.assertTrue(all(f.kind == "int" for f in first_fields))
-        self.assertIn("10.000", mock_form.await_args_list[0].kwargs["info"])
+
+        # Verify Stage 1 dynamic schema
+        s1_fields = {f.key: f for f in mock_form.await_args_list[0].args[1]}
+        self.assertEqual(
+            list(s1_fields.keys()),
+            ["origin", "destination_type", "destination", "x", "y", "use_freighters"],
+        )
+        self.assertTrue(s1_fields["destination"].visible_when({"destination_type": "own"}))
+        self.assertFalse(s1_fields["destination"].visible_when({"destination_type": "foreign"}))
+        self.assertEqual(
+            [cid for cid, _ in s1_fields["destination"].choices_fn({"origin": "111"})],
+            ["222"],
+        )
+        self.assertEqual(s1_fields["x"].indent, 2)
+        self.assertEqual(s1_fields["y"].indent, 2)
+        self.assertTrue(s1_fields["x"].visible_when({"destination_type": "foreign"}))
+        self.assertFalse(s1_fields["x"].visible_when({"destination_type": "own"}))
+        self.assertEqual(s1_fields["use_freighters"].kind, "bool")
+
+        # Verify Stage 2 (own) schema & persistent breadcrumb in info
+        s2_own_fields = mock_form.await_args_list[1].args[1]
+        self.assertEqual(len(s2_own_fields), 6)
+        self.assertEqual(s2_own_fields[-1].key, "add_another")
+        self.assertEqual(s2_own_fields[-1].kind, "bool")
+        s2_own_info = mock_form.await_args_list[1].kwargs["info"]
+        self.assertIn("Route: Alpha -> Néstor | Ships: Freighters | Available:", s2_own_info)
+        self.assertIn("10.000", s2_own_info)
+
+        # Verify Foreign city select shows origin breadcrumb in info
+        foreign_sel_info = mock_sel.await_args.kwargs["info"]
+        self.assertIn("From: Alpha", foreign_sel_info)
+        self.assertIn("[50:60]", foreign_sel_info)
+
+        # Verify Stage 2 (foreign) deducts already-queued 3000 wood -> 7.000 available
+        s2_for_info = mock_form.await_args_list[3].kwargs["info"]
+        self.assertIn("Route: Alpha -> Foreign | Ships: Freighters | Available:", s2_for_info)
+        self.assertIn("7.000", s2_for_info)
 
         clean = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_sendResources(session, **clean)

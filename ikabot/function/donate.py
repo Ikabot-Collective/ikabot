@@ -8,11 +8,10 @@ from ikabot.config import *
 from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import *
-from ikabot.helpers.gui import enter
 from ikabot.helpers.pedirInfo import chooseCity
 from ikabot.helpers.resources import *
 from ikabot.helpers.taskConfig import asInt, getCityById, requireOwnCity
-from ikabot.helpers.tui import tui_confirm, tui_input, tui_message, tui_select
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
 from ikabot.helpers.varios import *
 
 TYPES = {"resource": "resource", "wood": "resource", "sawmill": "resource", "saw mill": "resource",
@@ -200,8 +199,11 @@ async def do_donate(session, city_id=None, type=None, amount=None, show_results=
             await sendToBot(session, msg)
     session.setStatus(msg)
     if show_results:
-        print("\nDonation successful." if problem is None else "\n" + msg)
-        enter()
+        await tui_message(
+            "Donate",
+            "Donation successful." if problem is None else msg,
+            level="success" if problem is None else "warning",
+        )
 
 
 @configurator(blocking=True)
@@ -271,7 +273,15 @@ async def donate(session, event, stdin_fd, predetermined_input):
             )
         )
         wood_on_inventory = info["woodOnInventory"]
+        city_x = city.get("x") if city.get("x") is not None else city.get("islandXCoord")
+        city_y = city.get("y") if city.get("y") is not None else city.get("islandYCoord")
+        coords_str = (
+            " [{}:{}]".format(city_x, city_y)
+            if city_x not in (None, "") and city_y not in (None, "")
+            else ""
+        )
         info_text = "\n".join([
+            "City: {}{}".format(city["name"], coords_str),
             "{} lv.{}: {}".format(resource_name, resource["level"], res_status),
             "{} lv.{}: {}".format(tradegood_name, tradegood["level"], tg_status),
             "Wood in city: {} | Inventory: {} | Total: {}".format(
@@ -281,39 +291,64 @@ async def donate(session, event, stdin_fd, predetermined_input):
             ),
         ])
 
-        if not resourceUpgrading and not tradegoodUpgrading:
-            donation_type = await tui_select(
-                "Donate — Target",
-                [
-                    ("resource", "{} (lv.{} — {}%)".format(resource_name, resource["level"], res_pct)),
-                    ("tradegood", "{} (lv.{} — {}%)".format(tradegood_name, tradegood["level"], tg_pct)),
-                ],
-                subtitle="City: {}".format(city["name"]),
-                info=info_text,
+        target_choices = []
+        if not resourceUpgrading:
+            target_choices.append(
+                ("resource", "{} (lv.{} — {}%)".format(resource_name, resource["level"], res_pct))
             )
-            if donation_type is None:
-                return None
-            name = resource_name if donation_type == "resource" else tradegood_name
-        elif not resourceUpgrading:
-            donation_type = "resource"
-            name = resource_name
-        else:
-            donation_type = "tradegood"
-            name = tradegood_name
+        if not tradegoodUpgrading:
+            target_choices.append(
+                ("tradegood", "{} (lv.{} — {}%)".format(tradegood_name, tradegood["level"], tg_pct))
+            )
 
-        raw_amount = await tui_input(
-            "Donate to {}".format(name),
-            "Amount of wood (number, 'all', or 'half')",
-            subtitle="City: {}".format(city["name"]),
-            info=info_text,
-            default=0,
-            digit=True,
-            min_val=0,
-            max_val=woodAvailable,
-            additional_values=["all", "ALL", "All", "half", "HALF", "Half"],
-        )
-        if raw_amount is None:
+        def _validate_amount(val):
+            raw = str(val if val is not None else "").strip().lower()
+            if raw in ("all", "half"):
+                return None
+            if not raw.isdigit():
+                return "Enter a wood amount (0..{}), 'all', or 'half'.".format(
+                    addThousandSeparator(woodAvailable)
+                )
+            num = int(raw)
+            if num < 0 or num > woodAvailable:
+                return "Amount must be between 0 and {}.".format(
+                    addThousandSeparator(woodAvailable)
+                )
             return None
+
+        form_vals = await tui_form(
+            "Donate — Wood Donation",
+            [
+                Field(
+                    key="target",
+                    label="Target",
+                    kind="select",
+                    default=target_choices[0][0],
+                    required=True,
+                    choices=target_choices,
+                ),
+                Field(
+                    key="amount",
+                    label="Amount of wood",
+                    kind="text",
+                    default="0",
+                    required=True,
+                    validator=_validate_amount,
+                    help_text="Number (0..{}), 'all', or 'half'".format(
+                        addThousandSeparator(woodAvailable)
+                    ),
+                ),
+            ],
+            subtitle="Select mine and wood amount to donate",
+            info=info_text,
+            submit_label="Review Donation",
+        )
+        if form_vals is None:
+            return None
+
+        donation_type = form_vals["target"]
+        name = resource_name if donation_type == "resource" else tradegood_name
+        raw_amount = form_vals["amount"]
 
         if isinstance(raw_amount, str):
             lowered = raw_amount.strip().lower()
@@ -321,12 +356,14 @@ async def donate(session, event, stdin_fd, predetermined_input):
                 amount = woodAvailable
             elif lowered == "half":
                 amount = woodAvailable // 2
+            elif lowered.isdigit():
+                amount = int(lowered)
             else:
                 return None
         else:
             amount = int(raw_amount)
 
-        if amount == 0:
+        if amount <= 0 or amount > woodAvailable:
             return None
 
         proceed = await tui_confirm(

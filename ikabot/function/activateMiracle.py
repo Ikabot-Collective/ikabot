@@ -14,7 +14,7 @@ from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asInt
-from ikabot.helpers.tui import tui_confirm, tui_input, tui_message, tui_select
+from ikabot.helpers.tui import Field, tui_form, tui_message, tui_select
 from ikabot.helpers.varios import daysHoursMinutes, getDateTime, wait
 
 MAX_WONDER_ACTIVATION_LEVEL = 5
@@ -544,28 +544,97 @@ async def activateMiracle(session, event, stdin_fd, predetermined_input):
         )
         return None
 
-    island = await chooseIsland(islands)
-    if island is None:
+    sorted_islands = sorted(
+        islands, key=lambda x: (-x["wonderActivationLevel"], x["wonderName"])
+    )
+    letters = assign_shortcut_letters(sorted_islands)
+    islands_by_wonder = {}
+    island_choices = []
+    for isl, letter in zip(sorted_islands, letters):
+        w_key = str(isl["wonder"])
+        islands_by_wonder[w_key] = isl
+        tag = f"[{letter.upper()}] " if letter else ""
+        if isl["available"]:
+            status = "Ready"
+        else:
+            status = f"cooldown: {daysHoursMinutes(isl['available_in'])}"
+        label = f"{tag}{isl['wonderName']} (level {isl['wonderActivationLevel']}) — {status}"
+        island_choices.append((w_key, label))
+
+    def _miracle_info(vals):
+        isl = islands_by_wonder.get(vals.get("island"))
+        if isl is None:
+            return None
+        city_name = isl.get("ciudad", {}).get("name", "Unknown")
+        if isl["available"]:
+            status_line = "Status: READY to activate immediately"
+        else:
+            status_line = (
+                f"Status: On cooldown — available in {daysHoursMinutes(isl['available_in'])}"
+            )
+        return (
+            f"Wonder: {isl['wonderName']} (Level {isl['wonderActivationLevel']})\n"
+            f"Temple City: {city_name}\n"
+            f"{status_line}"
+        )
+
+    form = await tui_form(
+        "Activate Miracle",
+        [
+            Field(
+                "island",
+                "Miracle",
+                kind="select",
+                default=island_choices[0][0],
+                choices=island_choices,
+            ),
+            Field(
+                "activate_now",
+                "Activate immediately",
+                kind="bool",
+                default=True,
+                visible_when=lambda v: bool(
+                    islands_by_wonder.get(v["island"], {}).get("available")
+                ),
+                help_text="Trigger the first activation immediately (ready miracles only)",
+            ),
+            Field(
+                "iterations",
+                "Total activations",
+                kind="int",
+                default=1,
+                required=True,
+                min_val=1,
+                help_text="Total activations to perform (remaining activations run in background)",
+            ),
+        ],
+        subtitle="Select a miracle and configure activation count.",
+        info_fn=_miracle_info,
+        submit_label="Activate",
+    )
+    if form is None:
         return None
 
-    if island["available"]:
-        proceed = await tui_confirm(
-            "Activate Miracle",
-            "The miracle {} (level {}) will be activated now.\nProceed?".format(
-                island["wonderName"], island["wonderActivationLevel"]
-            ),
-            default=True,
-        )
-        if not proceed:
-            return None
+    island = islands_by_wonder[form["island"]]
+    total_iterations = int(form["iterations"])
+    activate_now = bool(form["activate_now"]) and bool(island["available"])
 
+    if activate_now:
         miracle_activation_result = await activateMiracleHttpCall(session, island)
-
         if miracle_activation_result[1][1][0] == "error":
             await tui_message(
                 "Activate Miracle",
                 "The miracle {} could not be activated.".format(island["wonderName"]),
                 level="error",
+            )
+            return None
+
+        remaining = total_iterations - 1
+        if remaining <= 0:
+            await tui_message(
+                "Activate Miracle",
+                "The miracle {} was activated.".format(island["wonderName"]),
+                level="success",
             )
             return None
 
@@ -578,114 +647,36 @@ async def activateMiracle(session, event, stdin_fd, predetermined_input):
                 wait_time = int(float(enddate)) - int(float(currentdate))
                 break
 
+        est_line = (
+            f"\nEstimated completion: {daysHoursMinutes(wait_time * remaining)}"
+            if wait_time > 0
+            else ""
+        )
         await tui_message(
             "Activate Miracle",
-            "The miracle {} was activated.".format(island["wonderName"]),
+            f"The miracle {island['wonderName']} was activated now.\n"
+            f"Scheduled {remaining} additional reactivation(s).{est_line}",
             level="success",
         )
+        return {
+            "session": session,
+            "wonder": str(island["wonder"]),
+            "iterations": remaining,
+        }
 
-        while True:
-            reactivate = await tui_confirm(
-                "Activate Miracle",
-                "Do you wish to activate {} again when it is finished?".format(
-                    island["wonderName"]
-                ),
-                default=False,
-            )
-            if not reactivate:
-                return None
-
-            iterations = await tui_input(
-                "Activate Miracle",
-                "How many times?",
-                subtitle="Enter how many additional times to reactivate (0 to cancel).",
-                digit=True,
-                min_val=0,
-            )
-            if iterations is None or iterations == 0:
-                return None
-
-            duration = wait_time * iterations
-            confirm_sched = await tui_confirm(
-                "Activate Miracle",
-                "It will finish in: {}\n\nProceed?".format(daysHoursMinutes(duration)),
-                default=True,
-            )
-            if confirm_sched is None:
-                return None
-            if not confirm_sched:
-                continue
-            break
-
-        await tui_message(
-            "Activate Miracle",
-            "Scheduled {} reactivation(s) for {}.".format(
-                iterations, island["wonderName"]
-            ),
-            level="success",
-        )
+    # Not activating immediately (either on cooldown or activate_now=False)
+    if island["available"]:
+        msg = f"Scheduled {total_iterations} activation(s) for {island['wonderName']}."
     else:
-        proceed = await tui_confirm(
-            "Activate Miracle",
-            "The miracle {} will be activated in {}.\nProceed?".format(
-                island["wonderName"], daysHoursMinutes(island["available_in"])
-            ),
-            default=True,
+        msg = (
+            f"Scheduled {total_iterations} activation(s) for {island['wonderName']} "
+            f"(first available in {daysHoursMinutes(island['available_in'])})."
         )
-        if not proceed:
-            return None
-
-        wait_time = island["available_in"]
-        iterations = 1
-
-        while True:
-            reactivate = await tui_confirm(
-                "Activate Miracle",
-                "The miracle {} will be activated once ready.\n"
-                "Do you wish to activate it again when it is finished?".format(
-                    island["wonderName"]
-                ),
-                default=False,
-            )
-            if reactivate is None:
-                return None
-            if reactivate:
-                extra = await tui_input(
-                    "Activate Miracle",
-                    "How many additional times?",
-                    subtitle="Enter 0 to activate only once when ready.",
-                    digit=True,
-                    min_val=0,
-                )
-                if extra is None:
-                    return None
-                if extra == 0:
-                    iterations = 1
-                    break
-
-                iterations = extra + 1
-                duration = wait_time * iterations
-                confirm_sched = await tui_confirm(
-                    "Activate Miracle",
-                    "It is not possible to calculate the exact time of finalization "
-                    "(at least: {}).\n\nProceed?".format(daysHoursMinutes(duration)),
-                    default=True,
-                )
-                if confirm_sched is None:
-                    return None
-                if not confirm_sched:
-                    iterations = 1
-                    continue
-            break
-
-        await tui_message(
-            "Activate Miracle",
-            "Scheduled {} activation(s) for {}.".format(
-                iterations, island["wonderName"]
-            ),
-            level="success",
-        )
-
+    await tui_message("Activate Miracle", msg, level="success")
     # the task looks for the island again: the saved config only holds the wonder type
-    return {"session": session, "wonder": str(island["wonder"]), "iterations": iterations}
+    return {
+        "session": session,
+        "wonder": str(island["wonder"]),
+        "iterations": total_iterations,
+    }
 

@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 from decimal import *
+from typing import Any, List, Mapping, Sequence, Tuple
 
 from ikabot import config
 from ikabot.config import *
@@ -155,6 +156,50 @@ def read(
     return read_input
 
 
+_TRADEGOOD_ABBREVIATIONS = {
+    "1": "(W)",
+    "2": "(M)",
+    "3": "(C)",
+    "4": "(S)",
+}
+
+
+def format_city_choices(
+    ids: Sequence[Any], cities: Mapping[Any, Mapping[str, Any]]
+) -> List[Tuple[str, str]]:
+    """Build consistently padded ``(city_id, label)`` choices for TUI pickers.
+
+    Each label uses ``name``, padded tradegood abbreviation ``(W)``/``(M)``/``(C)``/``(S)``,
+    and coordinates (when present), e.g. ``"Athens     (W) [10:10]"``.
+    """
+    city_ids = list(ids or [])
+    if not city_ids:
+        return []
+
+    decoded_names = {}
+    city_entries = {}
+    for cid in city_ids:
+        entry = cities.get(cid)
+        if entry is None:
+            entry = cities.get(str(cid), {})
+        city_entries[cid] = entry or {}
+        decoded_names[cid] = decodeUnicodeEscape(str((entry or {}).get("name", "")))
+
+    longest_name = max((len(n) for n in decoded_names.values()), default=0)
+
+    choices: List[Tuple[str, str]] = []
+    for cid in city_ids:
+        entry = city_entries[cid]
+        cname = decoded_names[cid]
+        tg = _TRADEGOOD_ABBREVIATIONS.get(str(entry.get("tradegood", "")), "")
+        coords = str(entry.get("coords", "") or "").strip()
+        pad = " " * (longest_name - len(cname) + 2)
+        tag_parts = [p for p in (tg, coords) if p]
+        label = f"{cname}{pad}{' '.join(tag_parts)}" if tag_parts else cname
+        choices.append((str(cid), label))
+    return choices
+
+
 async def chooseCity(session, foreign=False, *, title=None, allow_none=False):
     """Prompts the user to chose a city
     Parameters
@@ -183,25 +228,7 @@ async def chooseCity(session, foreign=False, *, title=None, allow_none=False):
     if is_interactive_tty():
         from ikabot.helpers.tui.components import tui_select
 
-        resources_abbreviations = {
-            "1": "(W)",
-            "2": "(M)",
-            "3": "(C)",
-            "4": "(S)",
-        }
-        decoded_names = {
-            city_id: decodeUnicodeEscape(cities[city_id]["name"]) for city_id in ids
-        }
-        longest_name = max((len(n) for n in decoded_names.values()), default=0)
-
-        choices = []
-        for city_id in ids:
-            cname = decoded_names[city_id]
-            tg = resources_abbreviations.get(str(cities[city_id].get("tradegood", "")), "")
-            coords = str(cities[city_id].get("coords", "") or "").strip()
-            pad = " " * (longest_name - len(cname) + 2)
-            label = f"{cname}{pad}{tg}" + (f"  {coords}" if coords else "")
-            choices.append((city_id, label))
+        choices = format_city_choices(ids, cities)
         if foreign:
             choices.append(("__foreign__", "Foreign city (enter island coordinates)"))
 
@@ -589,33 +616,10 @@ async def ignoreCities(session, msg=None, *, title=None, allow_none=False):
     if is_interactive_tty():
         from ikabot.helpers.tui.components import tui_multi_select
 
-        resources_abbreviations = {
-            "1": "(W)",
-            "2": "(M)",
-            "3": "(C)",
-            "4": "(S)",
-        }
-        decoded_names = {
-            cid: decodeUnicodeEscape(cities[cid]["name"]) for cid in cities_ids
-        }
-        longest_name = max((len(n) for n in decoded_names.values()), default=0)
-
-        choices = []
-        for cid in cities_ids:
-            city_data = cities[cid]
-            cname = decoded_names[cid]
-            tg_str = str(city_data.get("tradegood", ""))
-            tg_abbr = resources_abbreviations.get(tg_str, "")
-            tg_name = (
-                materials_names[int(tg_str)]
-                if tg_str.isdigit() and 0 <= int(tg_str) < len(materials_names)
-                else ""
-            )
-            coords = str(city_data.get("coords", "") or "").strip()
-            pad = " " * (longest_name - len(cname) + 2)
-            tag_parts = [p for p in (tg_abbr, tg_name, coords) if p]
-            label = f"{cname}{pad}{' '.join(tag_parts)}".rstrip()
-            choices.append((str(cid), label, False))
+        choices = [
+            (cid, label, False)
+            for cid, label in format_city_choices(cities_ids, cities)
+        ]
 
         ignored = await tui_multi_select(
             title or "Select Cities to Ignore",

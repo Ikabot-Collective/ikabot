@@ -75,51 +75,85 @@ class TestTavernManagerTask(unittest.IsolatedAsyncioTestCase):
         mock_mgr_cls.return_value.process_equilibrium.assert_not_awaited()
 
 
+@patch("ikabot.function.tavernManager.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
 class TestTavernManagerConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_cancel_at_mode_or_equilibrium_form_returns_none(self):
+    async def test_cancel_at_dynamic_form_returns_none(self, _mock_ids):
         from ikabot.function import tavernManager as mod
 
         session = MagicMock()
-        with patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await mod.tavernManager(session, None, None, []))
-
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="equilibrium"),
             patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None),
+            patch.object(mod.TavernManager, "set_tavern_simple", new_callable=AsyncMock) as mock_set,
+            patch.object(mod.TavernManager, "process_equilibrium", new_callable=AsyncMock) as mock_eq,
         ):
             self.assertIsNone(await mod.tavernManager(session, None, None, []))
+        mock_set.assert_not_awaited()
+        mock_eq.assert_not_awaited()
 
-        with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="equilibrium"),
-            patch.object(
-                mod,
-                "tui_form",
-                new_callable=AsyncMock,
-                return_value={"notification_mode": 2, "city_scope": "specific", "run_hours": 3},
-            ),
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None),
-        ):
+    async def test_dynamic_form_field_visibility_and_validation(self, _mock_ids):
+        from ikabot.function import tavernManager as mod
+
+        session = MagicMock()
+        captured = {}
+
+        async def fake_form(title, fields, **kwargs):
+            captured["fields"] = {f.key: f for f in fields}
+            captured["kwargs"] = kwargs
+            return None
+
+        with patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=fake_form):
             self.assertIsNone(await mod.tavernManager(session, None, None, []))
 
-    async def test_equilibrium_continuous_round_trip_preserves_check_now_false(self):
+        fields = captured["fields"]
+        # Set-mode visibility
+        self.assertTrue(fields["set_scope"].visible_when({"mode": "set"}))
+        self.assertFalse(fields["set_scope"].visible_when({"mode": "equilibrium"}))
+        self.assertEqual(fields["set_scope"].indent, 2)
+        self.assertTrue(fields["city"].visible_when({"mode": "set", "set_scope": "single"}))
+        self.assertFalse(fields["city"].visible_when({"mode": "set", "set_scope": "all"}))
+        self.assertFalse(fields["city"].visible_when({"mode": "equilibrium", "set_scope": "single"}))
+        self.assertTrue(fields["percentage"].visible_when({"mode": "set"}))
+        self.assertFalse(fields["percentage"].visible_when({"mode": "equilibrium"}))
+
+        # Equilibrium-mode visibility & validator
+        self.assertTrue(fields["notification_mode"].visible_when({"mode": "equilibrium"}))
+        self.assertFalse(fields["notification_mode"].visible_when({"mode": "set"}))
+        self.assertEqual(fields["notification_mode"].indent, 2)
+        self.assertTrue(fields["ignored_cities"].visible_when({"mode": "equilibrium", "eq_scope": "ignore"}))
+        self.assertFalse(fields["ignored_cities"].visible_when({"mode": "equilibrium", "eq_scope": "all"}))
+        self.assertEqual(fields["ignored_cities"].kind, "multi_select")
+        self.assertIsNotNone(fields["ignored_cities"].validator(["111", "222"]))
+        self.assertIsNone(fields["ignored_cities"].validator(["222"]))
+        self.assertEqual((fields["run_hours"].min_val, fields["run_hours"].max_val), (0, 24))
+
+        info_fn = captured["kwargs"]["info_fn"]
+        self.assertIn("Set Tavern Level", info_fn({"mode": "set", "set_scope": "all", "percentage": 75}))
+        self.assertIn("Equilibrium", info_fn({"mode": "equilibrium", "eq_scope": "ignore", "ignored_cities": ["222"], "run_hours": 4}))
+
+    async def test_equilibrium_continuous_round_trip_preserves_check_now_false(self, _mock_ids):
         from ikabot.function import tavernManager as mod
 
         session = MagicMock()
         sample_results = [{"name": "Alpha", "status": "OK", "pop": "100/100", "satisfaction": "10", "note": "Already optimal"}]
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="equilibrium"),
             patch.object(
                 mod,
                 "tui_form",
                 new_callable=AsyncMock,
-                return_value={"notification_mode": 1, "city_scope": "specific", "run_hours": 4},
-            ),
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+                return_value={
+                    "mode": "equilibrium",
+                    "notification_mode": 1,
+                    "eq_scope": "ignore",
+                    "ignored_cities": ["222"],
+                    "run_hours": 4,
+                },
+            ) as mock_form,
             patch.object(mod.TavernManager, "process_equilibrium", new_callable=AsyncMock, return_value=sample_results) as mock_eq,
             patch.object(mod, "tui_view", new_callable=AsyncMock) as mock_view,
         ):
             cfg = await mod.tavernManager(session, None, None, [])
 
+        mock_form.assert_awaited_once()
         mock_eq.assert_awaited_once_with(["111"], {"111": {"name": "Alpha"}})
         mock_view.assert_awaited_once()
         clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
@@ -131,54 +165,92 @@ class TestTavernManagerConfigurator(unittest.IsolatedAsyncioTestCase):
             prepared = await prepare_tavernManager(session, **clean_cfg)
         self.assertEqual(prepared, clean_cfg)
 
-    async def test_equilibrium_one_shot_returns_none(self):
+    async def test_equilibrium_one_shot_returns_none(self, _mock_ids):
         from ikabot.function import tavernManager as mod
 
         session = MagicMock()
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="equilibrium"),
             patch.object(
                 mod,
                 "tui_form",
                 new_callable=AsyncMock,
-                return_value={"notification_mode": 3, "city_scope": "all", "run_hours": 0},
+                return_value={
+                    "mode": "equilibrium",
+                    "notification_mode": 3,
+                    "eq_scope": "all",
+                    "ignored_cities": [],
+                    "run_hours": 0,
+                },
             ),
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES),
-            patch.object(mod.TavernManager, "process_equilibrium", new_callable=AsyncMock, return_value=[]),
+            patch.object(mod.TavernManager, "process_equilibrium", new_callable=AsyncMock, return_value=[]) as mock_eq,
             patch.object(mod, "tui_view", new_callable=AsyncMock) as mock_view,
         ):
             cfg = await mod.tavernManager(session, None, None, [])
         self.assertIsNone(cfg)
+        mock_eq.assert_awaited_once_with(["111", "222"], OWN_CITIES[1])
         mock_view.assert_awaited_once()
 
-    async def test_set_mode_single_city_and_cancel(self):
+    async def test_set_mode_single_and_all_cities(self, _mock_ids):
         from ikabot.function import tavernManager as mod
 
         session = MagicMock()
-        city = {"id": "111", "name": "Alpha"}
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=["set", "single"]),
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=75),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={"mode": "set", "set_scope": "single", "city": "111", "percentage": 75},
+            ),
             patch.object(mod.TavernManager, "set_tavern_simple", new_callable=AsyncMock, return_value=True) as mock_set,
             patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await mod.tavernManager(session, None, None, [])
         self.assertIsNone(cfg)
         mock_set.assert_awaited_once()
+        self.assertEqual(mock_set.call_args.args[0]["id"], "111")
+        self.assertEqual(mock_set.call_args.args[1], 75)
         mock_msg.assert_awaited_once()
 
-        # Cancel on confirm skips setting tavern
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=["set", "single"]),
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=75),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
-            patch.object(mod.TavernManager, "set_tavern_simple", new_callable=AsyncMock) as mock_set2,
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={"mode": "set", "set_scope": "all", "city": "111", "percentage": 50},
+            ),
+            patch.object(mod.TavernManager, "set_tavern_simple", new_callable=AsyncMock, return_value=True) as mock_set_all,
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             self.assertIsNone(await mod.tavernManager(session, None, None, []))
-        mock_set2.assert_not_awaited()
+        self.assertEqual(mock_set_all.await_count, 2)
+
+    async def test_interactive_tty_switches_to_equilibrium_mode(self, _mock_ids):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from ikabot.function import tavernManager as mod
+        from ikabot.helpers.tui import tui_form as real_tui_form
+
+        session = MagicMock()
+        with create_pipe_input() as pipe:
+            # Default mode="set". Press Space -> "equilibrium".
+            # Tab -> notification_mode (default 2), Tab -> eq_scope (default "all"),
+            # Tab -> run_hours (default "0"), Backspace + "3", Ctrl+S -> submit!
+            pipe.send_text(" \t\t\t\x7f3\x13")
+
+            async def tty_form(*args, **kwargs):
+                return await real_tui_form(*args, input=pipe, output=DummyOutput(), **kwargs)
+
+            with (
+                patch.object(mod, "tui_form", side_effect=tty_form),
+                patch.object(mod.TavernManager, "process_equilibrium", new_callable=AsyncMock, return_value=[]),
+                patch.object(mod, "tui_view", new_callable=AsyncMock),
+            ):
+                cfg = await mod.tavernManager(session, None, None, [])
+
+        self.assertEqual(
+            {k: v for k, v in cfg.items() if k != "session"},
+            {"run_hours": 3, "cities_ids": None, "notification_mode": 2, "check_now": False},
+        )
 
 
 if __name__ == "__main__":

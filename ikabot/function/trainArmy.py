@@ -7,8 +7,7 @@ import re
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.varios import *
 from ikabot.helpers.varios import addThousandSeparator
@@ -17,10 +16,7 @@ from ikabot.helpers.tui import (
     Field,
     tui_confirm,
     tui_form,
-    tui_input,
     tui_message,
-    tui_multi_select,
-    tui_select,
 )
 
 
@@ -381,6 +377,33 @@ async def do_trainArmy(session, city_id=None, type=None, rounds=None, repeat=0, 
     session.setStatus(msg)
 
 
+_REPLICATE_RESOURCE_MAP = {
+    "wine": "1",
+    "marble": "2",
+    "crystal": "3",
+    "sulfur": "4",
+}
+
+
+def _compute_training_cost(units):
+    cost = [0] * (len(materials_names_english) + 3)
+    for unit in units:
+        qty = int(unit.get("cantidad") or 0)
+        if qty <= 0:
+            continue
+        for i in range(len(materials_names_english)):
+            material_name = materials_names_english[i].lower()
+            if material_name in unit["costs"]:
+                cost[i] += unit["costs"][material_name] * qty
+        if "citizens" in unit["costs"]:
+            cost[len(materials_names_english) + 0] += unit["costs"]["citizens"] * qty
+        if "upkeep" in unit["costs"]:
+            cost[len(materials_names_english) + 1] += unit["costs"]["upkeep"] * qty
+        if "completiontime" in unit["costs"]:
+            cost[len(materials_names_english) + 2] += unit["costs"]["completiontime"] * qty
+    return cost
+
+
 @configurator
 async def trainArmy(session, event, stdin_fd, predetermined_input):
     """
@@ -391,28 +414,49 @@ async def trainArmy(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    train_choice = await tui_select(
+    all_ids, all_cities = await getIdsOfCities(session)
+    if not all_ids:
+        await tui_message("Train Army", "No cities found.", level="warning")
+        return None
+
+    city_opts = format_city_choices(all_ids, all_cities)
+
+    stage1 = await tui_form(
         "Train Army",
         [
-            ("troops", "Train Troops (Barracks)"),
-            ("ships", "Train Fleet (Shipyard)"),
+            Field(
+                "city",
+                "City",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                help_text="City whose barracks or shipyard will train the units",
+            ),
+            Field(
+                "unit_type",
+                "Unit type",
+                kind="select",
+                default="troops",
+                choices=[
+                    ("troops", "Troops (Barracks)"),
+                    ("ships", "Ships (Shipyard)"),
+                ],
+            ),
         ],
-        subtitle="Do you want to train troops or ships?",
-        allow_cancel=True,
-        cancel_label="Back",
+        subtitle="Select city and training building",
+        submit_label="Load Building",
     )
-    if train_choice is None:
+    if stage1 is None:
         return None
-    trainTroops = train_choice == "troops"
-    kind_label = "Troops" if trainTroops else "Fleet"
 
-    city = await chooseCity(
-        session,
-        title=f"Train {kind_label} — Select City",
-        allow_none=True,
-    )
-    if city is None:
-        return None
+    selected_city_id = str(stage1["city"])
+    trainTroops = stage1["unit_type"] == "troops"
+    kind_label = "Troops" if trainTroops else "Fleet"
+    building_label = "Barracks" if trainTroops else "Shipyard"
+
+    html = await session.get(city_url + selected_city_id)
+    city = getCity(html)
+    city_name = decodeUnicodeEscape(str(city.get("name", selected_city_id)))
 
     lookfor = "barracks" if trainTroops else "shipyard"
     for i in range(len(city["position"])):
@@ -428,7 +472,6 @@ async def trainArmy(session, event, stdin_fd, predetermined_input):
         return None
 
     data = await getBuildingInfo(session, city, trainTroops)
-
     units_info = data[2][1]
     units = generateArmyData(units_info)
 
@@ -440,248 +483,101 @@ async def trainArmy(session, event, stdin_fd, predetermined_input):
         )
         return None
 
-    tranings = []
-    countRepeat = 0
-    while True:
-        units = generateArmyData(units_info)
-        fields = [
+    other_ids = [cid for cid in all_ids if str(cid) != str(city["id"])]
+    other_city_opts = format_city_choices(other_ids, all_cities)
+    replicate_choices = [
+        ("none", "Do not replicate (this city only)"),
+        ("wine", "All wine cities"),
+        ("marble", "All marble cities"),
+        ("crystal", "All crystal cities"),
+        ("sulfur", "All sulfur cities"),
+        ("specific", "Select specific cities"),
+        ("all", "All cities"),
+    ]
+
+    breadcrumb = f"City: {city_name} | Building: {building_label}"
+
+    def _live_cost_info(vals):
+        preview_units = []
+        total_qty = 0
+        for idx, unit in enumerate(units):
+            q = vals.get(f"unit_{idx}")
+            qty = int(q) if isinstance(q, int) and q > 0 else 0
+            if qty > 0:
+                total_qty += qty
+                preview_units.append(dict(unit, cantidad=qty))
+        if not preview_units:
+            return "Selected: 0 units"
+        cost = _compute_training_cost(preview_units)
+        parts = [f"Selected: {addThousandSeparator(total_qty)}"]
+        for i in range(len(materials_names_english)):
+            if cost[i] > 0:
+                parts.append(f"{materials_names_english[i]}: {addThousandSeparator(cost[i])}")
+        if cost[len(materials_names_english) + 0] > 0:
+            parts.append(f"Citizens: {addThousandSeparator(cost[len(materials_names_english) + 0])}")
+        if cost[len(materials_names_english) + 2] > 0:
+            parts.append(f"Duration: {daysHoursMinutes(int(cost[len(materials_names_english) + 2]))}")
+        return " | ".join(parts)
+
+    fields = [
+        Field(
+            key=f"unit_{idx}",
+            label=unit["local_name"],
+            kind="int",
+            default=0,
+            min_val=0,
+            section=f"{kind_label} Quantities" if idx == 0 else None,
+        )
+        for idx, unit in enumerate(units)
+    ]
+    fields.extend(
+        [
             Field(
-                key=f"unit_{idx}",
-                label=unit["local_name"],
+                key="repeat_count",
+                label="Additional repeats",
                 kind="int",
                 default=0,
                 min_val=0,
-            )
-            for idx, unit in enumerate(units)
+                section="Schedule & Replication",
+                help_text="0 = train once, N = repeat N additional times",
+            ),
+            Field(
+                key="replicate_mode",
+                label="Replicate to cities",
+                kind="select",
+                default="none",
+                choices=replicate_choices,
+            ),
+            Field(
+                key="replicate_cities",
+                label="Specific cities",
+                kind="multi_select",
+                default=[],
+                choices=other_city_opts,
+                indent=2,
+                require_one=bool(other_city_opts),
+                visible_when=lambda v: v["replicate_mode"] == "specific",
+                help_text="Select other cities where this training will be replicated",
+            ),
         ]
-        form_vals = await tui_form(
-            f"Train {kind_label} — Round {len(tranings) + 1}",
-            fields,
-            subtitle=f"City: {city['name']} — Enter quantities to train (0 to skip)",
-            submit_label="Calculate Cost",
-        )
-        if form_vals is None:
-            return None
-
-        for idx, unit in enumerate(units):
-            val = form_vals.get(f"unit_{idx}")
-            unit["cantidad"] = int(val) if val is not None else 0
-
-        # calculate costs
-        cost = [0] * (len(materials_names_english) + 3)
-        for unit in units:
-            for i in range(len(materials_names_english)):
-                material_name = materials_names_english[i].lower()
-                if material_name in unit["costs"]:
-                    cost[i] += unit["costs"][material_name] * unit["cantidad"]
-
-            if "citizens" in unit["costs"]:
-                cost[len(materials_names_english) + 0] += (
-                    unit["costs"]["citizens"] * unit["cantidad"]
-                )
-            if "upkeep" in unit["costs"]:
-                cost[len(materials_names_english) + 1] += (
-                    unit["costs"]["upkeep"] * unit["cantidad"]
-                )
-            if "completiontime" in unit["costs"]:
-                cost[len(materials_names_english) + 2] += (
-                    unit["costs"]["completiontime"] * unit["cantidad"]
-                )
-
-        summary_lines = []
-        chosen_units = [u for u in units if u["cantidad"] > 0]
-        if chosen_units:
-            summary_lines.append("Units:")
-            for u in chosen_units:
-                summary_lines.append(
-                    f"  {u['local_name']}: {addThousandSeparator(u['cantidad'])}"
-                )
-            summary_lines.append("")
-        summary_lines.append("Total cost:")
-        for i in range(len(materials_names_english)):
-            if cost[i] > 0:
-                summary_lines.append(
-                    "  {}: {}".format(
-                        materials_names_english[i], addThousandSeparator(cost[i])
-                    )
-                )
-        if cost[len(materials_names_english) + 0] > 0:
-            summary_lines.append(
-                "  Citizens: {}".format(
-                    addThousandSeparator(cost[len(materials_names_english) + 0])
-                )
-            )
-        if cost[len(materials_names_english) + 1] > 0:
-            summary_lines.append(
-                "  Maintenance: {}".format(
-                    addThousandSeparator(cost[len(materials_names_english) + 1])
-                )
-            )
-        if cost[len(materials_names_english) + 2] > 0:
-            summary_lines.append(
-                "  Duration: {}".format(
-                    daysHoursMinutes(int(cost[len(materials_names_english) + 2]))
-                )
-            )
-        summary_lines.append("\nProceed with this round?")
-
-        proceed = await tui_confirm(
-            f"Train {kind_label} — Round {len(tranings) + 1} Cost",
-            "\n".join(summary_lines),
-            default=True,
-        )
-        if not proceed:
-            return None
-
-        tranings.append(units)
-
-        more_action = await tui_select(
-            f"Train {kind_label} — Additional Batches",
-            [
-                ("done", "Finish configuring batches"),
-                (
-                    "add_round",
-                    "Train another batch of troops" if trainTroops else "Train another batch of ships",
-                ),
-                ("repeat", "Repeat configured batches multiple times"),
-            ],
-            subtitle="Do you want to train more when this batch finishes?",
-            allow_cancel=True,
-            cancel_label="Cancel",
-        )
-        if more_action is None:
-            return None
-        if more_action == "add_round":
-            continue
-        if more_action == "repeat":
-            repeat_val = await tui_input(
-                f"Train {kind_label} — Repeat Count",
-                "Repeat how many additional times",
-                digit=True,
-                min_val=1,
-                default=1,
-            )
-            if repeat_val is None:
-                return None
-            countRepeat = int(repeat_val)
-            break
-        countRepeat = 0
-        break
-
-    replicate = await tui_confirm(
-        f"Train {kind_label} — Replicate",
-        "Do you want to replicate this training to other cities?",
-        default=False,
     )
-    if replicate is None:
+
+    form_vals = await tui_form(
+        f"Train {kind_label} — Quantities & Schedule",
+        fields,
+        subtitle="Enter quantities to train (0 to skip) and optional schedule/replication",
+        info=breadcrumb,
+        info_fn=_live_cost_info,
+        submit_label="Review Training",
+    )
+    if form_vals is None:
         return None
 
-    cityTrainings = []
-    if replicate:
-        ids, cities = await getIdsOfCities(session)
-        selected = await tui_select(
-            f"Train {kind_label} — Replicate Mode",
-            [
-                (1, "All wine cities"),
-                (2, "All marble cities"),
-                (3, "All crystal cities"),
-                (4, "All sulfur cities"),
-                (5, "Select specific cities"),
-                (6, "All cities"),
-            ],
-            subtitle="Choose which cities should replicate this training",
-            allow_cancel=True,
-            cancel_label="Cancel",
-        )
-        if selected is None:
-            return None
-        if selected in (1, 2, 3, 4):
-            cityTrainings = filterCitiesByResource(
-                cities, resourceMapping[selected], cityTrainings
-            )
-        elif selected == 5:
-            other_choices = []
-            for cid in ids:
-                if str(cid) == str(city["id"]):
-                    continue
-                cname = decodeUnicodeEscape(cities[cid]["name"])
-                tg = str(cities[cid].get("tradegood", ""))
-                if tg.isdigit() and 0 <= int(tg) < len(materials_names):
-                    lbl = f"{cname} ({materials_names[int(tg)]})"
-                else:
-                    lbl = cname
-                other_choices.append((str(cid), lbl, False))
-            if not other_choices:
-                await tui_message(
-                    f"Train {kind_label}",
-                    "No other cities available to replicate to.",
-                    level="warning",
-                )
-            else:
-                picked = await tui_multi_select(
-                    f"Train {kind_label} — Select Cities",
-                    other_choices,
-                    subtitle="Select cities where this training will be replicated",
-                    allow_cancel=True,
-                    require_one=False,
-                    confirm_label="Confirm",
-                )
-                if picked is None:
-                    return None
-                cityTrainings = list(picked)
-        elif selected == 6:
-            cityTrainings = list(ids)
+    for idx, unit in enumerate(units):
+        val = form_vals.get(f"unit_{idx}")
+        unit["cantidad"] = int(val) if val is not None else 0
 
-    # calculate if the city has enough resources
-    resourcesAvailable = city["availableResources"].copy()
-    resourcesAvailable.append(city["freeCitizens"])
-
-    for training in tranings:
-        for unit in training:
-            if unit["cantidad"] != 0:
-                for i in range(len(materials_names_english)):
-                    material_name = materials_names_english[i].lower()
-                    if material_name in unit["costs"]:
-                        resourcesAvailable[i] -= (
-                            unit["costs"][material_name] * unit["cantidad"]
-                        )
-
-                if "citizens" in unit["costs"]:
-                    resourcesAvailable[len(materials_names_english)] -= (
-                        unit["costs"]["citizens"] * unit["cantidad"]
-                    )
-
-    not_enough = [elem for elem in resourcesAvailable if elem < 0] != []
-
-    if not_enough:
-        short_lines = ["There are not enough resources in {}:".format(city["name"])]
-        for i in range(len(materials_names_english)):
-            if resourcesAvailable[i] < 0:
-                short_lines.append(
-                    "  {}: {}".format(
-                        materials_names[i],
-                        addThousandSeparator(resourcesAvailable[i] * -1),
-                    )
-                )
-
-        if resourcesAvailable[len(materials_names_english)] < 0:
-            short_lines.append(
-                "  Citizens: {}".format(
-                    addThousandSeparator(
-                        resourcesAvailable[len(materials_names_english)] * -1
-                    )
-                )
-            )
-        short_lines.append("\nProceed anyway?")
-
-        proceed_anyway = await tui_confirm(
-            f"Train {kind_label} — Insufficient Resources",
-            "\n".join(short_lines),
-            default=True,
-        )
-        if not proceed_anyway:
-            return None
-
+    tranings = [units]
     rounds = rounds_from_saved(tranings)
     if not rounds:
         await tui_message(
@@ -689,6 +585,109 @@ async def trainArmy(session, event, stdin_fd, predetermined_input):
             "No units selected.",
             level="warning",
         )
+        return None
+
+    countRepeat = int(form_vals.get("repeat_count") or 0)
+    replicate_mode = form_vals.get("replicate_mode", "none")
+
+    cityTrainings = []
+    if replicate_mode in _REPLICATE_RESOURCE_MAP:
+        cityTrainings = filterCitiesByResource(
+            all_cities, _REPLICATE_RESOURCE_MAP[replicate_mode], cityTrainings
+        )
+    elif replicate_mode == "specific":
+        cityTrainings = list(form_vals.get("replicate_cities") or [])
+    elif replicate_mode == "all":
+        cityTrainings = list(all_ids)
+
+    cost = _compute_training_cost(units)
+
+    # calculate if the city has enough resources
+    resourcesAvailable = city["availableResources"].copy()
+    resourcesAvailable.append(city["freeCitizens"])
+    for unit in units:
+        if unit["cantidad"] != 0:
+            for i in range(len(materials_names_english)):
+                material_name = materials_names_english[i].lower()
+                if material_name in unit["costs"]:
+                    resourcesAvailable[i] -= (
+                        unit["costs"][material_name] * unit["cantidad"]
+                    )
+            if "citizens" in unit["costs"]:
+                resourcesAvailable[len(materials_names_english)] -= (
+                    unit["costs"]["citizens"] * unit["cantidad"]
+                )
+
+    not_enough = [elem for elem in resourcesAvailable if elem < 0] != []
+
+    summary_lines = ["Units:"]
+    for u in units:
+        if u["cantidad"] > 0:
+            summary_lines.append(
+                f"  {u['local_name']}: {addThousandSeparator(u['cantidad'])}"
+            )
+    summary_lines.append("")
+    summary_lines.append("Total cost:")
+    for i in range(len(materials_names_english)):
+        if cost[i] > 0:
+            summary_lines.append(
+                "  {}: {}".format(
+                    materials_names_english[i], addThousandSeparator(cost[i])
+                )
+            )
+    if cost[len(materials_names_english) + 0] > 0:
+        summary_lines.append(
+            "  Citizens: {}".format(
+                addThousandSeparator(cost[len(materials_names_english) + 0])
+            )
+        )
+    if cost[len(materials_names_english) + 1] > 0:
+        summary_lines.append(
+            "  Maintenance: {}".format(
+                addThousandSeparator(cost[len(materials_names_english) + 1])
+            )
+        )
+    if cost[len(materials_names_english) + 2] > 0:
+        summary_lines.append(
+            "  Duration: {}".format(
+                daysHoursMinutes(int(cost[len(materials_names_english) + 2]))
+            )
+        )
+    if countRepeat > 0:
+        summary_lines.append(f"  Repeats: {countRepeat} additional time(s)")
+    if replicate_mode != "none":
+        summary_lines.append(f"  Replication: {replicate_mode}")
+
+    if not_enough:
+        summary_lines.append("")
+        summary_lines.append(f"Warning — insufficient resources in {city_name}:")
+        for i in range(len(materials_names_english)):
+            if resourcesAvailable[i] < 0:
+                summary_lines.append(
+                    "  {}: {}".format(
+                        materials_names[i],
+                        addThousandSeparator(resourcesAvailable[i] * -1),
+                    )
+                )
+        if resourcesAvailable[len(materials_names_english)] < 0:
+            summary_lines.append(
+                "  Citizens: {}".format(
+                    addThousandSeparator(
+                        resourcesAvailable[len(materials_names_english)] * -1
+                    )
+                )
+            )
+        summary_lines.append("\nProceed anyway?")
+    else:
+        summary_lines.append("\nProceed with this training?")
+
+    confirmed = await tui_confirm(
+        f"Train {kind_label} — Confirm",
+        "\n".join(summary_lines),
+        info=breadcrumb,
+        default=True,
+    )
+    if not confirmed:
         return None
 
     # Filter replicate_to to cities that actually have the required building

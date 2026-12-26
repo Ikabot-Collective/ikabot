@@ -60,17 +60,36 @@ class TestPrepare(unittest.IsolatedAsyncioTestCase):
 @patch("ikabot.function.modifyProduction.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
 class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
-    async def test_academy_configurator_filters_subset_lacking_academy(self, *_):
+    async def test_academy_configurator_dynamic_form_and_building_filter(self, *_):
         from ikabot.function import modifyProduction as mod
 
         session = MagicMock()
-        # User selects subset ["111", "333"] (333 has no academy)
+        captured = {}
+
+        async def fake_form(title, fields, **kwargs):
+            captured["title"] = title
+            captured["fields"] = {f.key: f for f in fields}
+            captured["kwargs"] = kwargs
+            return {"city_scope": "select", "cities": ["111", "333"], "percentage": 75}
+
         with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "333"], {})),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=75),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=fake_form) as mock_form,
             patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             cfg = await mod.modifyAcademyWorkers(session, None, None, [])
+
+        mock_form.assert_awaited_once()
+        fields = captured["fields"]
+        self.assertEqual(fields["cities"].kind, "multi_select")
+        self.assertTrue(fields["cities"].require_one)
+        self.assertEqual(fields["cities"].indent, 2)
+        self.assertFalse(fields["cities"].visible_when({"city_scope": "all"}))
+        self.assertTrue(fields["cities"].visible_when({"city_scope": "select"}))
+        self.assertEqual([c[0] for c in fields["cities"].choices], ["111", "222", "333"])
+        info_fn = captured["kwargs"]["info_fn"]
+        self.assertIn("All 3 cities", info_fn({"city_scope": "all", "percentage": 100}))
+        self.assertIn("2/3", info_fn({"city_scope": "select", "cities": ["111", "333"], "percentage": 75}))
+
         self.assertEqual(cfg["cities_ids"], ["111"])
         self.assertIs(cfg["show_results"], True)
         self.assertTrue(mod.modifyAcademyWorkers._blocking)
@@ -78,17 +97,41 @@ class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
         prepared = await prepare_modifyAcademyWorkers(session, **clean_cfg)
         self.assertEqual(prepared, {"cities_ids": ["111"], "percentage": 75})
 
-    async def test_temple_configurator_filters_subset_lacking_temple(self, *_):
+        # All cities scope returns cities_ids=None
+        with patch.object(
+            mod,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={"city_scope": "all", "cities": [], "percentage": 80},
+        ):
+            cfg_all = await mod.modifyAcademyWorkers(session, None, None, [])
+        self.assertIsNone(cfg_all["cities_ids"])
+        self.assertEqual(cfg_all["percentage"], 80)
+
+    async def test_temple_configurator_dynamic_form_and_building_filter(self, *_):
         from ikabot.function import modifyProduction as mod
 
         session = MagicMock()
-        # User selects subset ["111", "222"] (222 has no temple)
+        captured = {}
+
+        async def fake_form(title, fields, **kwargs):
+            captured["fields"] = {f.key: f for f in fields}
+            return {"city_scope": "select", "cities": ["111", "222"], "percentage": 50}
+
         with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=50),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=fake_form) as mock_form,
             patch.object(mod, "tui_message", new_callable=AsyncMock),
         ):
             cfg = await mod.modifyTempleWorkers(session, None, None, [])
+
+        mock_form.assert_awaited_once()
+        fields = captured["fields"]
+        self.assertEqual(fields["cities"].kind, "multi_select")
+        self.assertTrue(fields["cities"].require_one)
+        self.assertEqual(fields["cities"].indent, 2)
+        self.assertFalse(fields["cities"].visible_when({"city_scope": "all"}))
+        self.assertTrue(fields["cities"].visible_when({"city_scope": "select"}))
+
         self.assertEqual(cfg["cities_ids"], ["111"])
         self.assertIs(cfg["show_results"], True)
         self.assertTrue(mod.modifyTempleWorkers._blocking)
@@ -101,28 +144,57 @@ class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
 
         session = MagicMock()
         with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["222", "333"], {})),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=50),
+            patch.object(
+                mod,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={"city_scope": "select", "cities": ["222", "333"], "percentage": 50},
+            ),
             patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await mod.modifyTempleWorkers(session, None, None, [])
         self.assertIsNone(cfg)
         mock_msg.assert_awaited_once()
 
-    async def test_modify_production_configurator_round_trip_and_overcharge(self, *_):
+    async def test_modify_production_dynamic_form_round_trip_and_overcharge(self, *_):
         from ikabot.function import modifyProduction as mod
 
         session = MagicMock()
         self.assertTrue(mod.modifyProduction._blocking)
+        captured = {}
+
+        async def fake_form(title, fields, **kwargs):
+            captured["fields"] = {f.key: f for f in fields}
+            captured["kwargs"] = kwargs
+            return {
+                "city_scope": "select",
+                "cities": ["111", "222"],
+                "resources": "wood",
+                "percentage": 100,
+                "overcharge": True,
+            }
 
         # 100% with overcharge=True on subset
-        with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "222"], {})),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="wood"),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=100),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
-        ):
+        with patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=fake_form) as mock_form:
             cfg = await mod.modifyProduction(session, None, None, [])
+        mock_form.assert_awaited_once()
+
+        fields = captured["fields"]
+        self.assertEqual(fields["cities"].kind, "multi_select")
+        self.assertTrue(fields["cities"].require_one)
+        self.assertEqual(fields["cities"].indent, 2)
+        self.assertFalse(fields["cities"].visible_when({"city_scope": "all"}))
+        self.assertTrue(fields["cities"].visible_when({"city_scope": "select"}))
+        self.assertEqual(fields["overcharge"].indent, 2)
+        self.assertTrue(fields["overcharge"].visible_when({"percentage": 100}))
+        self.assertFalse(fields["overcharge"].visible_when({"percentage": 60}))
+        self.assertFalse(fields["overcharge"].visible_when({"percentage": None}))
+        info_txt = captured["kwargs"]["info_fn"](
+            {"city_scope": "select", "cities": ["111", "222"], "resources": "wood", "percentage": 100, "overcharge": True}
+        )
+        self.assertIn("2/3", info_txt)
+        self.assertIn("+ overcharge", info_txt)
+
         self.assertEqual(
             {k: v for k, v in cfg.items() if k != "session"},
             {"cities_ids": ["111", "222"], "resources": "wood", "percentage": 100, "overcharge": True, "show_results": True},
@@ -130,61 +202,56 @@ class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
         prepared = await prepare_modifyProduction(session, **{k: v for k, v in cfg.items() if k != "session"})
         self.assertEqual(prepared, {"cities_ids": ["111", "222"], "resources": "wood", "percentage": 100, "overcharge": True})
 
-        # <100% skips overcharge prompt and sets overcharge=False (all cities -> cities_ids=None)
-        with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111", "222", "333"], {})),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="both"),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=60),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock) as mock_confirm,
+        # <100% forces overcharge=False and all cities -> cities_ids=None
+        with patch.object(
+            mod,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={
+                "city_scope": "all",
+                "cities": [],
+                "resources": "both",
+                "percentage": 60,
+                "overcharge": True,
+            },
         ):
             cfg2 = await mod.modifyProduction(session, None, None, [])
-        mock_confirm.assert_not_awaited()
         prepared2 = await prepare_modifyProduction(session, **{k: v for k, v in cfg2.items() if k != "session"})
         self.assertEqual(prepared2, {"cities_ids": None, "resources": "both", "percentage": 60, "overcharge": False})
+
+    async def test_modify_production_interactive_tty_dynamic_form(self, *_):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from ikabot.function import modifyProduction as mod
+        from ikabot.helpers.tui import tui_form as real_tui_form
+
+        session = MagicMock()
+        with create_pipe_input() as pipe:
+            # Default: city_scope="all", resources="both", percentage=100, overcharge=False
+            # Switch city_scope -> "select" (Space), Tab -> cities multi_select,
+            # Space (select 111), Tab -> resources, Space -> "wood", Tab -> percentage (keep 100),
+            # Tab -> overcharge, Space -> True, Ctrl+S -> submit!
+            pipe.send_text(" \t \t \t\t \x13")
+
+            async def tty_form(*args, **kwargs):
+                return await real_tui_form(*args, input=pipe, output=DummyOutput(), **kwargs)
+
+            with patch.object(mod, "tui_form", side_effect=tty_form):
+                cfg = await mod.modifyProduction(session, None, None, [])
+
+        self.assertEqual(
+            {k: v for k, v in cfg.items() if k != "session"},
+            {"cities_ids": ["111"], "resources": "wood", "percentage": 100, "overcharge": True, "show_results": True},
+        )
 
     async def test_all_three_configurators_cancel_cleanly(self, *_):
         from ikabot.function import modifyProduction as mod
 
         session = MagicMock()
 
-        # modifyProduction cancel points
-        with patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None):
+        with patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await mod.modifyProduction(session, None, None, []))
-        with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
-        with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="both"),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
-        with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="both"),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=100),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
-
-        # modifyAcademyWorkers cancel points
-        with patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await mod.modifyAcademyWorkers(session, None, None, []))
-        with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.modifyAcademyWorkers(session, None, None, []))
-
-        # modifyTempleWorkers cancel points
-        with patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await mod.modifyTempleWorkers(session, None, None, []))
-        with (
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {})),
-            patch.object(mod, "tui_input", new_callable=AsyncMock, return_value=None),
-        ):
             self.assertIsNone(await mod.modifyTempleWorkers(session, None, None, []))
 
 

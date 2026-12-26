@@ -670,7 +670,10 @@ def test_importExportCookie_uses_import_ikariam_cookie_and_session_data(capsys):
     proxy = ProxyWithoutS()
     with (
         patch.object(
-            importExportCookie, "tui_input", new_callable=AsyncMock, return_value="ikariam=good-cookie"
+            importExportCookie,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={"cookie": "ikariam=good-cookie"},
         ),
         patch.object(importExportCookie, "tui_message", new_callable=AsyncMock),
     ):
@@ -681,7 +684,10 @@ def test_importExportCookie_uses_import_ikariam_cookie_and_session_data(capsys):
     # Invalid cookie path
     with (
         patch.object(
-            importExportCookie, "tui_input", new_callable=AsyncMock, return_value="bad-cookie"
+            importExportCookie,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={"cookie": "bad-cookie"},
         ),
         patch.object(importExportCookie, "tui_message", new_callable=AsyncMock),
     ):
@@ -689,9 +695,30 @@ def test_importExportCookie_uses_import_ikariam_cookie_and_session_data(capsys):
     assert proxy.imported == ["good-cookie", "bad-cookie"]
     assert proxy.get_calls == 1  # did not call session.get() on failure
 
-    # Export cookie path (reads via getSessionData, no session.s)
+    # Dynamic single-screen configurator form (import + export + cancel)
+    captured_iec = {}
+
+    async def _cap_iec(title, fields, **kwargs):
+        captured_iec["fields"] = list(fields)
+        return None
+
+    with patch.object(importExportCookie, "tui_form", new_callable=AsyncMock, side_effect=_cap_iec):
+        assert asyncio.run(importExportCookie.importExportCookie(proxy, None, None, [])) is None
+    iec_by_key = {f.key: f for f in captured_iec["fields"]}
+    assert iec_by_key["cookie"].indent == 2
+    assert iec_by_key["cookie"].required is True
+    assert iec_by_key["cookie"].visible_when({"action": "import"}) is True
+    assert iec_by_key["cookie"].visible_when({"action": "export"}) is False
+
+    # Export cookie path via configurator (reads via getSessionData, no session.s)
     viewed_export = []
     with (
+        patch.object(
+            importExportCookie,
+            "tui_form",
+            new_callable=AsyncMock,
+            return_value={"action": "export", "cookie": ""},
+        ),
         patch.object(
             importExportCookie,
             "tui_view",
@@ -702,7 +729,7 @@ def test_importExportCookie_uses_import_ikariam_cookie_and_session_data(capsys):
             importExportCookie, "tui_confirm", new_callable=AsyncMock, return_value=False
         ),
     ):
-        asyncio.run(importExportCookie.exportCookie(proxy))
+        asyncio.run(importExportCookie.importExportCookie(proxy, None, None, []))
     assert any("ikariam=exported-ck-999" in b for b in viewed_export)
 
 

@@ -12,11 +12,8 @@ from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, asId, asInt, requireNotifications
 from ikabot.helpers.tui import (
     Field,
-    tui_confirm,
     tui_form,
-    tui_input,
     tui_message,
-    tui_select,
 )
 from ikabot.helpers.varios import getDateTime, wait
 
@@ -232,100 +229,100 @@ async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
         if await checkTelegramData(session) is False:
             return None
 
-        mode = await tui_select(
-            "Search for Island Spaces",
-            [
-                ("own", "Search all islands I have colonised"),
-                ("custom", "Search a specific set of islands [X:Y]"),
-            ],
-            subtitle="Do you want to search for spaces on your islands or a specific set of islands?",
-            allow_cancel=True,
-            cancel_label="Back",
-        )
-        if mode is None:
-            return None
-
+        defaults = {
+            "mode": "own",
+            "x": "",
+            "y": "",
+            "waiting_time": 20,
+            "notify_fights": False,
+        }
+        subtitle = "Configure which islands to monitor, scan interval, and fight alerts."
         islandList = []
         added_coords = []
-        if mode == "custom":
-            while True:
-                info = (
-                    "Added islands: " + ", ".join(f"[{c}]" for c in added_coords)
-                    if added_coords
-                    else None
-                )
-                coords_form = await tui_form(
-                    "Search for Island Spaces — Island Coordinates",
-                    [
-                        Field(
-                            "x",
-                            "Coordinate X",
-                            kind="int",
-                            required=True,
-                            min_val=0,
-                            max_val=100,
-                        ),
-                        Field(
-                            "y",
-                            "Coordinate Y",
-                            kind="int",
-                            required=True,
-                            min_val=0,
-                            max_val=100,
-                        ),
-                    ],
-                    subtitle="Enter the coordinates [X:Y] of an island to monitor.",
-                    info=info,
-                    submit_label="Add Island",
-                )
-                if coords_form is None:
-                    if not islandList:
-                        return None
-                    break
 
-                coord_str = f"{coords_form['x']}:{coords_form['y']}"
+        while True:
+            form = await tui_form(
+                "Search for Island Spaces",
+                [
+                    Field(
+                        "mode",
+                        "Island scope",
+                        kind="select",
+                        default=defaults["mode"],
+                        choices=[
+                            ("own", "All colonised islands"),
+                            ("custom", "Custom island [X:Y]"),
+                        ],
+                    ),
+                    Field(
+                        "x",
+                        "Coordinate X",
+                        kind="int",
+                        default=defaults["x"],
+                        required=True,
+                        min_val=0,
+                        max_val=100,
+                        indent=2,
+                        visible_when=lambda v: v["mode"] == "custom",
+                    ),
+                    Field(
+                        "y",
+                        "Coordinate Y",
+                        kind="int",
+                        default=defaults["y"],
+                        required=True,
+                        min_val=0,
+                        max_val=100,
+                        indent=2,
+                        visible_when=lambda v: v["mode"] == "custom",
+                    ),
+                    Field(
+                        "waiting_time",
+                        "Search interval (minutes)",
+                        kind="int",
+                        default=defaults["waiting_time"],
+                        required=True,
+                        min_val=3,
+                        help_text="Minutes between scans (minimum 3)",
+                    ),
+                    Field(
+                        "notify_fights",
+                        "Notify on fights",
+                        kind="bool",
+                        default=defaults["notify_fights"],
+                        help_text="Alert when a fight starts or stops on monitored islands",
+                    ),
+                ],
+                subtitle=subtitle,
+                submit_label="Start Search",
+            )
+            if form is None:
+                return None
+
+            defaults = {
+                "mode": form["mode"],
+                "x": form["x"] if form["x"] is not None else "",
+                "y": form["y"] if form["y"] is not None else "",
+                "waiting_time": form["waiting_time"],
+                "notify_fights": bool(form["notify_fights"]),
+            }
+
+            if form["mode"] == "custom":
+                coord_str = f"{form['x']}:{form['y']}"
                 try:
                     island_id = str(await islandIdFromCoords(session, coord_str))
                 except ValueError as err:
-                    await tui_message(
-                        "Search for Island Spaces",
-                        str(err),
-                        level="error",
-                    )
+                    subtitle = f"Error: {err} — please correct coordinates and try again."
                     continue
+                islandList = [island_id]
+                added_coords = [coord_str]
+            else:
+                islandList = []
+                added_coords = []
+            break
 
-                if island_id not in islandList:
-                    islandList.append(island_id)
-                    added_coords.append(coord_str)
-
-                add_more = await tui_confirm(
-                    "Search for Island Spaces",
-                    f"Added island [{coord_str}] ({len(islandList)} selected). Add another island?",
-                    default=False,
-                )
-                if add_more is None:
-                    return None
-                if not add_more:
-                    break
-
-        check_time = await tui_input(
-            "Search for Island Spaces",
-            "Search interval (minutes)",
-            subtitle="How frequently should the islands be searched in minutes? (minimum is 3)",
-            digit=True,
-            min_val=3,
-        )
-        if check_time is None:
-            return None
-
-        notify_fights = await tui_confirm(
-            "Search for Island Spaces",
-            "Do you wish to be notified when a fight breaks out and stops on a city on these islands?",
-            default=False,
-        )
-        if notify_fights is None:
-            return None
-        fights = "y" if notify_fights else "n"
+        check_time = form["waiting_time"]
+        fights = "y" if form["notify_fights"] else "n"
 
         target_desc = (
             "all colonised islands"

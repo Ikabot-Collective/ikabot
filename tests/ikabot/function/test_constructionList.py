@@ -356,6 +356,8 @@ class TestConstructionAsyncHelpers(unittest.IsolatedAsyncioTestCase):
         city = {
             "id": "100",
             "name": "Capital",
+            "x": "10",
+            "y": "20",
             "endUpgradeTime": 0,
             "availableResources": [0, 0, 0, 0, 0],
             "position": [
@@ -370,7 +372,24 @@ class TestConstructionAsyncHelpers(unittest.IsolatedAsyncioTestCase):
             "targets": [{"upgradeTo": 2, "requested": 2, "costs": [100, 0, 50, 0, 0], "missing": [100, 0, 50, 0, 0], "times": [60]}],
             "steps": [{"time": 60}],
         }
+        own = (["100", "101"], {"100": {"name": "Capital", "tradegood": 2}, "101": {"name": "WoodCity", "tradegood": 0}})
+        wood_city = {"id": "101", "name": "WoodCity", "availableResources": [500, 0, 500, 0, 0]}
         session = MagicMock()
+        session.get = AsyncMock(return_value="<html></html>")
+
+        captured = {}
+
+        async def fake_transport_form(title, fields, **kwargs):
+            captured["fields"] = {f.key: f for f in fields}
+            captured["info_fn"] = kwargs.get("info_fn")
+            return {
+                "action": "transport",
+                "use_freighters": False,
+                "use_rounding": True,
+                "providers_0": ["101"],
+                "providers_2": [],
+                "expand_if_short": True,
+            }
 
         # Partial empty origins: wood has provider 101, marble is empty []
         with (
@@ -378,18 +397,35 @@ class TestConstructionAsyncHelpers(unittest.IsolatedAsyncioTestCase):
             patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(target)])),
             patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
             patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
-            patch.object(construction, "sendResourcesMenu", new_callable=AsyncMock, return_value=({0: [{"id": "101"}], 2: []}, True)),
-            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=[True, True]),
-            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=False),
+            patch.object(construction, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(construction, "getCity", return_value=wood_city),
+            patch.object(construction, "tui_form", new_callable=AsyncMock, side_effect=fake_transport_form),
             patch.object(construction, "tui_message", new_callable=AsyncMock),
         ):
             cfg = await construction.constructionList(session, None, None, [])
+
+        # Dynamic transport form checks: persistent breadcrumb + conditional shortfall toggle
+        info_txt = captured["info_fn"](
+            {"action": "transport", "providers_0": ["101"], "providers_2": []}
+        )
+        self.assertIn("City: Capital [10:20]", info_txt)
+        self.assertIn("Town Hall", info_txt)
+        fields = captured["fields"]
+        self.assertTrue(
+            fields["expand_if_short"].visible_when(
+                {"action": "transport", "providers_0": ["101"], "providers_2": []}
+            )
+        )
+        self.assertFalse(
+            fields["expand_if_short"].visible_when(
+                {"action": "transport", "providers_0": ["101"], "providers_2": ["101"]}
+            )
+        )
 
         self.assertEqual(cfg["buildings"][0]["transport"]["origins"], {"wood": ["101"]})
         self.assertNotIn("marble", cfg["buildings"][0]["transport"]["origins"])
 
         # Round-trip through prepare_constructionList succeeds!
-        own = (["100", "101"], {"100": {"name": "Capital"}, "101": {"name": "WoodCity"}})
         clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
         with (
             patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=own),
@@ -399,19 +435,32 @@ class TestConstructionAsyncHelpers(unittest.IsolatedAsyncioTestCase):
             prepared = await construction.prepare_constructionList(session, **clean_cfg)
         self.assertEqual(prepared["buildings"][0]["transport"]["origins"], {"wood": ["101"]})
 
-        # All-empty origins: transport key must be omitted completely
+        # All-empty origins with expand_if_short=True: transport key must be omitted completely
         with (
             patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
             patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(target)])),
             patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
             patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_result),
-            patch.object(construction, "sendResourcesMenu", new_callable=AsyncMock, return_value=({0: [], 2: []}, True)),
-            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=[True, True]),
-            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=False),
+            patch.object(construction, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(construction, "getCity", return_value=wood_city),
+            patch.object(
+                construction,
+                "tui_form",
+                new_callable=AsyncMock,
+                return_value={
+                    "action": "transport",
+                    "use_freighters": False,
+                    "use_rounding": True,
+                    "providers_0": [],
+                    "providers_2": [],
+                    "expand_if_short": True,
+                },
+            ),
             patch.object(construction, "tui_message", new_callable=AsyncMock),
         ):
             cfg2 = await construction.constructionList(session, None, None, [])
         self.assertNotIn("transport", cfg2["buildings"][0])
+        self.assertIs(cfg2["expand"], True)
 
     async def test_session_expired_reraises_without_sending_bot_alert(self):
         from ikabot.web.session import SessionExpiredError
@@ -460,6 +509,8 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
         return {
             "id": "100",
             "name": "Capital",
+            "x": "10",
+            "y": "20",
             "endUpgradeTime": 0,
             "availableResources": [5000, 0, 5000, 0, 0],
             "position": [
@@ -477,14 +528,31 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
         city = self._sample_city()
         session = MagicMock()
         session.get = AsyncMock(return_value="<html></html>")
+        captured = {}
+
+        async def fake_form(title, fields, **kwargs):
+            captured["fields"] = {f.key: f for f in fields}
+            captured["info_fn"] = kwargs.get("info_fn")
+            return None
+
         with (
             patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
             patch.object(construction, "getCity", return_value=city),
-            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=None),
+            patch.object(construction, "tui_form", new_callable=AsyncMock, side_effect=fake_form),
         ):
             self.assertIsNone(await construction.constructionList(session, None, None, []))
 
-    async def test_cancel_at_order_or_confirm_returns_none(self):
+        fields = captured["fields"]
+        self.assertTrue(fields["position"].visible_when({"action": "upgrade"}))
+        self.assertFalse(fields["position"].visible_when({"action": "new"}))
+        self.assertTrue(fields["empty_plot"].visible_when({"action": "new"}))
+        self.assertFalse(fields["empty_plot"].visible_when({"action": "upgrade"}))
+        bc = captured["info_fn"]({"action": "upgrade", "position": 0, "target_level": 7})
+        self.assertIn("City: Capital [10:20]", bc)
+        self.assertIn("Town Hall", bc)
+        self.assertIn("Queued: 0 building(s)", bc)
+
+    async def test_cancel_at_order_or_transport_form_returns_none(self):
         city = self._sample_city()
         targets = [
             {"position": 0, "building": "townHall", "name": "Town Hall", "new": False, "level": 5, "upgradeTo": 6, "item": 0, "transport": None},
@@ -493,17 +561,19 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
         plan_single = {"targets": [{"upgradeTo": 6, "requested": 6, "costs": [100, 0, 0, 0, 0], "missing": [0, 0, 0, 0, 0], "times": [60]}], "steps": [{"time": 60}]}
         session = MagicMock()
 
-        # Cancel on order select
+        # Cancel on order select (verifies persistent breadcrumb in info)
         with (
             patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
             patch.object(construction, "choose_places", new_callable=AsyncMock, return_value=(city, [dict(t) for t in targets])),
             patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
             patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=plan_single),
-            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=None),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=None) as mock_order,
         ):
             self.assertIsNone(await construction.constructionList(session, None, None, []))
+        self.assertIn("City: Capital [10:20]", mock_order.call_args.kwargs["info"])
+        self.assertIn("Queued: 2 building(s)", mock_order.call_args.kwargs["info"])
 
-        # Cancel on resource provider multi-select propagates cleanly
+        # Cancel on consolidated missing-resource transport tui_form returns None cleanly
         missing_plan = {
             "targets": [{"upgradeTo": 6, "requested": 6, "costs": [9000, 0, 0, 0, 0], "missing": [4000, 0, 0, 0, 0], "times": [60]}],
             "steps": [{"time": 60}],
@@ -518,9 +588,7 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
             patch.object(construction, "plan_steps", new_callable=AsyncMock, return_value=missing_plan),
             patch.object(construction, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
             patch.object(construction, "getCity", return_value=wood_city),
-            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=[True, True]),
-            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value=False),
-            patch.object(construction, "tui_multi_select", new_callable=AsyncMock, return_value=None),
+            patch.object(construction, "tui_form", new_callable=AsyncMock, return_value=None),
         ):
             self.assertIsNone(await construction.constructionList(session, None, None, []))
 
@@ -544,11 +612,15 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
                 steps.append({"time": 60})
             return {"targets": t_summaries, "steps": steps}
 
-        # choose_places: upgrade pos 0 -> lv 7, add_more=True, build new pos 1 (warehouse) -> lv 2, add_more=False
-        # order select -> "time", confirm building 1 -> True, confirm building 2 -> True
-        select_seq = ["upgrade", 0, "new", 1, offer, "time"]
-        input_seq = [7, 2]
-        confirm_seq = [True, True, True]  # add_more=True (then 0 remaining slots so loop breaks), proceed b1, proceed b2
+        # choose_places consolidated forms:
+        # 1) upgrade pos 0 -> lv 7 with add_more=True
+        # 2) select empty_plot 1 (action="new") -> triggers ground_options HTTP fetch
+        # 3) build new building "7" (Warehouse) -> lv 2 (last slot, loop ends)
+        form_seq = [
+            {"action": "upgrade", "position": 0, "target_level": 7, "add_more": True},
+            {"action": "new", "empty_plot": 1},
+            {"building": "7", "target_level": 2},
+        ]
 
         with (
             patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=city),
@@ -556,9 +628,9 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
             patch.object(construction, "ground_options", new_callable=AsyncMock, return_value=([offer], "REQ")),
             patch.object(construction, "getChronosForgeReduction", new_callable=AsyncMock, return_value=(0, 0.0)),
             patch.object(construction, "plan_steps", new_callable=AsyncMock, side_effect=fake_plan),
-            patch.object(construction, "tui_select", new_callable=AsyncMock, side_effect=select_seq),
-            patch.object(construction, "tui_input", new_callable=AsyncMock, side_effect=input_seq),
-            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=confirm_seq),
+            patch.object(construction, "tui_form", new_callable=AsyncMock, side_effect=form_seq),
+            patch.object(construction, "tui_select", new_callable=AsyncMock, return_value="time"),
+            patch.object(construction, "tui_confirm", new_callable=AsyncMock, side_effect=[True, True]) as mock_confirm,
             patch.object(construction, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await construction.constructionList(session, None, None, [])
@@ -574,6 +646,10 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
                 {"position": 1, "building": "warehouse", "upgradeTo": 2},
             ],
         )
+        # Verify persistent breadcrumbs on both confirmation dialogs
+        for call in mock_confirm.call_args_list:
+            self.assertIn("City: Capital [10:20]", call.kwargs["info"])
+            self.assertIn("Order: time", call.kwargs["info"])
         mock_msg.assert_awaited_once()
 
         # Round-trip through prepare_constructionList
@@ -587,4 +663,30 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
         ):
             prepared = await construction.prepare_constructionList(session, **clean_cfg)
         self.assertEqual(prepared, clean_cfg)
+
+    async def test_choose_places_interactive_tty_default_plus_one(self):
+        from prompt_toolkit.input.defaults import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        from ikabot.helpers.tui import tui_form as real_tui_form
+
+        city = self._sample_city()
+        session = MagicMock()
+        session.get = AsyncMock(return_value="<html></html>")
+        with create_pipe_input() as pipe:
+            # Default: action="upgrade", position=0 (Town Hall lv 5), target_level="" (+1), add_more=False
+            # Ctrl+S submits immediately in ONE screen!
+            pipe.send_text("\x13")
+
+            async def tty_form(*args, **kwargs):
+                return await real_tui_form(*args, input=pipe, output=DummyOutput(), **kwargs)
+
+            with (
+                patch.object(construction, "getCity", return_value=city),
+                patch.object(construction, "tui_form", side_effect=tty_form),
+            ):
+                _c, targets = await construction.choose_places(session, "100")
+
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["position"], 0)
+        self.assertEqual(targets[0]["upgradeTo"], 6)
 

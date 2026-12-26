@@ -8,14 +8,13 @@ from ikabot.config import *
 from ikabot.helpers.botComm import sendToBot
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getCity, getIsland
-from ikabot.helpers.pedirInfo import getIdsOfCities, ignoreCities
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.taskConfig import asBool, asInt, findBuildingPosition, getCityById, requireOwnCity
 from ikabot.helpers.tui import (
-    tui_confirm,
+    Field,
     tui_enter,
-    tui_input,
+    tui_form,
     tui_message,
-    tui_select,
 )
 from ikabot.helpers.varios import getDateTime, wait
 
@@ -205,62 +204,111 @@ async def modifyProduction(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    selected_res = await ignoreCities(
-        session,
-        msg="Toggle cities to IGNORE; remaining cities will have their production updated.",
-        title="Modify Production — Select Cities",
-        allow_none=True,
-    )
-    if selected_res is None:
+    ids, cities = await getIdsOfCities(session)
+    if not ids:
+        await tui_message("Modify Production", "No cities found.", level="warning")
         return None
-    city_ids, _ = selected_res
-    if not city_ids:
-        await tui_message("Modify Production", "No cities selected.", level="warning")
-        return None
+    city_opts = format_city_choices(ids, cities)
 
-    res_choice = await tui_select(
-        "Modify Production — Resource Type",
+    resource_labels = {
+        "wood": "Wood (Sawmill)",
+        "tradegood": "Tradegood (Luxury Mine)",
+        "both": "Both (Sawmill & Luxury Mine)",
+    }
+
+    def _prod_info(values):
+        if values.get("city_scope") == "select":
+            n = len(values.get("cities") or [])
+            scope_txt = f"{n}/{len(ids)} city/cities"
+        else:
+            scope_txt = f"All {len(ids)} cities"
+        res_txt = resource_labels.get(values.get("resources"), str(values.get("resources") or ""))
+        pct = values.get("percentage")
+        pct_txt = f"{pct}%" if pct is not None else "?"
+        oc_txt = " + overcharge" if pct == 100 and values.get("overcharge") else ""
+        return f"Cities: {scope_txt} | Resource: {res_txt} | Target: {pct_txt}{oc_txt}"
+
+    form = await tui_form(
+        "Modify Production",
         [
-            ("wood", "Wood (Sawmill)"),
-            ("tradegood", "Tradegood (Luxury Mine)"),
-            ("both", "Both (Sawmill & Luxury Mine)"),
+            Field(
+                "city_scope",
+                "Cities",
+                kind="select",
+                default="all",
+                choices=[
+                    ("all", "All cities"),
+                    ("select", "Select specific cities"),
+                ],
+                section="Target Cities",
+            ),
+            Field(
+                "cities",
+                "Select Cities",
+                kind="multi_select",
+                default=[],
+                choices=city_opts,
+                require_one=True,
+                indent=2,
+                visible_when=lambda v: v.get("city_scope") == "select",
+                help_text="Toggle cities with [Space]",
+            ),
+            Field(
+                "resources",
+                "Resource type",
+                kind="select",
+                default="both",
+                choices=[
+                    ("wood", "Wood (Sawmill)"),
+                    ("tradegood", "Tradegood (Luxury Mine)"),
+                    ("both", "Both (Sawmill & Luxury Mine)"),
+                ],
+                section="Worker Allocation",
+            ),
+            Field(
+                "percentage",
+                "Worker percentage",
+                kind="int",
+                default=100,
+                required=True,
+                min_val=0,
+                max_val=100,
+                help_text="0 = no workers, 100 = full normal capacity",
+            ),
+            Field(
+                "overcharge",
+                "Fill overcharge",
+                kind="bool",
+                default=False,
+                indent=2,
+                visible_when=lambda v: v.get("percentage") == 100,
+                help_text="Also assign overcharge / helping-hands workers",
+            ),
         ],
-        subtitle=f"{len(city_ids)} city/cities selected",
-        allow_cancel=True,
-        cancel_label="Cancel",
+        subtitle="Configure sawmill and luxury mine worker assignments",
+        info_fn=_prod_info,
+        submit_label="Apply",
     )
-    if res_choice is None:
+    if form is None:
         return None
 
-    percentageWorkers = await tui_input(
-        "Modify Production — Worker Percentage",
-        "Percentage of workers (0-100)",
-        subtitle=f"Resource: {res_choice} | Cities: {len(city_ids)}",
-        default=100,
-        digit=True,
-        min_val=0,
-        max_val=100,
-    )
-    if percentageWorkers is None:
-        return None
-
-    if percentageWorkers == 100:
-        overcharge_ans = await tui_confirm(
-            "Modify Production — Overcharge",
-            "Would you like to fill overcharge workers as well?",
-            default=False,
-        )
-        if overcharge_ans is None:
-            return None
-        use_overcharge = bool(overcharge_ans)
+    if form["city_scope"] == "all":
+        selected_ids = None
     else:
-        use_overcharge = False
+        picked = [str(cid) for cid in (form.get("cities") or [])]
+        if not picked:
+            await tui_message("Modify Production", "No cities selected.", level="warning")
+            return None
+        selected_ids = None if len(picked) == len(ids) else picked
+
+    percentageWorkers = int(form["percentage"])
+    use_overcharge = bool(form.get("overcharge", False)) if percentageWorkers == 100 else False
 
     # the task sets the workers while the menu waits and shows each city
     return {
         "session": session,
-        "cities_ids": await cities_from_menu(session, city_ids),
-        "resources": res_choice,
+        "cities_ids": selected_ids,
+        "resources": form["resources"],
         "percentage": percentageWorkers,
         "overcharge": use_overcharge,
         "show_results": True,
@@ -375,32 +423,75 @@ async def modifyAcademyWorkers(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    selected_res = await ignoreCities(
-        session,
-        msg="Toggle cities to IGNORE; remaining cities with an academy will be updated.",
-        title="Modify Academy Workers — Select Cities",
-        allow_none=True,
-    )
-    if selected_res is None:
+    ids, cities = await getIdsOfCities(session)
+    if not ids:
+        await tui_message("Modify Academy Workers", "No cities found.", level="warning")
         return None
-    city_ids, _ = selected_res
-    if not city_ids:
-        await tui_message("Modify Academy Workers", "No cities selected.", level="warning")
+    city_opts = format_city_choices(ids, cities)
+
+    def _academy_info(values):
+        if values.get("city_scope") == "select":
+            n = len(values.get("cities") or [])
+            scope_txt = f"{n}/{len(ids)} city/cities"
+        else:
+            scope_txt = f"All {len(ids)} cities (with an academy)"
+        pct = values.get("percentage")
+        pct_txt = f"{pct}%" if pct is not None else "?"
+        return f"Cities: {scope_txt} | Scientists: {pct_txt}"
+
+    form = await tui_form(
+        "Modify Academy Workers",
+        [
+            Field(
+                "city_scope",
+                "Cities",
+                kind="select",
+                default="all",
+                choices=[
+                    ("all", "All cities"),
+                    ("select", "Select specific cities"),
+                ],
+                section="Target Cities",
+            ),
+            Field(
+                "cities",
+                "Select Cities",
+                kind="multi_select",
+                default=[],
+                choices=city_opts,
+                require_one=True,
+                indent=2,
+                visible_when=lambda v: v.get("city_scope") == "select",
+                help_text="Toggle cities with [Space] (cities without an academy are skipped)",
+            ),
+            Field(
+                "percentage",
+                "Scientist percentage",
+                kind="int",
+                default=100,
+                required=True,
+                min_val=0,
+                max_val=100,
+                section="Worker Allocation",
+                help_text="0 = remove all scientists, 100 = fill academy",
+            ),
+        ],
+        subtitle="Configure scientist allocation across academies",
+        info_fn=_academy_info,
+        submit_label="Apply",
+    )
+    if form is None:
         return None
 
-    percentageWorkers = await tui_input(
-        "Modify Academy Workers — Scientist Percentage",
-        "Percentage of scientists (0-100)",
-        subtitle=f"{len(city_ids)} city/cities selected",
-        default=100,
-        digit=True,
-        min_val=0,
-        max_val=100,
-    )
-    if percentageWorkers is None:
-        return None
+    if form["city_scope"] == "all":
+        selected = None
+    else:
+        picked = [str(cid) for cid in (form.get("cities") or [])]
+        if not picked:
+            await tui_message("Modify Academy Workers", "No cities selected.", level="warning")
+            return None
+        selected = None if len(picked) == len(ids) else picked
 
-    selected = await cities_from_menu(session, city_ids)
     if selected is not None:
         selected, skipped_names = await _filter_cities_with_building(session, selected, "academy")
         if not selected:
@@ -421,7 +512,7 @@ async def modifyAcademyWorkers(session, event, stdin_fd, predetermined_input):
     return {
         "session": session,
         "cities_ids": selected,
-        "percentage": percentageWorkers,
+        "percentage": int(form["percentage"]),
         "show_results": True,
     }
 
@@ -493,32 +584,75 @@ async def modifyTempleWorkers(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    selected_res = await ignoreCities(
-        session,
-        msg="Toggle cities to IGNORE; remaining cities with a temple will be updated.",
-        title="Modify Temple Workers — Select Cities",
-        allow_none=True,
-    )
-    if selected_res is None:
+    ids, cities = await getIdsOfCities(session)
+    if not ids:
+        await tui_message("Modify Temple Workers", "No cities found.", level="warning")
         return None
-    city_ids, _ = selected_res
-    if not city_ids:
-        await tui_message("Modify Temple Workers", "No cities selected.", level="warning")
+    city_opts = format_city_choices(ids, cities)
+
+    def _temple_info(values):
+        if values.get("city_scope") == "select":
+            n = len(values.get("cities") or [])
+            scope_txt = f"{n}/{len(ids)} city/cities"
+        else:
+            scope_txt = f"All {len(ids)} cities (with a temple)"
+        pct = values.get("percentage")
+        pct_txt = f"{pct}%" if pct is not None else "?"
+        return f"Cities: {scope_txt} | Priests: {pct_txt}"
+
+    form = await tui_form(
+        "Modify Temple Workers",
+        [
+            Field(
+                "city_scope",
+                "Cities",
+                kind="select",
+                default="all",
+                choices=[
+                    ("all", "All cities"),
+                    ("select", "Select specific cities"),
+                ],
+                section="Target Cities",
+            ),
+            Field(
+                "cities",
+                "Select Cities",
+                kind="multi_select",
+                default=[],
+                choices=city_opts,
+                require_one=True,
+                indent=2,
+                visible_when=lambda v: v.get("city_scope") == "select",
+                help_text="Toggle cities with [Space] (cities without a temple are skipped)",
+            ),
+            Field(
+                "percentage",
+                "Priest percentage",
+                kind="int",
+                default=100,
+                required=True,
+                min_val=0,
+                max_val=100,
+                section="Worker Allocation",
+                help_text="0 = remove all priests, 100 = fill temple",
+            ),
+        ],
+        subtitle="Configure priest allocation across temples",
+        info_fn=_temple_info,
+        submit_label="Apply",
+    )
+    if form is None:
         return None
 
-    percentageWorkers = await tui_input(
-        "Modify Temple Workers — Priest Percentage",
-        "Percentage of priests (0-100)",
-        subtitle=f"{len(city_ids)} city/cities selected",
-        default=100,
-        digit=True,
-        min_val=0,
-        max_val=100,
-    )
-    if percentageWorkers is None:
-        return None
+    if form["city_scope"] == "all":
+        selected = None
+    else:
+        picked = [str(cid) for cid in (form.get("cities") or [])]
+        if not picked:
+            await tui_message("Modify Temple Workers", "No cities selected.", level="warning")
+            return None
+        selected = None if len(picked) == len(ids) else picked
 
-    selected = await cities_from_menu(session, city_ids)
     if selected is not None:
         selected, skipped_names = await _filter_cities_with_building(session, selected, "temple")
         if not selected:
@@ -539,6 +673,6 @@ async def modifyTempleWorkers(session, event, stdin_fd, predetermined_input):
     return {
         "session": session,
         "cities_ids": selected,
-        "percentage": percentageWorkers,
+        "percentage": int(form["percentage"]),
         "show_results": True,
     }

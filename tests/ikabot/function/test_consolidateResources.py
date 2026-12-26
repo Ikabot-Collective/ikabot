@@ -117,38 +117,61 @@ class TestConsolidateResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_returns_none(self, *_mocks):
         session = MagicMock()
-        # Cancel on destination
-        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value=None):
+        # Cancel on single dynamic form
+        with patch("ikabot.function.consolidateResources.tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await consolidateResources(session, None, None, []))
-        # Cancel on source multi-select
-        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value={"id": "333", "name": "Gamma"}), \
-                patch("ikabot.function.consolidateResources.tui_multi_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await consolidateResources(session, None, None, []))
-        # Cancel on limits form
-        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value={"id": "333", "name": "Gamma"}), \
-                patch("ikabot.function.consolidateResources.tui_multi_select", new_callable=AsyncMock, return_value=["111", "222"]), \
-                patch("ikabot.function.consolidateResources.tui_form", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await consolidateResources(session, None, None, []))
-
-    async def test_valid_config_round_trips_through_prepare(self, *_mocks):
-        session = MagicMock()
+        # Cancel on confirm
         form_data = {
+            "destination": "333",
+            "origins": ["111", "222"],
             "wood": 100000,
             "wine": None,
             "marble": 50000,
             "crystal": -1,
             "sulfur": None,
-            "intervalInHours": 3,
-            "shipType": SHIP_TYPE_BOTH,
+            "interval": 3,
+            "ship_type": SHIP_TYPE_BOTH,
         }
-        with patch("ikabot.function.consolidateResources.chooseCity", new_callable=AsyncMock, return_value={"id": "333", "name": "Gamma"}), \
-                patch("ikabot.function.consolidateResources.tui_multi_select", new_callable=AsyncMock, return_value=["111", "222"]), \
-                patch("ikabot.function.consolidateResources.tui_form", new_callable=AsyncMock, return_value=form_data), \
-                patch("ikabot.function.consolidateResources.tui_confirm", new_callable=AsyncMock, return_value=True):
+        with patch("ikabot.function.consolidateResources.tui_form", new_callable=AsyncMock, return_value=form_data), \
+                patch("ikabot.function.consolidateResources.tui_confirm", new_callable=AsyncMock, return_value=False):
+            self.assertIsNone(await consolidateResources(session, None, None, []))
+
+    async def test_single_dynamic_form_choices_fn_sections_and_round_trip(self, *_mocks):
+        session = MagicMock()
+        form_data = {
+            "destination": "333",
+            "origins": ["111", "222"],
+            "wood": 100000,
+            "wine": None,
+            "marble": 50000,
+            "crystal": -1,
+            "sulfur": None,
+            "interval": 3,
+            "ship_type": SHIP_TYPE_BOTH,
+        }
+        with patch("ikabot.function.consolidateResources.tui_form", new_callable=AsyncMock, return_value=form_data) as mock_form, \
+                patch("ikabot.function.consolidateResources.tui_confirm", new_callable=AsyncMock, return_value=True) as mock_confirm:
             cfg = await consolidateResources(session, None, None, [])
 
         self.assertIsNotNone(cfg)
         self.assertIs(cfg["session"], session)
+        mock_form.assert_awaited_once()
+        fields = {f.key: f for f in mock_form.await_args.args[1]}
+        self.assertEqual(fields["destination"].kind, "select")
+        self.assertEqual(fields["origins"].kind, "multi_select")
+        self.assertTrue(fields["origins"].require_one)
+        self.assertEqual(fields["wood"].section, "Keep Limits")
+        self.assertEqual(fields["interval"].section, "Schedule")
+        # choices_fn dynamically excludes whichever destination is selected
+        opts_for_333 = [cid for cid, _lbl in fields["origins"].choices_fn({"destination": "333"})]
+        self.assertEqual(opts_for_333, ["111", "222"])
+        opts_for_111 = [cid for cid, _lbl in fields["origins"].choices_fn({"destination": "111"})]
+        self.assertEqual(opts_for_111, ["222", "333"])
+        # info_fn renders live route summary
+        info_fn = mock_form.await_args.kwargs["info_fn"]
+        self.assertIn("Gamma", info_fn(form_data))
+        self.assertIn("Gamma", mock_confirm.await_args.args[1])
+
         clean = {k: v for k, v in cfg.items() if k != "session"}
         prepared = await prepare_consolidateResources(session, **clean)
         self.assertEqual(

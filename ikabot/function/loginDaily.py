@@ -9,9 +9,9 @@ import re
 
 from ikabot.config import *
 from ikabot.helpers.botComm import sendToBot
-from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.signals import setInfoSignal
-from ikabot.helpers.tui import tui_confirm, tui_message, tui_multi_select
+from ikabot.helpers.tui import Field, tui_form, tui_message
 from ikabot.helpers.varios import getDateTime, timeStringToSec, wait
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asBool, requireOwnCity
@@ -531,82 +531,101 @@ async def loginDaily(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    wood_city = None
-    luxury_city = None
-    favour_tasks = []
-    collect_ambrosia = False
-
     try:
-        wine_city = await chooseCity(
-            session,
-            title="Login Daily — Daily Bonus Wine City",
-            allow_none=True,
-        )
-        if wine_city is None:
-            return None
-
-        use_cinetheatre = await tui_confirm(
-            "Login Daily",
-            "Do you want to automatically activate the cinetheatre bonus?",
-            default=False,
-        )
-        if use_cinetheatre is None:
-            return None
-        if use_cinetheatre:
-            wood_city = await chooseCity(
-                session,
-                title="Login Daily — Cinetheatre Wood Bonus City",
-                allow_none=True,
+        ids, cities = await getIdsOfCities(session)
+        city_opts = format_city_choices(ids, cities)
+        if not city_opts:
+            await tui_message(
+                "Login Daily",
+                "No own cities found.",
+                level="warning",
             )
-            if wood_city is None:
-                return None
-
-            luxury_city = await chooseCity(
-                session,
-                title="Login Daily — Cinetheatre Luxury Resource Bonus City",
-                allow_none=True,
-            )
-            if luxury_city is None:
-                return None
-
-        collect_ambrosia = await tui_confirm(
-            "Login Daily",
-            "Do you want to automatically collect the 'Divine Imagination' ambrosia bonus?",
-            default=False,
-        )
-        if collect_ambrosia is None:
             return None
 
-        collect_favour = await tui_confirm(
+        task_choices = [(k, TASK_NAMES[k]) for k in TASK_FUNCTIONS.keys()]
+
+        form = await tui_form(
             "Login Daily",
-            "Do you want to collect the favour automatically?",
-            default=True,
+            [
+                Field(
+                    "wine_city",
+                    "Daily bonus wine city",
+                    kind="select",
+                    default=city_opts[0][0],
+                    choices=city_opts,
+                ),
+                Field(
+                    "cinetheatre",
+                    "Activate cinetheatre bonus",
+                    kind="bool",
+                    default=False,
+                ),
+                Field(
+                    "wood_city",
+                    "Cinetheatre wood city",
+                    kind="select",
+                    default=city_opts[0][0],
+                    choices=city_opts,
+                    indent=2,
+                    visible_when=lambda v: v["cinetheatre"],
+                ),
+                Field(
+                    "luxury_city",
+                    "Cinetheatre luxury city",
+                    kind="select",
+                    default=city_opts[0][0],
+                    choices=city_opts,
+                    indent=2,
+                    visible_when=lambda v: v["cinetheatre"],
+                ),
+                Field(
+                    "collect_ambrosia",
+                    "Collect Divine Imagination ambrosia",
+                    kind="bool",
+                    default=False,
+                ),
+                Field(
+                    "collect_favour",
+                    "Collect daily favour automatically",
+                    kind="bool",
+                    default=False,
+                ),
+                Field(
+                    "favour_tasks",
+                    "Favour tasks",
+                    kind="multi_select",
+                    choices=task_choices,
+                    default=list(TASK_FUNCTIONS.keys()),
+                    indent=2,
+                    visible_when=lambda v: v["collect_favour"],
+                ),
+            ],
+            subtitle="Configure daily login wine, cinetheatre, ambrosia, and favour tasks.",
+            submit_label="Start Login Daily",
         )
-        if collect_favour is None:
+        if form is None:
             return None
-        if collect_favour:
-            task_choices = [
-                (key, TASK_NAMES[key], True) for key in TASK_FUNCTIONS.keys()
-            ]
-            selected_tasks = await tui_multi_select(
-                "Login Daily — Favour Tasks",
-                task_choices,
-                subtitle="Choose which daily tasks will be done/collected by Ikabot automatically.",
-                allow_cancel=True,
-                require_one=False,
-                confirm_label="Confirm",
-            )
-            if selected_tasks is None:
-                return None
-            favour_tasks = list(selected_tasks)
+
+        wine_city_id = form["wine_city"]
+        use_cinetheatre = bool(form["cinetheatre"])
+        wood_city_id = form["wood_city"] if use_cinetheatre else None
+        luxury_city_id = form["luxury_city"] if use_cinetheatre else None
+        collect_ambrosia = bool(form["collect_ambrosia"])
+
+        favour_tasks = []
+        if form["collect_favour"]:
+            favour_tasks = list(form["favour_tasks"] or [])
             if "complete" in favour_tasks:
                 favour_tasks.remove("complete")
                 favour_tasks.append("complete")
 
+        def _city_name(cid):
+            return cities.get(cid, {}).get("name", cid)
+
         summary_lines = [
-            f"Daily bonus wine city: {wine_city.get('name', wine_city['id'])}",
-            f"Cinetheatre wood city: {wood_city.get('name', wood_city['id']) if wood_city else 'Disabled'}",
-            f"Cinetheatre luxury city: {luxury_city.get('name', luxury_city['id']) if luxury_city else 'Disabled'}",
+            f"Daily bonus wine city: {_city_name(wine_city_id)}",
+            f"Cinetheatre wood city: {_city_name(wood_city_id) if wood_city_id else 'Disabled'}",
+            f"Cinetheatre luxury city: {_city_name(luxury_city_id) if luxury_city_id else 'Disabled'}",
             f"Divine Imagination ambrosia: {'Enabled' if collect_ambrosia else 'Disabled'}",
             f"Favour tasks: {', '.join(TASK_NAMES[k] for k in favour_tasks) if favour_tasks else 'Disabled'}",
         ]
@@ -620,9 +639,9 @@ async def loginDaily(session, event, stdin_fd, predetermined_input):
 
     return {
         "session": session,
-        "wine_city": wine_city["id"],
-        "wood_city": wood_city["id"] if wood_city else None,
-        "luxury_city": luxury_city["id"] if luxury_city else None,
+        "wine_city": wine_city_id,
+        "wood_city": wood_city_id,
+        "luxury_city": luxury_city_id,
         "favour_tasks": favour_tasks,
         "collect_ambrosia": collect_ambrosia,
     }

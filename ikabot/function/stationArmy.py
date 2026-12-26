@@ -3,15 +3,15 @@ import re
 
 from ikabot.config import *
 from ikabot.helpers.decorators import configurator
+from ikabot.helpers.getJson import getCity
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.naval import getAvailableShips
-from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities, getShipCapacity
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities, getShipCapacity
 from ikabot.helpers.tui import (
     Field,
     tui_confirm,
     tui_form,
     tui_message,
-    tui_select,
     tui_view,
 )
 from ikabot.helpers.varios import addThousandSeparator, decodeUnicodeEscape
@@ -233,6 +233,10 @@ def _format_garrison_table(rows):
 async def stationArmy(session, event, stdin_fd, predetermined_input):
     try:
         ids, cities = await getIdsOfCities(session)
+        if not ids:
+            await tui_message("Station Army", "No cities found.", level="warning")
+            return None
+
         garrison_rows = []
         for city_id in ids:
             city = cities[city_id]
@@ -247,59 +251,116 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
         compact_info = (
             full_table
             if len(garrison_rows) <= 5
-            else "\n".join(full_table.splitlines()[:7] + [f"... ({len(garrison_rows)} cities total — choose Overview to view all)"])
+            else "\n".join(
+                full_table.splitlines()[:7]
+                + [
+                    f"... ({len(garrison_rows)} cities total — select Overview to view all)"
+                ]
+            )
         )
 
-        choices = [
-            (1, "Move troops (origin -> destination)"),
-            (2, "Move ships (origin -> destination)"),
-            (3, "Move all ground units to a city"),
-            (4, "Move all maritime units to a city"),
-            (5, "Move all units (troops & ships) to a city"),
+        city_opts = format_city_choices(ids, cities)
+
+        def _unit_type_choices(vals):
+            if vals.get("mode") == "mass":
+                return [
+                    ("troops", "Troops (all ground units)"),
+                    ("ships", "Ships (all maritime units)"),
+                    ("both", "Both (troops & ships)"),
+                ]
+            return [
+                ("troops", "Troops"),
+                ("ships", "Ships"),
+            ]
+
+        def _dest_choices(vals):
+            if vals.get("mode") == "move":
+                origin_id = str(vals.get("origin") or "")
+                return [(cid, lbl) for cid, lbl in city_opts if str(cid) != origin_id]
+            return list(city_opts)
+
+        stage1_fields = [
+            Field(
+                "mode",
+                "Deployment mode",
+                kind="select",
+                default="move",
+                choices=[
+                    ("move", "Move units (origin -> destination)"),
+                    ("mass", "Mass move all units -> destination"),
+                    ("overview", "View full garrison overview"),
+                ],
+            ),
+            Field(
+                "unit_type",
+                "Force type",
+                kind="select",
+                default="troops",
+                choices_fn=_unit_type_choices,
+                visible_when=lambda v: v["mode"] != "overview",
+            ),
+            Field(
+                "origin",
+                "Origin city",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                visible_when=lambda v: v["mode"] == "move",
+            ),
+            Field(
+                "destination",
+                "Destination city",
+                kind="select",
+                default=city_opts[1][0] if len(city_opts) > 1 else city_opts[0][0],
+                choices_fn=_dest_choices,
+                visible_when=lambda v: v["mode"] != "overview",
+            ),
         ]
-        if len(garrison_rows) > 5:
-            choices.append(("overview", "View full garrison overview"))
 
         while True:
-            selected = await tui_select(
+            stage1 = await tui_form(
                 "Station Army",
-                choices,
-                subtitle="Choose how to deploy your troops or fleet",
+                stage1_fields,
+                subtitle="Choose deployment mode, force type, and cities",
                 info=compact_info,
-                allow_cancel=True,
-                cancel_label="Back",
+                submit_label="Continue",
             )
-            if selected is None:
+            if stage1 is None:
                 return None
-            if selected == "overview":
+            if stage1["mode"] == "overview":
                 await tui_view("Station Army — Garrison Overview", full_table)
                 continue
             break
 
-        if selected in (1, 2):
-            type_army = selected == 1
-            kind_label = "Troops" if type_army else "Ships"
-            origin_city = await chooseCity(
-                session,
-                title=f"Station {kind_label} — Origin City",
-                allow_none=True,
+        mode = stage1["mode"]
+        unit_type = stage1["unit_type"]
+
+        if len(ids) < 2:
+            await tui_message(
+                "Station Army",
+                "You need at least 2 cities to deploy units between cities.",
+                level="warning",
             )
-            if origin_city is None:
-                return None
-            destination_city = await chooseCity(
-                session,
-                title=f"Station {kind_label} — Destination City",
-                allow_none=True,
-            )
-            if destination_city is None:
-                return None
-            if str(origin_city["id"]) == str(destination_city["id"]):
+            return None
+
+        if mode == "move":
+            origin_id = str(stage1.get("origin") or "")
+            dest_id = str(stage1.get("destination") or "")
+            if not origin_id or not dest_id or origin_id == dest_id:
                 await tui_message(
                     "Station Army",
                     "The city of origin and the destination city cannot be the same!",
                     level="warning",
                 )
                 return None
+
+            type_army = unit_type == "troops"
+            kind_label = "Troops" if type_army else "Ships"
+
+            origin_city = getCity(await session.get(city_url + origin_id))
+            destination_city = getCity(await session.get(city_url + dest_id))
+            origin_name = decodeUnicodeEscape(origin_city["name"])
+            dest_name = decodeUnicodeEscape(destination_city["name"])
 
             entries, weight_total_ships = await _fetch_deployment_units(
                 session, type_army, destination_city["id"], origin_city["id"]
@@ -309,12 +370,13 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
                     "Station Army",
                     "No {} units available in {}.".format(
                         "ground" if type_army else "maritime",
-                        decodeUnicodeEscape(origin_city["name"]),
+                        origin_name,
                     ),
                     level="warning",
                 )
                 return None
 
+            breadcrumb = f"From: {origin_name} -> To: {dest_name} | Type: {kind_label}"
             fields = [
                 Field(
                     key=f"unit_{entry['code']}",
@@ -329,10 +391,8 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
             form_vals = await tui_form(
                 f"Station {kind_label} — Select Quantities",
                 fields,
-                subtitle="{} -> {} (defaults to all available)".format(
-                    decodeUnicodeEscape(origin_city["name"]),
-                    decodeUnicodeEscape(destination_city["name"]),
-                ),
+                subtitle="Enter quantities to deploy (defaults to all available)",
+                info=breadcrumb,
                 submit_label="Review Deployment",
             )
             if form_vals is None:
@@ -370,8 +430,8 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
 
             confirm_msg = "\n".join(
                 [
-                    "Origin:      {}".format(decodeUnicodeEscape(origin_city["name"])),
-                    "Destination: {}".format(decodeUnicodeEscape(destination_city["name"])),
+                    f"Origin:      {origin_name}",
+                    f"Destination: {dest_name}",
                     "",
                     "Units to deploy:",
                     *chosen_lines,
@@ -382,6 +442,7 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
             confirmed = await tui_confirm(
                 f"Station {kind_label} — Confirm",
                 confirm_msg,
+                info=breadcrumb,
                 default=True,
             )
             if not confirmed:
@@ -396,43 +457,41 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
             )
             await tui_message(
                 "Station Army",
-                "{} sent from {} to {}!".format(
-                    kind_label,
-                    decodeUnicodeEscape(origin_city["name"]),
-                    decodeUnicodeEscape(destination_city["name"]),
-                ),
+                f"{kind_label} sent from {origin_name} to {dest_name}!",
                 level="success",
             )
             return None
 
-        if selected in (3, 4, 5):
-            destination_city = await chooseCity(
-                session,
-                title="Station Army — Destination City",
-                allow_none=True,
-            )
-            if destination_city is None:
+        if mode == "mass":
+            dest_id = str(stage1.get("destination") or "")
+            if not dest_id:
                 return None
+            destination_city = getCity(await session.get(city_url + dest_id))
+            dest_name = decodeUnicodeEscape(destination_city["name"])
 
             scope_desc = {
-                3: "all ground units",
-                4: "all maritime units",
-                5: "all ground and maritime units",
-            }[selected]
+                "troops": "all ground units",
+                "ships": "all maritime units",
+                "both": "all ground and maritime units",
+            }[unit_type]
+            type_label = {
+                "troops": "Troops",
+                "ships": "Ships",
+                "both": "Troops & Ships",
+            }[unit_type]
+            breadcrumb = f"From: All other cities -> To: {dest_name} | Type: {type_label}"
             confirmed = await tui_confirm(
                 "Station Army — Confirm Mass Deployment",
-                "Move {} from every other city to {}?".format(
-                    scope_desc, decodeUnicodeEscape(destination_city["name"])
-                ),
+                f"Move {scope_desc} from every other city to {dest_name}?",
+                info=breadcrumb,
                 default=True,
             )
             if not confirmed:
                 return None
 
-            ids, cities = await getIdsOfCities(session)
             report_lines = []
 
-            if selected in (3, 5):
+            if unit_type in ("troops", "both"):
                 for city_id in ids:
                     if str(city_id) == str(destination_city["id"]):
                         continue
@@ -444,9 +503,13 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
                     if not entries:
                         report_lines.append(f"  {cname}: no ground units available")
                         continue
-                    total_w = sum(e["available"] * e["weight"] for e in entries if e["weight"] > 0)
+                    total_w = sum(
+                        e["available"] * e["weight"] for e in entries if e["weight"] > 0
+                    )
                     if total_w > weight_total_ships:
-                        report_lines.append(f"  {cname}: skipped ground units (not enough ships)")
+                        report_lines.append(
+                            f"  {cname}: skipped ground units (not enough ships)"
+                        )
                         continue
                     payload = {}
                     for e in entries:
@@ -455,7 +518,7 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
                     await sendArmy(session, city, destination_city, True, payload)
                     report_lines.append(f"  {cname}: ground units sent")
 
-            if selected in (4, 5):
+            if unit_type in ("ships", "both"):
                 for city_id in ids:
                     if str(city_id) == str(destination_city["id"]):
                         continue
@@ -482,10 +545,7 @@ async def stationArmy(session, event, stdin_fd, predetermined_input):
                         report_lines.append(f"  {cname}: no maritime units available")
 
             body = (
-                "Mass deployment to {}:\n\n{}".format(
-                    decodeUnicodeEscape(destination_city["name"]),
-                    "\n".join(report_lines),
-                )
+                f"Mass deployment to {dest_name}:\n\n" + "\n".join(report_lines)
                 if report_lines
                 else "No other cities to deploy from."
             )

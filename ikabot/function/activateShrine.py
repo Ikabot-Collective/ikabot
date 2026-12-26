@@ -10,10 +10,9 @@ from ikabot.helpers.getJson import *
 from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.resources import *
 from ikabot.helpers.tui import (
-    tui_input,
+    Field,
+    tui_form,
     tui_message,
-    tui_multi_select,
-    tui_select,
 )
 from ikabot.helpers.varios import *
 from ikabot.helpers.botComm import *
@@ -237,48 +236,71 @@ async def activateShrine(session, event, stdin_fd, predetermined_input):
         (5, "Theia (Crystal)"),
         (6, "Hephaestus (Sulphur)"),
     ]
-    godids = await tui_multi_select(
-        "Activate Shrine of Olympus — Select God(s)",
-        god_choices,
-        subtitle="Toggle one or more gods with [Space], then press [Enter]",
-        allow_cancel=True,
-        require_one=True,
-        confirm_label="Continue",
+
+    def _shrine_info(values):
+        picked = values.get("gods") or []
+        names = ", ".join(gods(g) for g in picked if gods(g)) or "None selected"
+        favor = len(picked) * 100
+        mode_val = values.get("mode")
+        if mode_val == 2:
+            sched = "Autonomously every 70h"
+        elif mode_val == 3:
+            t = values.get("times")
+            sched = f"{t if t is not None else '?'}x now, then every 70h"
+        else:
+            t = values.get("times")
+            sched = f"{t if t is not None else '?'}x in a row"
+        return f"God(s): {names} ({favor} favor/run) | Schedule: {sched}"
+
+    form = await tui_form(
+        "Activate Shrine of Olympus",
+        [
+            Field(
+                "gods",
+                "God(s)",
+                kind="multi_select",
+                default=[],
+                choices=god_choices,
+                require_one=True,
+                help_text="Toggle one or more gods with [Space] (100 favor each)",
+            ),
+            Field(
+                "mode",
+                "Activation mode",
+                kind="select",
+                default=1,
+                choices=[
+                    (1, "Specific number of times in a row"),
+                    (2, "Autonomously every 70 hours"),
+                    (3, "Both (run N times now, then every 70 hours)"),
+                ],
+            ),
+            Field(
+                "times",
+                "Activation count",
+                kind="int",
+                default=1,
+                required=True,
+                min_val=1,
+                max_val=10,
+                indent=2,
+                visible_when=lambda v: v.get("mode") in (1, 3),
+                help_text="Number of times to activate (1-10)",
+            ),
+        ],
+        subtitle="Select god(s) and activation schedule",
+        info_fn=_shrine_info,
+        submit_label="Schedule",
     )
+    if form is None:
+        return None
+
+    godids = [int(g) for g in (form.get("gods") or [])]
     if not godids:
         return None
-
-    named_gods = [gods(godid) for godid in godids]
-    selected_gods = ", ".join(named_gods)
-
-    mode = await tui_select(
-        "Activate Shrine of Olympus — Activation Mode",
-        [
-            (1, "Specific number of times in a row"),
-            (2, "Autonomously every 70 hours"),
-            (3, "Both (run N times now, then every 70 hours)"),
-        ],
-        subtitle=f"Selected God(s): {selected_gods}",
-        allow_cancel=True,
-        cancel_label="Cancel",
-    )
-    if mode is None:
-        return None
-
-    if mode in (1, 3):
-        times = await tui_input(
-            "Activate Shrine of Olympus — Activation Count",
-            "Number of times to activate (1-10)",
-            subtitle=f"Selected God(s): {selected_gods}",
-            default=1,
-            digit=True,
-            min_val=1,
-            max_val=10,
-        )
-        if times is None:
-            return None
-    else:
-        times = 0
+    mode = int(form["mode"])
+    times = int(form["times"]) if mode in (1, 3) else 0
+    selected_gods = ", ".join(gods(godid) for godid in godids)
 
     mode_desc = {
         1: f"{times} time(s) in a row",

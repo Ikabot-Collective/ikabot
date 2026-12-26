@@ -4,8 +4,8 @@ import re
 from ikabot.config import *
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.gui import bcolors
-from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
-from ikabot.helpers.tui import tui_message, tui_select, tui_view
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
+from ikabot.helpers.tui import Field, tui_form, tui_message, tui_view
 from ikabot.helpers.varios import addThousandSeparator, wait, decodeUnicodeEscape
 
 
@@ -176,49 +176,103 @@ async def _load_military_data(session, target_ids, target_cities):
     return city_names, city_ground, city_ships
 
 
+def _format_army_view(
+    city_names, view_ids, city_ground, city_ships, active_cities, unit_type, view_format
+):
+    fmt_fn = formatTable if view_format == "table" else formatSections
+    if unit_type == "troops":
+        return fmt_fn(city_names, view_ids, city_ground, city_ships, active_cities, False)
+    if unit_type == "fleet":
+        return fmt_fn(city_names, view_ids, city_ground, city_ships, active_cities, True)
+    troops_body = fmt_fn(
+        city_names, view_ids, city_ground, city_ships, active_cities, False
+    )
+    fleet_body = fmt_fn(
+        city_names, view_ids, city_ground, city_ships, active_cities, True
+    )
+    return (
+        f"{bcolors.BOLD}{bcolors.CYAN}=== TROOPS ==={bcolors.ENDC}\n"
+        f"{troops_body}\n\n"
+        f"{bcolors.BOLD}{bcolors.CYAN}=== FLEET ==={bcolors.ENDC}\n"
+        f"{fleet_body}"
+    )
+
+
 @configurator
 async def viewArmy(session, event, stdin_fd, predetermined_input):
     try:
-        selected = await tui_select(
-            "View Army",
-            [
-                ("all_troops", "All Cities — Troops"),
-                ("all_ships", "All Cities — Fleet"),
-                ("city_troops", "Single City — Troops"),
-                ("city_ships", "Single City — Fleet"),
-            ],
-            subtitle="Choose scope and force type to inspect",
-            allow_cancel=True,
-            cancel_label="Back",
-        )
-        if selected is None:
+        all_ids, all_cities = await getIdsOfCities(session)
+        if not all_ids:
+            await tui_message("View Army", "No cities found.", level="warning")
             return None
 
-        show_ships = selected.endswith("_ships")
-        single_city_mode = selected.startswith("city_")
+        city_opts = format_city_choices(all_ids, all_cities)
 
-        all_ids, all_cities = await getIdsOfCities(session)
-        if single_city_mode:
-            chosen_city = await chooseCity(
-                session,
-                title="View Army — Select City",
-                allow_none=True,
-            )
-            if chosen_city is None:
-                return None
-            cid = str(chosen_city["id"])
-            city_meta = dict(all_cities.get(cid, chosen_city))
+        fields = [
+            Field(
+                "scope",
+                "Scope",
+                kind="select",
+                default="all",
+                choices=[
+                    ("all", f"All cities ({len(all_ids)})"),
+                    ("single", "Single city"),
+                ],
+            ),
+            Field(
+                "city",
+                "City",
+                kind="select",
+                default=city_opts[0][0],
+                choices=city_opts,
+                indent=2,
+                visible_when=lambda v: v["scope"] == "single",
+            ),
+            Field(
+                "unit_type",
+                "Force type",
+                kind="select",
+                default="both",
+                choices=[
+                    ("troops", "Troops"),
+                    ("fleet", "Fleet"),
+                    ("both", "Both (Troops & Fleet)"),
+                ],
+            ),
+            Field(
+                "view_format",
+                "Display format",
+                kind="select",
+                default="table",
+                choices=[
+                    ("table", "Table"),
+                    ("sections", "Sections"),
+                ],
+            ),
+        ]
+
+        form_data = await tui_form(
+            "View Army",
+            fields,
+            subtitle="Choose scope, force type, and display format to inspect",
+            submit_label="View Army",
+        )
+        if form_data is None:
+            return None
+
+        scope = form_data["scope"]
+        unit_type = form_data["unit_type"]
+        view_format = form_data["view_format"]
+
+        if scope == "single":
+            cid = str(form_data["city"])
+            city_meta = dict(all_cities.get(cid, {"id": cid, "name": cid}))
             city_meta.setdefault("id", cid)
-            city_meta.setdefault("name", chosen_city.get("name", cid))
             active_ids = [cid]
             active_cities = {cid: city_meta}
         else:
             active_ids = list(all_ids)
             active_cities = dict(all_cities)
-
-        if not active_ids:
-            await tui_message("View Army", "No cities found.", level="warning")
-            return None
 
         await tui_message(
             "View Army",
@@ -232,94 +286,26 @@ async def viewArmy(session, event, stdin_fd, predetermined_input):
             session, active_ids, active_cities
         )
 
-        loaded_all = not single_city_mode
-        view_ids = list(active_ids)
-        table_format = True
-
-        while True:
-            scope_label = (
-                city_names[view_ids[0]] if len(view_ids) == 1 else "All Cities"
-            )
-            kind_label = "Fleet" if show_ships else "Troops"
-            fmt_label = "Table" if table_format else "Sections"
-            content = (
-                formatTable(city_names, view_ids, city_ground, city_ships, active_cities, show_ships)
-                if table_format
-                else formatSections(city_names, view_ids, city_ground, city_ships, active_cities, show_ships)
-            )
-            await tui_view(
-                f"{kind_label} — {scope_label}",
-                content,
-                subtitle=f"Format: {fmt_label}",
-            )
-
-            next_choices = [
-                ("troops", "View Troops"),
-                ("ships", "View Fleet"),
-                (
-                    "toggle_fmt",
-                    f"Switch Format to {'Sections' if table_format else 'Table'}",
-                ),
-            ]
-            if len(view_ids) == 1 and len(all_ids) > 1:
-                next_choices.append(("all_cities", "View All Cities"))
-            if len(all_ids) > 1:
-                next_choices.append(("pick_city", "View Specific City"))
-
-            action = await tui_select(
-                "View Army — Options",
-                next_choices,
-                subtitle=f"Current: {kind_label} | {scope_label} | {fmt_label}",
-                allow_cancel=True,
-                cancel_label="Back to Menu",
-            )
-            if action is None:
-                return None
-            if action == "troops":
-                show_ships = False
-            elif action == "ships":
-                show_ships = True
-            elif action == "toggle_fmt":
-                table_format = not table_format
-            elif action == "all_cities":
-                if not loaded_all:
-                    await tui_message(
-                        "View Army",
-                        "Gathering military data for all {:d} cities...".format(len(all_ids)),
-                        level="info",
-                        wait_enter=False,
-                    )
-                    missing_ids = [cid for cid in all_ids if cid not in city_names]
-                    m_names, m_ground, m_ships = await _load_military_data(
-                        session, missing_ids, all_cities
-                    )
-                    city_names.update(m_names)
-                    city_ground.update(m_ground)
-                    city_ships.update(m_ships)
-                    active_cities = dict(all_cities)
-                    loaded_all = True
-                view_ids = list(all_ids)
-            elif action == "pick_city":
-                chosen_city = await chooseCity(
-                    session,
-                    title="View Army — Select City",
-                    allow_none=True,
-                )
-                if chosen_city is None:
-                    continue
-                cid = str(chosen_city["id"])
-                if cid not in city_names:
-                    city_meta = dict(all_cities.get(cid, chosen_city))
-                    city_meta.setdefault("id", cid)
-                    city_meta.setdefault("name", chosen_city.get("name", cid))
-                    active_cities[cid] = city_meta
-                    m_names, m_ground, m_ships = await _load_military_data(
-                        session, [cid], active_cities
-                    )
-                    city_names.update(m_names)
-                    city_ground.update(m_ground)
-                    city_ships.update(m_ships)
-                view_ids = [cid]
-
+        scope_label = (
+            city_names[active_ids[0]] if len(active_ids) == 1 else "All Cities"
+        )
+        kind_labels = {"troops": "Troops", "fleet": "Fleet", "both": "Troops & Fleet"}
+        kind_label = kind_labels.get(unit_type, "Army")
+        fmt_label = "Table" if view_format == "table" else "Sections"
+        content = _format_army_view(
+            city_names,
+            active_ids,
+            city_ground,
+            city_ships,
+            active_cities,
+            unit_type,
+            view_format,
+        )
+        await tui_view(
+            f"{kind_label} — {scope_label}",
+            content,
+            subtitle=f"Format: {fmt_label}",
+        )
+        return None
     except KeyboardInterrupt:
         return None

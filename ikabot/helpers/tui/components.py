@@ -12,9 +12,10 @@ CRITICAL: ``prompt_toolkit`` is NEVER imported at module import time. Every
 module in non-TTY / CI environments never loads terminal drivers.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import re
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from ikabot.helpers import gui
 from ikabot.helpers.tui.prompts import (
@@ -37,7 +38,7 @@ TUI_STYLE: Dict[str, str] = {
     "title": "bold fg:ansicyan",
     "subtitle": "fg:ansiyellow",
     "info": "",
-    "selected": "reverse bold",
+    "selected": "bg:#a8a8a8 fg:#111111",
     "divider": "fg:ansibrightblack",
     "footer": "bg:#222222 fg:#cccccc",
     "error": "bold fg:#ff5555",
@@ -49,7 +50,7 @@ TUI_STYLE: Dict[str, str] = {
     "input": "bg:#1e1e1e fg:#ffffff",
     "input.focused": "bg:#264f78 fg:#ffffff bold",
     "toggle": "fg:ansiwhite",
-    "toggle.focused": "reverse bold",
+    "toggle.focused": "bg:#a8a8a8 fg:#111111",
     "button": "bg:#333333 fg:#ffffff",
     "button.focused": "bg:#006699 fg:#ffffff bold",
     "card.info": "bold fg:ansicyan",
@@ -58,7 +59,9 @@ TUI_STYLE: Dict[str, str] = {
     "card.error": "bold fg:#ff5555",
 }
 
-_VALID_FIELD_KINDS = frozenset({"text", "int", "bool", "select", "password"})
+_VALID_FIELD_KINDS = frozenset(
+    {"text", "int", "bool", "select", "password", "multi_select"}
+)
 _VALID_LEVELS = frozenset({"info", "success", "warning", "error"})
 _LEVEL_BADGES = {
     "info": "[INFO]",
@@ -67,7 +70,133 @@ _LEVEL_BADGES = {
     "error": "[ERROR]",
 }
 _CANCEL_SENTINEL = object()
+_UNSET = object()
 _ANSI_ESC_RE = re.compile(r"\x1b\[")
+_active_tui_output: Optional[Any] = None
+
+
+class _PersistentAltScreenOutput:
+    """Proxy wrapping a prompt_toolkit Output so consecutive full-screen
+    Applications remain inside a single alternate screen buffer without
+    flashing the user's shell between screens."""
+
+    def __init__(self, real_output: Any) -> None:
+        self._real = real_output
+
+    def enter_alternate_screen(self) -> None:
+        self._real.erase_screen()
+        self._real.cursor_goto(0, 0)
+
+    def quit_alternate_screen(self) -> None:
+        # Stay in alternate screen until tui_screen_session exits.
+        pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def get_tui_output(explicit_output: Any = None) -> Any:
+    """Return ``explicit_output`` if provided, else the active persistent TUI output."""
+    if explicit_output is not None:
+        return explicit_output
+    return _active_tui_output
+
+
+@contextmanager
+def tui_screen_session(output: Any = None) -> Iterator[Optional[Any]]:
+    """Keep the terminal in a single alternate screen buffer across TUI screens.
+
+    On non-TTY / CI pipes (with no explicit ``output``), yields ``None`` without
+    importing ``prompt_toolkit``.
+    """
+    global _active_tui_output
+    if output is None and not is_interactive_tty():
+        yield None
+        return
+
+    owns_session = output is not None or _active_tui_output is None
+    if not owns_session:
+        yield _active_tui_output
+        return
+
+    if output is not None:
+        real_out = output
+    else:
+        from prompt_toolkit.output.defaults import create_output
+
+        real_out = create_output()
+
+    prev_output = _active_tui_output
+    proxy = _PersistentAltScreenOutput(real_out)
+    real_out.enter_alternate_screen()
+    real_out.erase_screen()
+    real_out.cursor_goto(0, 0)
+    real_out.flush()
+    _active_tui_output = proxy
+    try:
+        yield proxy
+    finally:
+        _active_tui_output = prev_output
+        try:
+            real_out.show_cursor()
+        except Exception:
+            pass
+        try:
+            real_out.reset_attributes()
+        except Exception:
+            pass
+        try:
+            real_out.quit_alternate_screen()
+        except Exception:
+            pass
+        try:
+            real_out.flush()
+        except Exception:
+            pass
+
+
+def render_tui_loading(title: str, message: str = "Loading...") -> None:
+    """Render a minimal loading header + message inside the persistent alt-screen.
+
+    No-op on non-TTY / when no ``tui_screen_session`` is active (never imports
+    ``prompt_toolkit`` on non-TTY pipes).
+    """
+    out = _active_tui_output
+    if out is None:
+        return
+    try:
+        from prompt_toolkit.formatted_text import FormattedText
+        from prompt_toolkit.shortcuts import print_formatted_text
+        from prompt_toolkit.styles import Style
+
+        width = 80
+        try:
+            size = out.get_size()
+            if size and size.columns:
+                width = max(20, int(size.columns))
+        except Exception:
+            pass
+        header = _format_header_bar(title)
+        padded_header = header.ljust(width)
+        out.erase_screen()
+        out.cursor_goto(0, 0)
+        out.hide_cursor()
+        print_formatted_text(
+            FormattedText(
+                [
+                    ("class:status", padded_header + "\n"),
+                    ("class:divider", "-" * width + "\n"),
+                    ("", "\n"),
+                    ("class:subtitle", f"  {message}\n"),
+                ]
+            ),
+            style=Style.from_dict(TUI_STYLE),
+            output=out,
+            end="",
+        )
+        out.flush()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -89,12 +218,62 @@ class Field:
     help_text: str = ""
     validator: Optional[Callable[[Any], Optional[str]]] = None
     allow_empty: bool = False
+    require_one: bool = False
+    visible_when: Optional[Callable[[Dict[str, Any]], bool]] = None
+    choices_fn: Optional[Callable[[Dict[str, Any]], Sequence[Tuple[Any, str]]]] = None
+    indent: int = 0
+    section: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.kind not in _VALID_FIELD_KINDS:
             raise ValueError(
                 f"Unsupported Field.kind {self.kind!r}; expected one of {sorted(_VALID_FIELD_KINDS)}"
             )
+        self.indent = max(0, int(self.indent or 0))
+
+
+def _normalize_multi_default(default: Any) -> List[Any]:
+    if default in (None, ""):
+        return []
+    if isinstance(default, (list, tuple, set, frozenset)):
+        return list(default)
+    return [default]
+
+
+def _normalized_field_default(field: Field) -> Any:
+    if field.kind == "bool":
+        return bool(field.default)
+    if field.kind == "multi_select":
+        return _normalize_multi_default(field.default)
+    if field.kind == "int":
+        if field.default in ("", None):
+            return None
+        return int(field.default)
+    return field.default
+
+
+def _normalize_choices(raw_choices: Optional[Sequence[Any]]) -> List[Tuple[Any, str]]:
+    return [(item[0], str(item[1])) for item in (raw_choices or [])]
+
+
+def _extract_preselected(raw_choices: Optional[Sequence[Any]]) -> List[Any]:
+    return [
+        item[0]
+        for item in (raw_choices or [])
+        if len(item) >= 3 and bool(item[2])
+    ]
+
+
+def _parse_live_int(raw: str) -> Optional[int]:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    if re.fullmatch(r"-?\d+", stripped):
+        try:
+            return int(stripped)
+        except ValueError:
+            return None
+    return None
 
 
 def tui_active() -> bool:
@@ -103,7 +282,9 @@ def tui_active() -> bool:
 
 
 def _use_ptk(input_obj: Any, output_obj: Any) -> bool:
-    return is_interactive_tty() or (input_obj is not None and output_obj is not None)
+    return is_interactive_tty() or (
+        input_obj is not None and get_tui_output(output_obj) is not None
+    )
 
 
 def _format_header_bar(title: str) -> str:
@@ -228,9 +409,11 @@ def _build_header_widgets(
     title: str,
     subtitle: Optional[str] = None,
     info: Optional[str] = None,
+    info_getter: Optional[Callable[[], Optional[str]]] = None,
 ) -> List[Any]:
     """Construct the shared header / subtitle / info / divider widgets (TTY only)."""
-    from prompt_toolkit.layout import Window
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.layout import ConditionalContainer, Window
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.layout.dimension import Dimension
 
@@ -254,7 +437,35 @@ def _build_header_widgets(
                 wrap_lines=True,
             )
         )
-    if info:
+    if info_getter is not None:
+        static_info = str(info).replace("\r\n", "\n") if info else ""
+
+        def _effective_info() -> str:
+            dyn = info_getter()
+            dyn_text = str(dyn).replace("\r\n", "\n") if dyn else ""
+            if static_info and dyn_text:
+                return f"{static_info}\n{dyn_text}"
+            return dyn_text or static_info
+
+        def _render_dyn_info() -> List[Tuple[str, str]]:
+            txt = _effective_info()
+            if not txt:
+                return []
+            prefixed = "\n".join(f" {line}" if line else "" for line in txt.splitlines())
+            return _to_formatted_text(prefixed, default_style="class:info")
+
+        widgets.append(
+            ConditionalContainer(
+                Window(
+                    FormattedTextControl(_render_dyn_info),
+                    height=Dimension(max=8),
+                    dont_extend_height=True,
+                    wrap_lines=True,
+                ),
+                filter=Condition(lambda: bool(_effective_info())),
+            )
+        )
+    elif info:
         info_text = str(info).replace("\r\n", "\n")
         prefixed = "\n".join(f" {line}" if line else "" for line in info_text.splitlines())
         info_lines = max(1, len(prefixed.splitlines()))
@@ -455,7 +666,7 @@ async def tui_select(
         style=Style.from_dict(TUI_STYLE),
         full_screen=True,
         input=input,
-        output=output,
+        output=get_tui_output(output),
     )
     return await app.run_async()
 
@@ -630,7 +841,7 @@ async def tui_multi_select(
         style=Style.from_dict(TUI_STYLE),
         full_screen=True,
         input=input,
-        output=output,
+        output=get_tui_output(output),
     )
     return await app.run_async()
 
@@ -756,7 +967,7 @@ async def tui_confirm(
         style=Style.from_dict(TUI_STYLE),
         full_screen=True,
         input=input,
-        output=output,
+        output=get_tui_output(output),
     )
     return await app.run_async()
 
@@ -939,7 +1150,7 @@ async def tui_input(
         style=Style.from_dict(TUI_STYLE),
         full_screen=True,
         input=input,
-        output=output,
+        output=get_tui_output(output),
     )
     return await app.run_async()
 
@@ -954,11 +1165,16 @@ async def tui_form(
     *,
     subtitle: Optional[str] = None,
     info: Optional[str] = None,
+    info_fn: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
     submit_label: str = "Continue",
     input: Any = None,
     output: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    """Full-screen multi-field form with inline validation and non-TTY fallback.
+    """Full-screen dynamic multi-field form with inline validation and non-TTY fallback.
+
+    Supports reactive ``visible_when``, dynamic ``choices_fn``, inline
+    ``multi_select``, ``indent``, ``section`` sub-headers, live ``info_fn``,
+    and scrollable form body.
 
     Returns a ``dict`` mapping ``field.key -> typed_value``, or ``None`` if cancelled.
     """
@@ -972,14 +1188,57 @@ async def tui_form(
             print(subtitle)
         if info:
             print(info)
+        live_vals: Dict[str, Any] = {
+            f.key: _normalized_field_default(f) for f in field_list
+        }
+        if info_fn is not None:
+            preview_vals = dict(live_vals)
+            for f in field_list:
+                if f.visible_when is not None and not f.visible_when(dict(preview_vals)):
+                    preview_vals[f.key] = _normalized_field_default(f)
+                    continue
+                if f.kind == "select":
+                    raw_opts = (
+                        f.choices_fn(dict(preview_vals))
+                        if f.choices_fn is not None
+                        else f.choices
+                    )
+                    opts = _normalize_choices(raw_opts)
+                    if opts:
+                        matched = next((v for v, _l in opts if v == f.default), _UNSET)
+                        preview_vals[f.key] = opts[0][0] if matched is _UNSET else matched
+                    else:
+                        preview_vals[f.key] = None
+            dyn_info = info_fn(preview_vals)
+            if dyn_info:
+                print(dyn_info)
+
         result: Dict[str, Any] = {}
+        active_section: Optional[str] = None
+        printed_section: Optional[str] = None
         for f in field_list:
+            if f.section == "":
+                active_section = None
+            elif f.section is not None:
+                active_section = f.section
+
+            if f.visible_when is not None and not f.visible_when(dict(live_vals)):
+                norm_def = _normalized_field_default(f)
+                result[f.key] = norm_def
+                live_vals[f.key] = norm_def
+                continue
+
+            if active_section is not None and active_section != printed_section:
+                print(f"\n{active_section}")
+                printed_section = active_section
+
+            pad = " " * f.indent
             if f.help_text:
-                print(f"  ({f.help_text})")
+                print(f"{pad}  ({f.help_text})")
             if f.kind == "bool":
                 for _attempt in range(20):
                     val = await tui_confirm(
-                        f.label,
+                        f"{pad}{f.label}",
                         default=bool(f.default),
                         allow_cancel=True,
                     )
@@ -991,13 +1250,21 @@ async def tui_form(
                             print(err)
                             continue
                     result[f.key] = bool(val)
+                    live_vals[f.key] = bool(val)
                     break
                 else:
                     return None
             elif f.kind == "select":
-                opts = list(f.choices or [])
+                raw_opts = (
+                    f.choices_fn(dict(live_vals))
+                    if f.choices_fn is not None
+                    else f.choices
+                )
+                opts = _normalize_choices(raw_opts)
                 if not opts:
-                    result[f.key] = f.default
+                    empty_sel = None if f.choices_fn is not None else f.default
+                    result[f.key] = empty_sel
+                    live_vals[f.key] = empty_sel
                     continue
                 def_idx = 0
                 for idx, (cval, _clbl) in enumerate(opts):
@@ -1006,7 +1273,7 @@ async def tui_form(
                         break
                 for _attempt in range(20):
                     val = await tui_select(
-                        f.label,
+                        f"{pad}{f.label}",
                         opts,
                         allow_cancel=True,
                         default_index=def_idx,
@@ -1019,33 +1286,83 @@ async def tui_form(
                             print(err)
                             continue
                     result[f.key] = val
+                    live_vals[f.key] = val
+                    break
+                else:
+                    return None
+            elif f.kind == "multi_select":
+                raw_opts = (
+                    f.choices_fn(dict(live_vals))
+                    if f.choices_fn is not None
+                    else f.choices
+                )
+                pre_defaults = _normalize_multi_default(f.default)
+                ms_choices: List[Tuple[Any, str, bool]] = []
+                for item in (raw_opts or []):
+                    pre = (len(item) >= 3 and bool(item[2])) or (
+                        item[0] in pre_defaults
+                    )
+                    ms_choices.append((item[0], str(item[1]), pre))
+                if not ms_choices:
+                    if f.require_one or f.required:
+                        print("Select at least one option.")
+                        return None
+                    result[f.key] = []
+                    live_vals[f.key] = []
+                    continue
+                for _attempt in range(20):
+                    val = await tui_multi_select(
+                        f"{pad}{f.label}",
+                        ms_choices,
+                        allow_cancel=True,
+                        require_one=bool(f.require_one or f.required),
+                    )
+                    if val is None:
+                        return None
+                    if (f.require_one or f.required) and not val:
+                        print("Select at least one option.")
+                        continue
+                    if f.validator is not None:
+                        err = f.validator(val)
+                        if err:
+                            print(err)
+                            continue
+                    chosen_list = list(val)
+                    result[f.key] = chosen_list
+                    live_vals[f.key] = chosen_list
                     break
                 else:
                     return None
             elif f.kind == "int":
                 eff_allow_empty = bool(f.allow_empty) and not bool(f.required)
                 val = await tui_input(
-                    f.label,
-                    f.label,
+                    f"{pad}{f.label}",
+                    f"{pad}{f.label}",
                     default=f.default,
                     digit=True,
                     min_val=f.min_val,
                     max_val=f.max_val,
                     allow_empty=eff_allow_empty,
                     validator=(
-                        (lambda v, _v=f.validator, _ae=eff_allow_empty: _v(None if (v == "" and _ae) else v))
+                        (
+                            lambda v, _v=f.validator, _ae=eff_allow_empty: _v(
+                                None if (v == "" and _ae) else v
+                            )
+                        )
                         if f.validator is not None
                         else None
                     ),
                 )
                 if val is None:
                     return None
-                result[f.key] = None if (val == "" and eff_allow_empty) else val
+                parsed_int = None if (val == "" and eff_allow_empty) else val
+                result[f.key] = parsed_int
+                live_vals[f.key] = parsed_int
             else:
                 eff_allow_empty = bool(f.allow_empty) and not bool(f.required)
                 val = await tui_input(
-                    f.label,
-                    f.label,
+                    f"{pad}{f.label}",
+                    f"{pad}{f.label}",
                     default=f.default,
                     password=(f.kind == "password"),
                     allow_empty=eff_allow_empty,
@@ -1054,6 +1371,7 @@ async def tui_form(
                 if val is None:
                     return None
                 result[f.key] = val
+                live_vals[f.key] = val
         return result
 
     from prompt_toolkit.application import Application
@@ -1070,42 +1388,215 @@ async def tui_form(
         Window,
     )
     from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+    from prompt_toolkit.layout.dimension import Dimension
     from prompt_toolkit.layout.processors import PasswordProcessor
     from prompt_toolkit.styles import Style
 
     n_fields = len(field_list)
-    total_focusables = n_fields + 2  # fields + Submit + Cancel
     focus_index = 0
     error_msg = ""
+    app_ref: List[Any] = [None]
 
+    visible: List[bool] = [True] * n_fields
     buffers: Dict[int, Buffer] = {}
     bool_vals: Dict[int, bool] = {}
     select_opts: Dict[int, List[Tuple[Any, str]]] = {}
     select_idx: Dict[int, int] = {}
+    select_val: Dict[int, Any] = {}
+    multi_opts: Dict[int, List[Tuple[Any, str]]] = {}
+    multi_selected: Dict[int, List[Any]] = {}
+    multi_cursor: Dict[int, int] = {}
+    multi_initialized: Dict[int, bool] = {}
+    live_vals: Dict[str, Any] = {}
     controls: List[Window] = []
     form_rows: List[Any] = []
 
-    def _clear_error(_buf=None):
+    def _clear_error(_buf=None) -> None:
         nonlocal error_msg
         if error_msg:
             error_msg = ""
 
-    label_width = min(32, max((len(f.label) for f in field_list), default=10) + 3)
+    def _field_live_value(i: int) -> Any:
+        f = field_list[i]
+        if f.kind == "bool":
+            return bool_vals[i]
+        if f.kind == "select":
+            return None if select_val[i] is _UNSET else select_val[i]
+        if f.kind == "multi_select":
+            cur_opts = multi_opts[i]
+            return [v for v, _lbl in cur_opts if v in multi_selected[i]]
+        if f.kind == "int":
+            return _parse_live_int(buffers[i].text)
+        return buffers[i].text
+
+    def _reconcile_select(i: int, opts: List[Tuple[Any, str]]) -> None:
+        select_opts[i] = opts
+        if not opts:
+            select_idx[i] = 0
+            select_val[i] = None
+            return
+        cur_v = select_val[i]
+        if cur_v is not _UNSET:
+            for j, (v, _lbl) in enumerate(opts):
+                if v == cur_v:
+                    select_idx[i] = j
+                    select_val[i] = v
+                    return
+        select_idx[i] = 0
+        select_val[i] = opts[0][0]
+
+    def _sync_state(app_obj: Any = None) -> Dict[str, Any]:
+        nonlocal focus_index
+        vals: Dict[str, Any] = {}
+        for i, f in enumerate(field_list):
+            vals[f.key] = (
+                _field_live_value(i) if visible[i] else _normalized_field_default(f)
+            )
+
+        for _pass in range(3):
+            changed = False
+            for i, f in enumerate(field_list):
+                vis = (
+                    True
+                    if f.visible_when is None
+                    else bool(f.visible_when(dict(vals)))
+                )
+                if vis != visible[i]:
+                    visible[i] = vis
+                    changed = True
+
+                if not vis:
+                    new_val = _normalized_field_default(f)
+                else:
+                    if f.kind == "select":
+                        if f.choices_fn is not None:
+                            raw_opts = f.choices_fn(dict(vals))
+                            _reconcile_select(i, _normalize_choices(raw_opts))
+                        else:
+                            _reconcile_select(i, select_opts[i])
+                    elif f.kind == "multi_select":
+                        if f.choices_fn is not None:
+                            raw_opts = f.choices_fn(dict(vals))
+                            opts = _normalize_choices(raw_opts)
+                            multi_opts[i] = opts
+                            if not multi_initialized[i]:
+                                multi_initialized[i] = True
+                                if not multi_selected[i]:
+                                    multi_selected[i] = _extract_preselected(raw_opts)
+                            if opts:
+                                multi_cursor[i] = min(
+                                    multi_cursor[i], len(opts) - 1
+                                )
+                            else:
+                                multi_cursor[i] = 0
+                    new_val = _field_live_value(i)
+
+                prev_val = vals.get(f.key, _UNSET)
+                if prev_val != new_val or type(prev_val) is not type(new_val):
+                    vals[f.key] = new_val
+                    changed = True
+            if not changed:
+                break
+
+        live_vals.clear()
+        live_vals.update(vals)
+
+        if focus_index < n_fields and not visible[focus_index]:
+            vis_fields = [i for i in range(n_fields) if visible[i]]
+            if vis_fields:
+                old_idx = focus_index
+                focus_index = min(
+                    vis_fields, key=lambda idx: (abs(idx - old_idx), idx)
+                )
+            else:
+                focus_index = n_fields
+            if (
+                focus_index < n_fields
+                and field_list[focus_index].kind == "multi_select"
+            ):
+                multi_cursor[focus_index] = 0
+            if app_obj is not None and controls:
+                app_obj.layout.focus(controls[focus_index])
+
+        if app_obj is not None:
+            app_obj.invalidate()
+        return dict(live_vals)
+
+    def _current_values() -> Dict[str, Any]:
+        return dict(live_vals)
+
+    def _on_text_changed(_buf=None) -> None:
+        _clear_error()
+        _sync_state(app_ref[0])
+
+    # Group fields into named sections so a section header renders iff at least
+    # one field in that section is currently visible.
+    section_members: Dict[int, List[int]] = {}
+    section_titles: Dict[int, str] = {}
+    cur_sec_anchor: Optional[int] = None
+    cur_sec_title: Optional[str] = None
+    for idx, f in enumerate(field_list):
+        if f.section == "":
+            cur_sec_anchor = None
+            cur_sec_title = None
+        elif f.section is not None and f.section != cur_sec_title:
+            cur_sec_anchor = idx
+            cur_sec_title = f.section
+            section_titles[idx] = f.section
+            section_members[idx] = [idx]
+        elif cur_sec_anchor is not None:
+            section_members[cur_sec_anchor].append(idx)
+
+    non_multi_label_lens = [
+        f.indent + len(f.label) for f in field_list if f.kind != "multi_select"
+    ]
+    label_width = min(40, max(non_multi_label_lens, default=10) + 5)
 
     for idx, f in enumerate(field_list):
+        if idx in section_titles:
+            sec_title = section_titles[idx]
+            members = list(section_members[idx])
+            sec_vis_cond = Condition(
+                lambda m=members: any(visible[k] for k in m)
+            )
+            sec_spacer_cond = Condition(
+                lambda m=members, anchor=idx: (
+                    any(visible[k] for k in m)
+                    and any(visible[j] for j in range(anchor))
+                )
+            )
+            form_rows.append(
+                ConditionalContainer(Window(height=1), filter=sec_spacer_cond)
+            )
+            form_rows.append(
+                ConditionalContainer(
+                    Window(
+                        FormattedTextControl(
+                            lambda st=sec_title: [("class:section", f" {st}")]
+                        ),
+                        height=1,
+                    ),
+                    filter=sec_vis_cond,
+                )
+            )
+
+        field_vis_cond = Condition(lambda i=idx: visible[i])
+        pad = " " * f.indent
+
         if f.kind in ("text", "int", "password"):
             init_text = "" if f.default is None else str(f.default)
             buf = Buffer(
                 document=Document(init_text, cursor_position=len(init_text)),
                 multiline=False,
             )
-            buf.on_text_changed += _clear_error
             buffers[idx] = buf
             processors = [PasswordProcessor()] if f.kind == "password" else []
             ctrl_win = Window(
                 content=BufferControl(buffer=buf, input_processors=processors),
                 height=1,
-                style=lambda i=idx: "class:input.focused" if focus_index == i else "class:input",
+                style=lambda i=idx: (
+                    "class:input.focused" if focus_index == i else "class:input"
+                ),
             )
             controls.append(ctrl_win)
         elif f.kind == "bool":
@@ -1113,100 +1604,236 @@ async def tui_form(
 
             def _make_bool_render(i=idx):
                 def _render():
-                    st = "class:toggle.focused" if focus_index == i else "class:toggle"
+                    focused = focus_index == i
+                    st = "class:selected" if focused else "class:toggle"
                     mark = "[x] Yes" if bool_vals[i] else "[ ] No "
-                    return [(st, f" {mark} ")]
+                    frags: List[Tuple[str, str]] = []
+                    if focused:
+                        frags.append(("[SetCursorPosition]", ""))
+                    frags.append((st, f" {mark} "))
+                    return frags
+
                 return _render
 
             ctrl_win = Window(
-                content=FormattedTextControl(_make_bool_render(), focusable=True),
+                content=FormattedTextControl(
+                    _make_bool_render(), focusable=True, show_cursor=False
+                ),
                 height=1,
+                always_hide_cursor=True,
             )
             controls.append(ctrl_win)
         elif f.kind == "select":
-            opts = [(v, str(lbl)) for v, lbl in (f.choices or [])]
+            opts = _normalize_choices(f.choices)
             select_opts[idx] = opts
-            start_pos = 0
-            for j, (v, _lbl) in enumerate(opts):
-                if v == f.default:
-                    start_pos = j
-                    break
-            select_idx[idx] = start_pos
+            select_idx[idx] = 0
+            select_val[idx] = f.default
+            if f.choices_fn is None:
+                _reconcile_select(idx, opts)
 
             def _make_sel_render(i=idx):
                 def _render():
-                    st = "class:toggle.focused" if focus_index == i else "class:toggle"
+                    focused = focus_index == i
+                    st = "class:selected" if focused else "class:toggle"
+                    frags: List[Tuple[str, str]] = []
+                    if focused:
+                        frags.append(("[SetCursorPosition]", ""))
                     cur_opts = select_opts[i]
                     if not cur_opts:
-                        return [(st, " (no options) ")]
+                        frags.append((st, " (no options) "))
+                        return frags
                     pos = select_idx[i]
                     lbl = cur_opts[pos][1]
-                    return [(st, f" < {lbl} > ({pos + 1}/{len(cur_opts)}) ")]
+                    if len(cur_opts) > 1:
+                        frags.append((st, f" < ({pos + 1}/{len(cur_opts)}) "))
+                    else:
+                        frags.append((st, " < "))
+                    frags.extend(_to_formatted_text(lbl, default_style=st))
+                    frags.append((st, " > "))
+                    return frags
+
                 return _render
 
             ctrl_win = Window(
-                content=FormattedTextControl(_make_sel_render(), focusable=True),
+                content=FormattedTextControl(
+                    _make_sel_render(), focusable=True, show_cursor=False
+                ),
                 height=1,
+                always_hide_cursor=True,
+            )
+            controls.append(ctrl_win)
+        elif f.kind == "multi_select":
+            raw_init = f.choices or []
+            multi_opts[idx] = _normalize_choices(raw_init)
+            init_sel = _normalize_multi_default(f.default)
+            if not init_sel and raw_init:
+                init_sel = _extract_preselected(raw_init)
+            multi_selected[idx] = list(init_sel)
+            multi_cursor[idx] = 0
+            multi_initialized[idx] = f.choices_fn is None
+
+            def _make_multi_render(
+                i=idx,
+                lbl_text=f.label,
+                req=(f.required or f.require_one),
+                indent_str=pad,
+            ):
+                def _render():
+                    focused = focus_index == i
+                    lbl_st = "class:label.focused" if focused else "class:label"
+                    marker = "*" if req else " "
+                    prefix = ">" if focused else " "
+                    cur_opts = multi_opts[i]
+                    sel_count = sum(
+                        1 for v, _l in cur_opts if v in multi_selected[i]
+                    )
+                    frags: List[Tuple[str, str]] = []
+                    if focused and not cur_opts:
+                        frags.append(("[SetCursorPosition]", ""))
+                    frags.append((lbl_st, f"{indent_str}{prefix} {lbl_text}{marker}: "))
+                    frags.append(
+                        ("class:help", f"({sel_count}/{len(cur_opts)} selected)")
+                    )
+                    if not cur_opts:
+                        frags.append(("", f"\n{indent_str}    "))
+                        frags.append(("class:help", "(no options)"))
+                        return frags
+                    cur_pos = min(multi_cursor[i], len(cur_opts) - 1)
+                    for opt_idx, (opt_val, opt_lbl) in enumerate(cur_opts):
+                        is_cur = focused and opt_idx == cur_pos
+                        box = "[x]" if opt_val in multi_selected[i] else "[ ]"
+                        row_prefix = " > " if is_cur else "   "
+                        row_st = "class:selected" if is_cur else ""
+                        frags.append(("", f"\n{indent_str} "))
+                        if is_cur:
+                            frags.append(("[SetCursorPosition]", ""))
+                        frags.append((row_st, f"{row_prefix}{box} "))
+                        frags.extend(_to_formatted_text(opt_lbl, default_style=row_st))
+                        frags.append((row_st, " "))
+                    return frags
+
+                return _render
+
+            ctrl_win = Window(
+                content=FormattedTextControl(
+                    _make_multi_render(), focusable=True, show_cursor=False
+                ),
+                height=lambda i=idx: Dimension.exact(
+                    1 + max(1, len(multi_opts[i]))
+                ),
+                dont_extend_height=True,
+                always_hide_cursor=True,
             )
             controls.append(ctrl_win)
 
-        def _make_label_render(i=idx, lbl_text=f.label, req=f.required):
+            ms_rows: List[Any] = [ctrl_win]
+            if f.help_text:
+                ms_rows.append(
+                    Window(
+                        FormattedTextControl(
+                            lambda h=f.help_text, p=pad: [
+                                ("class:help", f"{p}    {h}")
+                            ]
+                        ),
+                        height=1,
+                    )
+                )
+            form_rows.append(
+                ConditionalContainer(
+                    HSplit(ms_rows) if len(ms_rows) > 1 else ctrl_win,
+                    filter=field_vis_cond,
+                )
+            )
+            continue
+
+        def _make_label_render(
+            i=idx, lbl_text=f.label, req=f.required, indent_str=pad
+        ):
             def _render():
                 st = "class:label.focused" if focus_index == i else "class:label"
                 marker = "*" if req else " "
                 prefix = ">" if focus_index == i else " "
-                return [(st, f"{prefix} {lbl_text}{marker}:")]
+                return [(st, f"{indent_str}{prefix} {lbl_text}{marker}:")]
+
             return _render
 
-        form_rows.append(
-            VSplit(
-                [
-                    Window(
-                        FormattedTextControl(_make_label_render()),
-                        width=label_width,
-                        height=1,
-                    ),
-                    ctrl_win,
-                    Window(width=2, height=1),
-                ],
-                height=1,
-            )
+        field_row: Any = VSplit(
+            [
+                Window(
+                    FormattedTextControl(_make_label_render()),
+                    width=label_width,
+                    height=1,
+                ),
+                ctrl_win,
+                Window(width=2, height=1),
+            ],
+            height=1,
         )
         if f.help_text:
-            form_rows.append(
-                Window(
-                    FormattedTextControl(
-                        lambda h=f.help_text: [("class:help", f"{' ' * label_width}{h}")]
+            field_row = HSplit(
+                [
+                    field_row,
+                    Window(
+                        FormattedTextControl(
+                            lambda h=f.help_text: [
+                                ("class:help", f"{' ' * label_width}{h}")
+                            ]
+                        ),
+                        height=1,
                     ),
-                    height=1,
-                )
+                ]
             )
+        form_rows.append(ConditionalContainer(field_row, filter=field_vis_cond))
+
+    # Perform initial reactive sync (visibility + dynamic choices) and wire text listeners
+    _sync_state(None)
+    for buf in buffers.values():
+        buf.on_text_changed += _on_text_changed
+
+    init_vis = [i for i in range(n_fields) if visible[i]]
+    focus_index = init_vis[0] if init_vis else n_fields
+
+    def _render_submit() -> List[Tuple[str, str]]:
+        focused = focus_index == n_fields
+        frags: List[Tuple[str, str]] = []
+        if focused:
+            frags.append(("[SetCursorPosition]", ""))
+        frags.append(
+            (
+                "class:button.focused" if focused else "class:button",
+                f"  {submit_label}  ",
+            )
+        )
+        return frags
+
+    def _render_cancel() -> List[Tuple[str, str]]:
+        focused = focus_index == n_fields + 1
+        frags: List[Tuple[str, str]] = []
+        if focused:
+            frags.append(("[SetCursorPosition]", ""))
+        frags.append(
+            (
+                "class:button.focused" if focused else "class:button",
+                "  Cancel  ",
+            )
+        )
+        return frags
 
     submit_win = Window(
         content=FormattedTextControl(
-            lambda: [
-                (
-                    "class:button.focused" if focus_index == n_fields else "class:button",
-                    f"  {submit_label}  ",
-                )
-            ],
-            focusable=True,
+            _render_submit, focusable=True, show_cursor=False
         ),
         height=1,
         width=len(submit_label) + 4,
+        always_hide_cursor=True,
     )
     cancel_win = Window(
         content=FormattedTextControl(
-            lambda: [
-                (
-                    "class:button.focused" if focus_index == n_fields + 1 else "class:button",
-                    "  Cancel  ",
-                )
-            ],
-            focusable=True,
+            _render_cancel, focusable=True, show_cursor=False
         ),
         height=1,
         width=10,
+        always_hide_cursor=True,
     )
     controls.append(submit_win)
     controls.append(cancel_win)
@@ -1225,15 +1852,43 @@ async def tui_form(
         )
     )
 
-    def _set_focus(app_obj, new_idx: int) -> None:
+    def _set_focus(app_obj: Any, new_idx: int) -> None:
         nonlocal focus_index
-        focus_index = new_idx % total_focusables
+        focus_index = new_idx
         app_obj.layout.focus(controls[focus_index])
 
-    def _try_submit(app_obj) -> None:
+    def _step_focus(
+        app_obj: Any, delta: int, *, enter_multi_from_bottom: bool = False
+    ) -> None:
+        nonlocal focus_index
+        vis_focusables = [i for i in range(n_fields) if visible[i]] + [
+            n_fields,
+            n_fields + 1,
+        ]
+        if focus_index in vis_focusables:
+            pos = vis_focusables.index(focus_index)
+            new_idx = vis_focusables[(pos + delta) % len(vis_focusables)]
+        else:
+            new_idx = vis_focusables[0]
+        focus_index = new_idx
+        if (
+            focus_index < n_fields
+            and field_list[focus_index].kind == "multi_select"
+        ):
+            opts = multi_opts[focus_index]
+            multi_cursor[focus_index] = (
+                (len(opts) - 1) if (enter_multi_from_bottom and opts) else 0
+            )
+        app_obj.layout.focus(controls[focus_index])
+
+    def _try_submit(app_obj: Any) -> None:
         nonlocal error_msg
+        _sync_state(app_obj)
         parsed_result: Dict[str, Any] = {}
         for i, f in enumerate(field_list):
+            if not visible[i]:
+                parsed_result[f.key] = _normalized_field_default(f)
+                continue
             if f.kind == "bool":
                 val: Any = bool_vals[i]
                 if f.validator is not None:
@@ -1260,6 +1915,22 @@ async def tui_form(
                         app_obj.invalidate()
                         return
                 parsed_result[f.key] = val
+            elif f.kind == "multi_select":
+                cur_opts = multi_opts[i]
+                chosen = [v for v, _lbl in cur_opts if v in multi_selected[i]]
+                if (f.require_one or f.required) and not chosen:
+                    error_msg = f"{f.label}: Select at least one option."
+                    _set_focus(app_obj, i)
+                    app_obj.invalidate()
+                    return
+                if f.validator is not None:
+                    err = f.validator(chosen)
+                    if err:
+                        error_msg = f"{f.label}: {err}"
+                        _set_focus(app_obj, i)
+                        app_obj.invalidate()
+                        return
+                parsed_result[f.key] = chosen
             else:
                 raw = buffers[i].text
                 eff_allow_empty = bool(f.allow_empty) and not bool(f.required)
@@ -1286,19 +1957,45 @@ async def tui_form(
     is_select_focused = Condition(
         lambda: focus_index < n_fields and field_list[focus_index].kind == "select"
     )
+    is_multi_focused = Condition(
+        lambda: focus_index < n_fields
+        and field_list[focus_index].kind == "multi_select"
+    )
     is_action_focused = Condition(lambda: focus_index >= n_fields)
 
     kb = KeyBindings()
 
     @kb.add("tab")
-    @kb.add("down")
-    def _next_field(event):
-        _set_focus(event.app, focus_index + 1)
+    def _tab_next(event):
+        _step_focus(event.app, +1, enter_multi_from_bottom=False)
 
     @kb.add("s-tab")
+    def _tab_prev(event):
+        _step_focus(event.app, -1, enter_multi_from_bottom=False)
+
+    @kb.add("down")
+    def _down(event):
+        if (
+            focus_index < n_fields
+            and field_list[focus_index].kind == "multi_select"
+        ):
+            opts = multi_opts[focus_index]
+            if opts and multi_cursor[focus_index] < len(opts) - 1:
+                multi_cursor[focus_index] += 1
+                return
+        _step_focus(event.app, +1, enter_multi_from_bottom=False)
+
     @kb.add("up")
-    def _prev_field(event):
-        _set_focus(event.app, focus_index - 1)
+    def _up(event):
+        if (
+            focus_index < n_fields
+            and field_list[focus_index].kind == "multi_select"
+        ):
+            opts = multi_opts[focus_index]
+            if opts and multi_cursor[focus_index] > 0:
+                multi_cursor[focus_index] -= 1
+                return
+        _step_focus(event.app, -1, enter_multi_from_bottom=True)
 
     @kb.add("space", filter=is_bool_focused)
     @kb.add("left", filter=is_bool_focused)
@@ -1306,33 +2003,80 @@ async def tui_form(
     def _toggle_bool(event):
         bool_vals[focus_index] = not bool_vals[focus_index]
         _clear_error()
+        _sync_state(event.app)
 
     @kb.add("y", filter=is_bool_focused)
     @kb.add("Y", filter=is_bool_focused)
     def _bool_yes(event):
         bool_vals[focus_index] = True
         _clear_error()
+        _sync_state(event.app)
 
     @kb.add("n", filter=is_bool_focused)
     @kb.add("N", filter=is_bool_focused)
     def _bool_no(event):
         bool_vals[focus_index] = False
         _clear_error()
+        _sync_state(event.app)
 
     @kb.add("space", filter=is_select_focused)
     @kb.add("right", filter=is_select_focused)
     def _select_next(event):
         opts = select_opts[focus_index]
         if opts:
-            select_idx[focus_index] = (select_idx[focus_index] + 1) % len(opts)
+            new_pos = (select_idx[focus_index] + 1) % len(opts)
+            select_idx[focus_index] = new_pos
+            select_val[focus_index] = opts[new_pos][0]
             _clear_error()
+            _sync_state(event.app)
 
     @kb.add("left", filter=is_select_focused)
     def _select_prev(event):
         opts = select_opts[focus_index]
         if opts:
-            select_idx[focus_index] = (select_idx[focus_index] - 1) % len(opts)
+            new_pos = (select_idx[focus_index] - 1) % len(opts)
+            select_idx[focus_index] = new_pos
+            select_val[focus_index] = opts[new_pos][0]
             _clear_error()
+            _sync_state(event.app)
+
+    @kb.add("space", filter=is_multi_focused)
+    def _multi_toggle(event):
+        opts = multi_opts[focus_index]
+        if not opts:
+            return
+        cur_pos = min(multi_cursor[focus_index], len(opts) - 1)
+        val = opts[cur_pos][0]
+        sel_list = multi_selected[focus_index]
+        if val in sel_list:
+            multi_selected[focus_index] = [v for v in sel_list if v != val]
+        else:
+            sel_list.append(val)
+        _clear_error()
+        _sync_state(event.app)
+
+    @kb.add("a", filter=is_multi_focused)
+    @kb.add("A", filter=is_multi_focused)
+    def _multi_toggle_all(event):
+        opts = multi_opts[focus_index]
+        if not opts:
+            return
+        sel_list = multi_selected[focus_index]
+        if all(v in sel_list for v, _lbl in opts):
+            multi_selected[focus_index] = []
+        else:
+            multi_selected[focus_index] = [v for v, _lbl in opts]
+        _clear_error()
+        _sync_state(event.app)
+
+    @kb.add("home", filter=is_multi_focused)
+    def _multi_home(event):
+        multi_cursor[focus_index] = 0
+
+    @kb.add("end", filter=is_multi_focused)
+    def _multi_end(event):
+        opts = multi_opts[focus_index]
+        multi_cursor[focus_index] = max(0, len(opts) - 1)
 
     @kb.add("left", filter=is_action_focused)
     @kb.add("right", filter=is_action_focused)
@@ -1350,10 +2094,14 @@ async def tui_form(
     def _enter(event):
         if focus_index == n_fields + 1:
             event.app.exit(result=None)
-        elif focus_index == n_fields or focus_index == n_fields - 1:
+        elif focus_index == n_fields:
             _try_submit(event.app)
         else:
-            _set_focus(event.app, focus_index + 1)
+            vis_fields = [i for i in range(n_fields) if visible[i]]
+            if not vis_fields or focus_index == vis_fields[-1]:
+                _try_submit(event.app)
+            else:
+                _step_focus(event.app, +1, enter_multi_from_bottom=False)
 
     @kb.add("c-s")
     def _ctrl_s(event):
@@ -1364,7 +2112,25 @@ async def tui_form(
     def _cancel(event):
         event.app.exit(result=None)
 
-    widgets = _build_header_widgets(title, subtitle=subtitle, info=info)
+    def _render_footer() -> List[Tuple[str, str]]:
+        if is_multi_focused():
+            hint = (
+                " [↑/↓] Item | [Space] Toggle | [a] All/None | "
+                "[Tab] Next | [Esc] Cancel "
+            )
+        else:
+            hint = (
+                " [Tab/↑/↓] Move | [Space/←/→] Toggle | "
+                "[Enter/Ctrl+S] Submit | [Esc] Cancel "
+            )
+        return [("class:footer", hint)]
+
+    info_getter = (
+        (lambda: info_fn(_current_values())) if info_fn is not None else None
+    )
+    widgets = _build_header_widgets(
+        title, subtitle=subtitle, info=info, info_getter=info_getter
+    )
     widgets.append(Window(height=1))
     widgets.append(ScrollablePane(HSplit(form_rows)))
     widgets.append(
@@ -1378,28 +2144,21 @@ async def tui_form(
     )
     widgets.append(
         Window(
-            FormattedTextControl(
-                lambda: [
-                    (
-                        "class:footer",
-                        " [Tab/↑/↓] Next/Prev | [Space/←/→] Toggle | "
-                        "[Enter] Next/Submit | [Ctrl+S] Submit | [Esc/Ctrl+C] Cancel ",
-                    )
-                ]
-            ),
+            FormattedTextControl(_render_footer),
             height=1,
             style="class:footer",
         )
     )
 
     app = Application(
-        layout=Layout(HSplit(widgets), focused_element=controls[0]),
+        layout=Layout(HSplit(widgets), focused_element=controls[focus_index]),
         key_bindings=kb,
         style=Style.from_dict(TUI_STYLE),
         full_screen=True,
         input=input,
-        output=output,
+        output=get_tui_output(output),
     )
+    app_ref[0] = app
     return await app.run_async()
 
 
@@ -1530,7 +2289,7 @@ async def tui_view(
         style=Style.from_dict(TUI_STYLE),
         full_screen=True,
         input=input,
-        output=output,
+        output=get_tui_output(output),
     )
     await app.run_async()
 
@@ -1632,7 +2391,7 @@ async def tui_message(
         style=Style.from_dict(TUI_STYLE),
         full_screen=True,
         input=input,
-        output=output,
+        output=get_tui_output(output),
     )
 
     if not wait_enter:
@@ -1675,4 +2434,7 @@ __all__ = [
     "tui_view",
     "tui_message",
     "tui_enter",
+    "tui_screen_session",
+    "get_tui_output",
+    "render_tui_loading",
 ]

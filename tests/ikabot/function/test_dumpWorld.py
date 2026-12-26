@@ -157,58 +157,63 @@ class TestDumpWorldAsyncDetails(unittest.IsolatedAsyncioTestCase):
 
 
 class TestDumpWorldConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_configurator_cancel_at_each_step_returns_none(self):
+    async def test_configurator_cancel_and_dynamic_schema(self):
         session = MagicMock()
 
         # Cancel at main menu
         with patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await dumpWorld(session, None, None, []))
 
-        # Decline privacy warning
+        # Cancel single dynamic dump form & verify dynamic visibility schema
+        seen = {}
+
+        async def _capture(_title, fields, **kwargs):
+            seen["fields"] = {f.key: f for f in fields}
+            seen["info"] = kwargs.get("info", "")
+            return None
+
         with (
             patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
-            patch("ikabot.function.dumpWorld.tui_confirm", new_callable=AsyncMock, return_value=False),
+            patch("ikabot.function.dumpWorld.tui_form", side_effect=_capture),
         ):
             self.assertIsNone(await dumpWorld(session, None, None, []))
 
-        # Cancel settings form
-        with (
-            patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
-            patch("ikabot.function.dumpWorld.tui_confirm", new_callable=AsyncMock, return_value=True),
-            patch("ikabot.function.dumpWorld.tui_form", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await dumpWorld(session, None, None, []))
-
-        # Cancel scope confirm
-        with (
-            patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
-            patch(
-                "ikabot.function.dumpWorld.tui_confirm",
-                new_callable=AsyncMock,
-                side_effect=[True, None],
-            ),
-            patch(
-                "ikabot.function.dumpWorld.tui_form",
-                new_callable=AsyncMock,
-                return_value={"waiting_ms": 1500, "shallow": False},
-            ),
-        ):
-            self.assertIsNone(await dumpWorld(session, None, None, []))
+        self.assertIn("ACCOUNT IDENTIFYING INFORMATION", seen["info"])
+        fmap = seen["fields"]
+        self.assertEqual(
+            list(fmap.keys()),
+            ["delay_ms", "shallow", "partial", "x", "y", "radius", "non_empty"],
+        )
+        self.assertFalse(fmap["partial"].visible_when({"shallow": True}))
+        self.assertTrue(fmap["partial"].visible_when({"shallow": False}))
+        for subkey in ("x", "y", "radius", "non_empty"):
+            self.assertEqual(fmap[subkey].indent, 2)
+            self.assertFalse(fmap[subkey].visible_when({"shallow": False, "partial": False}))
+            self.assertFalse(fmap[subkey].visible_when({"shallow": True, "partial": True}))
+            self.assertTrue(fmap[subkey].visible_when({"shallow": False, "partial": True}))
 
     async def test_configurator_shallow_dump_round_trips_through_prepare(self):
         session = MagicMock()
         with (
             patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
-            patch("ikabot.function.dumpWorld.tui_confirm", new_callable=AsyncMock, return_value=True),
             patch(
                 "ikabot.function.dumpWorld.tui_form",
                 new_callable=AsyncMock,
-                return_value={"waiting_ms": 500, "shallow": True},
-            ),
+                return_value={
+                    "delay_ms": 500,
+                    "shallow": True,
+                    "partial": False,
+                    "x": None,
+                    "y": None,
+                    "radius": 15,
+                    "non_empty": False,
+                },
+            ) as mock_form,
             patch("ikabot.function.dumpWorld.tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await dumpWorld(session, None, None, [])
 
+        mock_form.assert_awaited_once()
         self.assertEqual(
             cfg,
             {
@@ -235,27 +240,45 @@ class TestDumpWorldConfigurator(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_configurator_partial_dump_retry_and_prepare_round_trip(self):
+    async def test_configurator_partial_dump_retry_preserves_defaults_and_prepare_round_trip(self):
         session = MagicMock()
+        calls = []
+
+        async def _fake_form(_title, fields, **kwargs):
+            calls.append(({f.key: f.default for f in fields}, kwargs.get("subtitle")))
+            if len(calls) == 1:
+                return {
+                    "delay_ms": 1500,
+                    "shallow": False,
+                    "partial": True,
+                    "x": 50,
+                    "y": None,
+                    "radius": 10,
+                    "non_empty": True,
+                }
+            return {
+                "delay_ms": 1500,
+                "shallow": False,
+                "partial": True,
+                "x": 50,
+                "y": 60,
+                "radius": 10,
+                "non_empty": True,
+            }
+
         with (
             patch("ikabot.function.dumpWorld.tui_select", new_callable=AsyncMock, return_value="dump"),
-            patch(
-                "ikabot.function.dumpWorld.tui_confirm",
-                new_callable=AsyncMock,
-                side_effect=[True, True],
-            ),
-            patch(
-                "ikabot.function.dumpWorld.tui_form",
-                new_callable=AsyncMock,
-                side_effect=[
-                    {"waiting_ms": 1500, "shallow": False},
-                    {"x": 50, "y": None, "radius": 15, "non_empty_islands": False},
-                    {"x": 50, "y": 60, "radius": 10, "non_empty_islands": True},
-                ],
-            ),
+            patch("ikabot.function.dumpWorld.tui_form", side_effect=_fake_form),
             patch("ikabot.function.dumpWorld.tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await dumpWorld(session, None, None, [])
+
+        self.assertEqual(len(calls), 2)
+        retry_defaults, retry_sub = calls[1]
+        self.assertEqual(retry_defaults["x"], 50)
+        self.assertEqual(retry_defaults["radius"], 10)
+        self.assertTrue(retry_defaults["non_empty"])
+        self.assertIn("both Center X and Center Y", retry_sub)
 
         self.assertEqual(
             cfg,
@@ -268,9 +291,8 @@ class TestDumpWorldConfigurator(unittest.IsolatedAsyncioTestCase):
                 "non_empty_islands": True,
             },
         )
-        self.assertEqual(mock_msg.await_count, 2)
-        self.assertEqual(mock_msg.await_args_list[0].kwargs.get("level"), "warning")
-        self.assertEqual(mock_msg.await_args_list[1].kwargs.get("level"), "success")
+        mock_msg.assert_awaited_once()
+        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
 
         prepared = await prepare_dumpWorld(
             session, **{k: v for k, v in cfg.items() if k != "session"}

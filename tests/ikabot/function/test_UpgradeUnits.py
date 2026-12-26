@@ -179,73 +179,9 @@ class TestUpgradeTask(unittest.IsolatedAsyncioTestCase):
 
 
 class TestUpgradeUnitsConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_cancel_returns_none(self):
-        from ikabot.function import UpgradeUnits as mod
-
-        session = MagicMock()
-        session.get = AsyncMock(return_value='<input name="actionRequest" value="abc123">')
-
-        # No workshops
-        with (
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
-            patch.object(mod, "getCity", return_value=city("111", workshop_level=0)),
-            patch.object(mod, "tui_message", new_callable=AsyncMock),
-        ):
-            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
-
-        # Cancel at multi-city workshop selection
-        with (
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
-            patch.object(mod, "getCity", side_effect=[city("111", 10), city("222", 10)]),
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
-
-        # Cancel at unit/ship tab select inside workshop interface
-        with (
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
-            patch.object(mod, "getCity", return_value=city("111", 10)),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
-
-        # Cancel at final confirmation
+    def _sample_tab_resp(self):
         import json as _json
-        tab_resp = _json.dumps([[
-            "updateTemplateData",
-            {
-                "completeData": {
-                    "303": {
-                        "offensive": {
-                            "upgradeTypeDesc": "Damage",
-                            "currentLevel": {"upgradeLevel": 5, "upgradeEffect": 10},
-                            "nextLevel": {"upgradeLevel": 6, "upgradeEffect": 12, "goldCosts": "1000", "crystalCosts": "500"},
-                        }
-                    }
-                },
-                "unitDetails": {"303": {"unitName": "Hoplite"}},
-            },
-        ]])
-        with (
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
-            patch.object(mod, "getCity", return_value=city("111", 10)),
-            patch.object(mod, "getWorkshopTab", new_callable=AsyncMock, return_value=tab_resp),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="tabUnits"),
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, return_value=[0]),
-            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target_0": 8}),
-            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=False),
-            patch.object(mod, "tui_message", new_callable=AsyncMock),
-        ):
-            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
-
-    async def test_valid_config_round_trip_through_prepare(self):
-        import json as _json
-        from ikabot.function import UpgradeUnits as mod
-
-        workshop = Workshop()
-        session = MagicMock()
-        session.get = AsyncMock(return_value='<input name="actionRequest" value="abc123">')
-        tab_resp = _json.dumps([[
+        return _json.dumps([[
             "updateTemplateData",
             {
                 "completeData": {
@@ -265,22 +201,79 @@ class TestUpgradeUnitsConfigurator(unittest.IsolatedAsyncioTestCase):
                 "unitDetails": {"303": {"unitName": "Hoplite"}},
             },
         ]])
-        # First multi-select picks first workshop city; second multi-select picks first upgrade (offensive)
-        multi_calls = []
 
-        async def fake_multi_select(title, choices, **kwargs):
-            multi_calls.append(title)
-            if len(multi_calls) == 1:
-                return [choices[0][0]]
-            return [0]
+    async def test_cancel_returns_none(self):
+        from ikabot.function import UpgradeUnits as mod
+
+        session = MagicMock()
+        session.get = AsyncMock(return_value='<input name="actionRequest" value="abc123">')
+
+        # No workshops
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "getCity", return_value=city("111", workshop_level=0)),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+        # Cancel at Stage 1 (cities + unit_type form)
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "getCity", side_effect=[city("111", 10), city("222", 10)]),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+        # Cancel at Stage 2 (target levels form)
+        stage_res = iter([{"cities": ["111"], "unit_type": "tabUnits"}, None])
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getCity", return_value=city("111", 10)),
+            patch.object(mod, "getWorkshopTab", new_callable=AsyncMock, return_value=self._sample_tab_resp()),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=lambda *a, **k: next(stage_res)),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+        # Cancel at final confirmation
+        stage_res2 = iter([
+            {"cities": ["111"], "unit_type": "tabUnits"},
+            {"target_111_303_offensive": 8, "target_111_303_defensive": 0},
+        ])
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getCity", return_value=city("111", 10)),
+            patch.object(mod, "getWorkshopTab", new_callable=AsyncMock, return_value=self._sample_tab_resp()),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=lambda *a, **k: next(stage_res2)),
+            patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=False),
+            patch.object(mod, "tui_message", new_callable=AsyncMock),
+        ):
+            self.assertIsNone(await mod.UpgradeUnits(session, None, None, []))
+
+    async def test_valid_config_round_trip_and_breadcrumbs_through_prepare(self):
+        from ikabot.function import UpgradeUnits as mod
+
+        workshop = Workshop()
+        session = MagicMock()
+        session.get = AsyncMock(return_value='<input name="actionRequest" value="abc123">')
+        tab_resp = self._sample_tab_resp()
+        captured_forms = []
+
+        async def fake_forms(title, fields, **kwargs):
+            captured_forms.append((title, list(fields), kwargs))
+            if len(captured_forms) == 1:
+                return {"cities": ["111", "222"], "unit_type": "tabUnits"}
+            return {
+                "target_111_303_offensive": 8,
+                "target_111_303_defensive": 0,
+                "target_222_303_offensive": 0,
+                "target_222_303_defensive": 6,
+            }
 
         with (
             patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
             patch.object(mod, "getCity", side_effect=[city("111", 10), city("222", 10)]),
             patch.object(mod, "getWorkshopTab", new_callable=AsyncMock, return_value=tab_resp),
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="tabUnits"),
-            patch.object(mod, "tui_multi_select", new_callable=AsyncMock, side_effect=fake_multi_select),
-            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target_0": 8}),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=fake_forms),
             patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
             patch.object(mod, "tui_message", new_callable=AsyncMock),
             patch.object(mod, "getCityById", new_callable=AsyncMock, side_effect=lambda s, cid: city(cid)),
@@ -292,11 +285,31 @@ class TestUpgradeUnitsConfigurator(unittest.IsolatedAsyncioTestCase):
             clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
             prepared = await prepare_UpgradeUnits(session, **clean_cfg)
             self.assertEqual(prepared, {
-                "jobs": [{
-                    "city_id": "111",
-                    "upgrades": [{"unitId": "303", "upgradeType": "offensive", "target": 8}],
-                }]
+                "jobs": [
+                    {
+                        "city_id": "111",
+                        "upgrades": [{"unitId": "303", "upgradeType": "offensive", "target": 8}],
+                    },
+                    {
+                        "city_id": "222",
+                        "upgrades": [{"unitId": "303", "upgradeType": "defensive", "target": 6}],
+                    },
+                ]
             })
+
+        # Verify Stage 1 & Stage 2 fields and breadcrumb
+        s1 = {f.key: f for f in captured_forms[0][1]}
+        self.assertEqual(list(s1.keys()), ["cities", "unit_type"])
+        self.assertEqual(s1["cities"].kind, "multi_select")
+        self.assertTrue(s1["cities"].require_one)
+        self.assertEqual(captured_forms[1][2]["info"], "Cities: Alpha, Beta | Type: Troops")
+        s2 = {f.key: f for f in captured_forms[1][1]}
+        self.assertEqual(s2["target_111_303_offensive"].section, "Alpha (Workshop Lv.10)")
+        self.assertEqual(s2["target_222_303_offensive"].section, "Beta (Workshop Lv.10)")
+        # Validator accepts 0 (skip) and cur+1..max, rejects <= cur
+        self.assertIsNone(s2["target_111_303_offensive"].validator(0))
+        self.assertIsNone(s2["target_111_303_offensive"].validator(8))
+        self.assertIsNotNone(s2["target_111_303_offensive"].validator(5))
 
 
 if __name__ == "__main__":

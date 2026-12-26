@@ -17,7 +17,7 @@ from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.resources import getWineConsumptionPerHour, getAvailableResources, getProductionPerHour
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, asInt, requireNotifications
-from ikabot.helpers.tui import tui_confirm, tui_input, tui_message
+from ikabot.helpers.tui import Field, tui_form, tui_message
 from ikabot.helpers.varios import daysHoursMinutes
 from ikabot.helpers.planRoutes import executeRoutes
 
@@ -254,35 +254,44 @@ async def alertLowWine(session, event, stdin_fd, predetermined_input):
     if await checkTelegramData(session) is False:
         return None
 
-    hours = await tui_input(
+    form = await tui_form(
         "Alert Low Wine",
-        "Alert threshold (hours remaining)",
-        subtitle="Alert when wine in any city will run out in fewer than this many hours.",
-        digit=True,
-        min_val=1,
+        [
+            Field(
+                "hours",
+                "Alert threshold (hours)",
+                kind="int",
+                required=True,
+                min_val=1,
+                help_text="Alert when wine in any city will run out in fewer than this many hours",
+            ),
+            Field(
+                "auto_transfer",
+                "Auto-transfer wine if low",
+                kind="bool",
+                default=False,
+                help_text="Automatically send wine from a wine-producing city when needed",
+            ),
+            Field(
+                "amount",
+                "Wine amount to transfer",
+                kind="int",
+                required=True,
+                min_val=1,
+                indent=2,
+                visible_when=lambda v: v["auto_transfer"],
+                help_text="Amount of wine to send automatically",
+            ),
+        ],
+        subtitle="Configure low-wine alert threshold and optional automatic wine transfer.",
+        submit_label="Start Alert",
     )
-    if hours is None:
+    if form is None:
         return None
 
-    auto_transfer = await tui_confirm(
-        "Alert Low Wine",
-        "Would you like to automatically transfer wine if necessary?",
-        default=False,
-    )
-    if auto_transfer is None:
-        return None
-
-    transfer_amount = 0
-    if auto_transfer:
-        transfer_amount = await tui_input(
-            "Alert Low Wine",
-            "Wine amount to transfer",
-            subtitle="How much wine should be sent automatically when a city runs low?",
-            digit=True,
-            min_val=1,
-        )
-        if transfer_amount is None:
-            return None
+    hours = form["hours"]
+    auto_transfer = bool(form["auto_transfer"])
+    transfer_amount = form["amount"] if auto_transfer else 0
 
     if auto_transfer:
         summary = (

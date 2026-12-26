@@ -11,9 +11,9 @@ from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
+from ikabot.helpers.gui import bcolors
 from ikabot.helpers.market import getGold
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.pedirInfo import format_city_choices, getIdsOfCities
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asBool, asInt, requireOwnCity
 from ikabot.helpers.tui import (
@@ -21,7 +21,6 @@ from ikabot.helpers.tui import (
     tui_confirm,
     tui_form,
     tui_message,
-    tui_select,
     tui_view,
 )
 from ikabot.helpers.varios import *
@@ -614,43 +613,55 @@ async def trainSpies(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    scope = await tui_select(
-        "Train Spies",
-        [
-            ("select", "Select specific cities (pick cities to leave out)"),
-            ("all", "All cities"),
-        ],
-        subtitle="Trains spies in your safehouses (150 gold + 40 crystal per spy)",
-        allow_cancel=True,
-        cancel_label="Back",
-    )
-    if scope is None:
+    all_ids, all_cities = await getIdsOfCities(session)
+    if not all_ids:
+        await tui_message("Train Spies", "No cities found.", level="warning")
         return None
 
-    all_cities = scope == "all"
-    if all_cities:
-        cities_ids, cities = await getIdsOfCities(session)
-    else:
-        ignored_result = await ignoreCities(
-            session,
-            msg="Select cities to leave out:",
-            title="Train Spies — Exclude Cities",
-            allow_none=True,
-        )
-        if ignored_result is None:
-            return None
-        cities_ids, cities = ignored_result
-        if not cities_ids:
-            await tui_message("Train Spies", "No cities selected.", level="warning")
-            return None
+    city_opts = format_city_choices(all_ids, all_cities)
+
+    def _validate_ignored(chosen):
+        if len(chosen) >= len(all_ids):
+            return "At least one city must remain active."
+        return None
+
+    def _info_fn(vals):
+        if vals.get("scope") == "select":
+            ignored_set = {str(c) for c in (vals.get("ignored_cities") or [])}
+            active_cnt = sum(1 for cid in all_ids if str(cid) not in ignored_set)
+            return f"Active cities: {active_cnt}/{len(all_ids)} (ignoring {len(ignored_set)})"
+        return f"Active cities: All ({len(all_ids)})"
 
     fields = [
+        Field(
+            "scope",
+            "Cities scope",
+            kind="select",
+            default="all",
+            choices=[
+                ("all", f"All cities ({len(all_ids)})"),
+                ("select", "Select cities (exclude ignored)"),
+            ],
+            section="City Selection",
+        ),
+        Field(
+            "ignored_cities",
+            "Cities to ignore",
+            kind="multi_select",
+            default=[],
+            choices=city_opts,
+            indent=2,
+            visible_when=lambda v: v["scope"] == "select",
+            validator=_validate_ignored,
+            help_text="Toggle cities to leave out of spy training",
+        ),
         Field(
             "target",
             "Target spies per city",
             kind="int",
             default=0,
             min_val=0,
+            section="Training Settings",
             help_text="0 = fill safehouse, N = keep N spies per city",
         ),
         Field(
@@ -699,21 +710,40 @@ async def trainSpies(session, event, stdin_fd, predetermined_input):
             help_text="0 = run once now & stop, 1-24 = repeat in background",
         ),
     ]
-    city_summary = (
-        "All cities ({:d})".format(len(cities_ids))
-        if all_cities
-        else "{:d} selected {}".format(
-            len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
-        )
-    )
+
     form_data = await tui_form(
-        "Train Spies — Settings",
+        "Train Spies",
         fields,
-        subtitle=f"Scope: {city_summary}",
+        subtitle="Trains spies in your safehouses (150 gold + 40 crystal per spy)",
+        info_fn=_info_fn,
         submit_label="Continue",
     )
     if form_data is None:
         return None
+
+    all_cities_mode = form_data["scope"] == "all"
+    if all_cities_mode:
+        cities_ids = list(all_ids)
+        cities = dict(all_cities)
+    else:
+        ignored_set = {str(c) for c in (form_data.get("ignored_cities") or [])}
+        cities_ids = [cid for cid in all_ids if str(cid) not in ignored_set]
+        cities = {
+            cid: cdata
+            for cid, cdata in all_cities.items()
+            if str(cid) not in ignored_set
+        }
+        if not cities_ids:
+            await tui_message("Train Spies", "No cities selected.", level="warning")
+            return None
+
+    city_summary = (
+        "All cities ({:d})".format(len(cities_ids))
+        if all_cities_mode
+        else "{:d} selected {}".format(
+            len(cities_ids), "city" if len(cities_ids) == 1 else "cities"
+        )
+    )
 
     target = int(form_data["target"])
     gold_floor = int(form_data["goldFloor"])
@@ -780,7 +810,7 @@ async def trainSpies(session, event, stdin_fd, predetermined_input):
     return {
         "session": session,
         "run_hours": run_hours,
-        "cities_ids": None if all_cities else cities_ids,
+        "cities_ids": None if all_cities_mode else cities_ids,
         "settings": settings,
         "notification_mode": notification_mode,
         "check_now": False,

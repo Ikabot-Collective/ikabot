@@ -504,35 +504,93 @@ class TestDoTrainSpies(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTrainSpiesConfigurator(unittest.IsolatedAsyncioTestCase):
+    async def test_dynamic_single_screen_form_structure_and_visibility(self):
+        from ikabot.function import trainSpies as mod
+
+        session = Mock()
+        own = (
+            ["111", "222"],
+            {
+                "111": {"name": "Alpha", "tradegood": "1", "coords": "[10:10]"},
+                "222": {"name": "Beta", "tradegood": "3", "coords": "[10:11]"},
+            },
+        )
+        captured = {}
+
+        async def capture_form(title, fields, **kwargs):
+            captured["title"] = title
+            captured["fields"] = list(fields)
+            captured["kwargs"] = kwargs
+            return None
+
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=capture_form),
+        ):
+            self.assertIsNone(await mod.trainSpies(session, None, None, []))
+
+        by_key = {f.key: f for f in captured["fields"]}
+        self.assertEqual(
+            list(by_key.keys()),
+            [
+                "scope",
+                "ignored_cities",
+                "target",
+                "goldFloor",
+                "crystalFloor",
+                "maxPerPass",
+                "notification_mode",
+                "run_hours",
+            ],
+        )
+        ignored = by_key["ignored_cities"]
+        self.assertEqual(ignored.kind, "multi_select")
+        self.assertEqual(ignored.indent, 2)
+        self.assertFalse(ignored.visible_when({"scope": "all"}))
+        self.assertTrue(ignored.visible_when({"scope": "select"}))
+        self.assertEqual([cid for cid, _ in ignored.choices], ["111", "222"])
+        self.assertIn("(W)", ignored.choices[0][1])
+        self.assertIsNotNone(ignored.validator(["111", "222"]))
+        self.assertIsNone(ignored.validator(["222"]))
+        self.assertEqual(by_key["target"].section, "Training Settings")
+
+        info_fn = captured["kwargs"]["info_fn"]
+        self.assertIn("All (2)", info_fn({"scope": "all"}))
+        self.assertIn("1/2", info_fn({"scope": "select", "ignored_cities": ["222"]}))
+
     async def test_cancel_returns_none(self):
         from ikabot.function import trainSpies as mod
 
         session = Mock()
-        # Cancel at scope select
-        with patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await mod.trainSpies(session, None, None, []))
+        own = (["111"], {"111": {"name": "Alpha", "tradegood": "1"}})
 
-        # Cancel at ignoreCities
+        # Cancel at dynamic form
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="select"),
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await mod.trainSpies(session, None, None, []))
-
-        # Cancel at settings form
-        with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="all"),
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
             patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None),
         ):
             self.assertIsNone(await mod.trainSpies(session, None, None, []))
 
+        # All cities ignored returns None cleanly
+        with (
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
+            patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={
+                "scope": "select", "ignored_cities": ["111"],
+                "target": 0, "goldFloor": 0, "crystalFloor": 0, "maxPerPass": 100,
+                "notification_mode": 3, "run_hours": 4,
+            }),
+            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
+        ):
+            self.assertIsNone(await mod.trainSpies(session, None, None, []))
+            mock_msg.assert_awaited_once()
+
         # Cancel at confirmation
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="all"),
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
             patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={
-                "target": 0, "goldFloor": 0, "crystalFloor": 0, "maxPerPass": 100, "notification_mode": 3, "run_hours": 4
+                "scope": "all", "ignored_cities": [],
+                "target": 0, "goldFloor": 0, "crystalFloor": 0, "maxPerPass": 100,
+                "notification_mode": 3, "run_hours": 4,
             }),
             patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=None),
         ):
@@ -543,10 +601,11 @@ class TestTrainSpiesConfigurator(unittest.IsolatedAsyncioTestCase):
 
         session = Mock()
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="all"),
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha", "tradegood": "1"}})),
             patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={
-                "target": 10, "goldFloor": 0, "crystalFloor": 0, "maxPerPass": 50, "notification_mode": 3, "run_hours": 0
+                "scope": "all", "ignored_cities": [],
+                "target": 10, "goldFloor": 0, "crystalFloor": 0, "maxPerPass": 50,
+                "notification_mode": 3, "run_hours": 0,
             }),
             patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
             patch.object(mod, "tui_message", new_callable=AsyncMock),
@@ -563,23 +622,28 @@ class TestTrainSpiesConfigurator(unittest.IsolatedAsyncioTestCase):
         from ikabot.function.trainSpies import prepare_trainSpies
 
         session = Mock()
-        own = (["111", "222"], {"111": {"name": "Alpha"}, "222": {"name": "Beta"}})
+        own = (
+            ["111", "222"],
+            {"111": {"name": "Alpha", "tradegood": "1"}, "222": {"name": "Beta", "tradegood": "2"}},
+        )
         with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="select"),
-            patch.object(mod, "ignoreCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Alpha"}})),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
             patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={
-                "target": 12, "goldFloor": 5000, "crystalFloor": 1000, "maxPerPass": 40, "notification_mode": 2, "run_hours": 6
+                "scope": "select", "ignored_cities": ["222"],
+                "target": 12, "goldFloor": 5000, "crystalFloor": 1000, "maxPerPass": 40,
+                "notification_mode": 2, "run_hours": 6,
             }),
             patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
             patch.object(mod, "tui_message", new_callable=AsyncMock),
-            patch.object(mod, "tui_view", new_callable=AsyncMock),
+            patch.object(mod, "tui_view", new_callable=AsyncMock) as mock_view,
             patch.object(SpyTrainer, "run_pass", new_callable=AsyncMock, return_value=[{"name": "Alpha", "status": "TRAINED", "note": "5 spies"}]) as mock_pass,
             patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=own),
         ):
             cfg = await mod.trainSpies(session, None, None, [])
             self.assertIsNotNone(cfg)
             self.assertIs(cfg["check_now"], False)
-            mock_pass.assert_awaited_once()
+            mock_pass.assert_awaited_once_with(["111"], {"111": {"name": "Alpha", "tradegood": "1"}})
+            mock_view.assert_awaited_once()
             clean_cfg = {k: v for k, v in cfg.items() if k != "session"}
             prepared = await prepare_trainSpies(session, **clean_cfg)
             self.assertEqual(prepared, {
