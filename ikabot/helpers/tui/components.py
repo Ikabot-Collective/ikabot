@@ -156,6 +156,7 @@ def _to_formatted_text(text: str, default_style: str = "") -> List[Tuple[str, st
     Must only be called inside TTY branches (imports ``prompt_toolkit`` lazily).
     """
     normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    normalized = normalized.expandtabs()
     if not normalized:
         return []
     if _ANSI_ESC_RE.search(normalized):
