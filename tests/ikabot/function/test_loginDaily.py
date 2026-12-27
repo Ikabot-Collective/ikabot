@@ -198,6 +198,14 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fmap["luxury_city"].visible_when({"cinetheatre": True}))
         self.assertFalse(fmap["favour_tasks"].visible_when({"collect_favour": False}))
         self.assertTrue(fmap["favour_tasks"].visible_when({"collect_favour": True}))
+        # Verify requested defaults: cinetheatre, ambrosia, favour, and all 4 sub-checkboxes enabled
+        self.assertIs(fmap["cinetheatre"].default, True)
+        self.assertIs(fmap["collect_ambrosia"].default, True)
+        self.assertIs(fmap["collect_favour"].default, True)
+        self.assertEqual(
+            fmap["favour_tasks"].default,
+            ["resource", "look", "online", "complete"],
+        )
 
     async def test_configurator_full_options_round_trips_through_prepare(self):
         session = MagicMock()
@@ -348,17 +356,28 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             async def _drive():
                 try:
                     self.assertTrue(await _wait_text("Daily bonus wine city"))
-                    self.assertNotIn("Cinetheatre wood city", _screen_text())
-                    self.assertNotIn("Favour tasks", _screen_text())
-                    # Down -> cinetheatre, Space -> reveals wood_city & luxury_city!
+                    # New defaults: cinetheatre, ambrosia, favour, and all subfields start visible/enabled
+                    self.assertIn("Cinetheatre wood city", _screen_text())
+                    self.assertIn("Cinetheatre luxury city", _screen_text())
+                    self.assertIn("Favour tasks", _screen_text())
+                    # Down -> cinetheatre, Space -> hides wood_city & luxury_city!
                     pi.send_text("\x1b[B ")
+                    await asyncio.sleep(0.05)
+                    self.assertNotIn("Cinetheatre wood city", _screen_text())
+                    # Space again -> reveals wood_city & luxury_city!
+                    pi.send_text(" ")
                     self.assertTrue(await _wait_text("Cinetheatre wood city"))
                     self.assertIn("Cinetheatre luxury city", _screen_text())
                     # Down -> wood_city, Right -> Beta (222)
                     # Down -> luxury_city, Right -> Beta (222)
-                    # Down -> collect_ambrosia, Space -> True
-                    # Down -> collect_favour, Space -> reveals favour_tasks!
-                    pi.send_text("\x1b[B\x1b[C\x1b[B\x1b[C\x1b[B \x1b[B ")
+                    # (collect_ambrosia and collect_favour already default to True)
+                    pi.send_text("\x1b[B\x1b[C\x1b[B\x1b[C")
+                    # Down -> collect_ambrosia, Down -> collect_favour, Space -> hides Favour tasks
+                    pi.send_text("\x1b[B\x1b[B ")
+                    await asyncio.sleep(0.05)
+                    self.assertNotIn("Favour tasks", _screen_text())
+                    # Space again -> reveals Favour tasks (all 4 still checked by default)
+                    pi.send_text(" ")
                     self.assertTrue(await _wait_text("Favour tasks"))
                     # Submit via Ctrl+S
                     pi.send_text("\x13")

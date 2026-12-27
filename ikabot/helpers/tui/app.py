@@ -225,7 +225,7 @@ class TUIDashboardState:
         self.expired_reasons: Dict[AccountKey, str] = {}
         self.tasks: Dict[int, Dict[str, Any]] = {}
         self.active_account_key: Optional[AccountKey] = None
-        self.view_mode: str = "current"  # "current" | "all"
+        self.view_mode: str = "all"  # "current" | "all"
         self.notice: str = ""
         self.executor_stopping: bool = False
 
@@ -504,14 +504,8 @@ class TUIDashboardState:
 
     def format_tasks_table(self, max_rows: Optional[int] = None) -> str:
         rows = self.visible_tasks(include_finished=False)
-        mode_label = (
-            "Current Account"
-            if self.view_mode == "current"
-            else f"All Accounts ({len(self.sessions)})"
-        )
-        header_line = f" Running Tasks — [{mode_label}] (press 'v' to toggle)"
         if not rows:
-            return f"{header_line}\n   (no running tasks)"
+            return "   (no running tasks)"
 
         show_acct = self.view_mode == "all"
         rendered_rows: List[Tuple[str, ...]] = []
@@ -541,15 +535,12 @@ class TUIDashboardState:
         hidden_count = 0
         display_rows = rendered_rows
         if max_rows is not None:
-            data_budget = max(0, int(max_rows) - 3)
+            data_budget = max(0, int(max_rows) - 2)
             if len(rendered_rows) > data_budget:
                 if data_budget >= 2:
                     show_n = data_budget - 1
                     display_rows = rendered_rows[:show_n]
                     hidden_count = len(rendered_rows) - show_n
-                elif data_budget == 1:
-                    display_rows = []
-                    hidden_count = len(rendered_rows)
                 else:
                     display_rows = []
                     hidden_count = len(rendered_rows)
@@ -562,7 +553,7 @@ class TUIDashboardState:
         sep = " | "
         hdr = "   " + sep.join(headers[i].ljust(widths[i]) for i in range(len(headers)))
         rule = "   " + "-+-".join("-" * w for w in widths)
-        lines = [header_line, hdr, rule]
+        lines = [hdr, rule]
         for r in display_rows:
             lines.append("   " + sep.join(r[i].ljust(widths[i]) for i in range(len(headers))))
         if hidden_count > 0:
@@ -645,9 +636,6 @@ class IkabotTUI:
     async def _safe_refresh(self) -> None:
         try:
             await self.refresh()
-            if self.state.notice == "Refreshing...":
-                self.state.notice = "Refreshed."
-                self._notify_ui()
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -735,7 +723,6 @@ class IkabotTUI:
 
     def toggle_view_mode(self) -> str:
         mode = self.state.toggle_view_mode()
-        self.state.notice = f"Task view: {'All Accounts' if mode == 'all' else 'Current Account'}"
         self._notify_ui()
         return mode
 
@@ -1706,57 +1693,103 @@ class IkabotTUI:
                 except Exception:
                     logger.debug("Failed to refresh state after configurator", exc_info=True)
 
-        if not isinstance(result, dict):
+        if isinstance(result, list):
+            configs = [c for c in result if isinstance(c, dict)]
+        elif isinstance(result, dict):
+            configs = [result]
+        else:
+            configs = []
+
+        if not configs:
             if not paused_events:
                 await self.refresh()
             return None
 
-        clean_config = {k: v for k, v in result.items() if k != "session"}
         task_name = getattr(fn, "_task_name", None) or getattr(fn, "__name__", "")
         if get_tui_output() is not None:
-            render_tui_loading(task_name, f"Starting {task_name}...")
-        try:
-            started = await self.client.start_task(
-                task=task_name,
-                config=clean_config,
-                account_key=ak,
+            loading_msg = (
+                f"Starting {len(configs)} {task_name} tasks..."
+                if len(configs) > 1
+                else f"Starting {task_name}..."
             )
-        except RPCError as exc:
-            self.state.notice = f"Failed to start {task_name}: {exc}"
+            render_tui_loading(task_name, loading_msg)
+
+        started_list: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        for cfg in configs:
+            clean_config = {k: v for k, v in cfg.items() if k != "session"}
+            try:
+                started_item = await self.client.start_task(
+                    task=task_name,
+                    config=clean_config,
+                    account_key=ak,
+                )
+                started_list.append(started_item)
+            except RPCError as exc:
+                errors.append(str(exc))
+
+        if not started_list:
+            err_text = "; ".join(errors)
+            self.state.notice = f"Failed to start {task_name}: {err_text}"
             if is_interactive_tty():
                 await tui_message(
-                    f"Failed to start {task_name}", str(exc), level="error"
+                    f"Failed to start {task_name}", err_text, level="error"
                 )
             else:
-                print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} Failed to start {task_name}: {exc}")
+                print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} Failed to start {task_name}: {err_text}")
                 await enter_async()
             return None
 
-        self.state.notice = f"Started task #{started['task_id']} ({started['task']})"
-
-        if getattr(fn, "_blocking", False):
-            if on_blocking is not None:
-                res_cb = on_blocking(started)
-                if inspect.isawaitable(res_cb):
-                    await res_cb
-            else:
-                outcome = await self.watch_blocking_task(
-                    int(started["task_id"]), started["task"]
+        if errors:
+            err_text = "; ".join(errors)
+            if is_interactive_tty():
+                await tui_message(
+                    f"Some {task_name} tasks failed to start",
+                    f"Started {len(started_list)} of {len(configs)} task(s).\nErrors: {err_text}",
+                    level="warning",
                 )
-                if outcome == "detached":
-                    self.state.notice = (
-                        f"Detached from task #{started['task_id']} ({started['task']}); "
-                        "still running in Executor."
-                    )
-                elif outcome == "cancelled":
-                    self.state.notice = f"Cancelled task #{started['task_id']} ({started['task']})."
-                elif outcome == "failed":
-                    self.state.notice = f"Task #{started['task_id']} ({started['task']}) failed."
-                else:
-                    self.state.notice = f"Task #{started['task_id']} ({started['task']}) finished."
+            else:
+                print(f"\n{bcolors.WARNING}[WARNING]{bcolors.ENDC} Started {len(started_list)} of {len(configs)} {task_name} task(s). Errors: {err_text}")
+                await enter_async()
 
+        if len(started_list) == 1:
+            started = started_list[0]
+            self.state.notice = (
+                f"Started task #{started['task_id']} ({started['task']})"
+                + (f" ({len(errors)} failed)" if errors else "")
+            )
+
+            if getattr(fn, "_blocking", False):
+                if on_blocking is not None:
+                    res_cb = on_blocking(started)
+                    if inspect.isawaitable(res_cb):
+                        await res_cb
+                else:
+                    outcome = await self.watch_blocking_task(
+                        int(started["task_id"]), started["task"]
+                    )
+                    if outcome == "detached":
+                        self.state.notice = (
+                            f"Detached from task #{started['task_id']} ({started['task']}); "
+                            "still running in Executor."
+                        )
+                    elif outcome == "cancelled":
+                        self.state.notice = f"Cancelled task #{started['task_id']} ({started['task']})."
+                    elif outcome == "failed":
+                        self.state.notice = f"Task #{started['task_id']} ({started['task']}) failed."
+                    else:
+                        self.state.notice = f"Task #{started['task_id']} ({started['task']}) finished."
+
+            await self.refresh()
+            return started
+
+        ids_str = ", ".join(f"#{s['task_id']}" for s in started_list)
+        self.state.notice = (
+            f"Started {len(started_list)} {task_name} tasks ({ids_str})"
+            + (f" ({len(errors)} failed)" if errors else "")
+        )
         await self.refresh()
-        return started
+        return dict(started_list[0], tasks=started_list)
 
     async def watch_blocking_task(
         self,
@@ -2020,9 +2053,6 @@ class IkabotTUI:
             msg = self.state.format_expired_banner()
             return [("class:expired", msg)] if msg else []
 
-        def _render_notice():
-            return [("class:notice", f" {self.state.notice}")] if self.state.notice else []
-
         def _render_tasks():
             max_task_rows = 6
             app_obj = app_ref[0]
@@ -2032,7 +2062,6 @@ class IkabotTUI:
                     chrome = (
                         1  # status
                         + (1 if self.state.format_expired_banner() else 0)
-                        + (1 if self.state.notice else 0)
                         + 1  # divider
                         + 1  # " Actions" header
                         + 1  # footer
@@ -2116,8 +2145,6 @@ class IkabotTUI:
 
         @kb.add("r")
         def _refresh(event):
-            self.state.notice = "Refreshing..."
-            event.app.invalidate()
             task_ref = asyncio.create_task(
                 self._safe_refresh(), name="ikabot-tui-manual-refresh"
             )
@@ -2152,10 +2179,6 @@ class IkabotTUI:
                     ConditionalContainer(
                         Window(FormattedTextControl(_render_expired), height=1, style="class:expired"),
                         filter=Condition(lambda: bool(self.state.format_expired_banner())),
-                    ),
-                    ConditionalContainer(
-                        Window(FormattedTextControl(_render_notice), height=1, style="class:notice"),
-                        filter=Condition(lambda: bool(self.state.notice)),
                     ),
                     Window(
                         FormattedTextControl(_render_tasks),

@@ -1118,12 +1118,93 @@ def test_botcomm_discord_and_telegram_tty_and_non_tty(monkeypatch):
 
 
 def test_selection_highlight_style_soft_grey_everywhere():
-    """Selection and focused toggle styles must use a softer greyish highlight
-    instead of bright 'reverse bold' across the entire TUI."""
-    assert TUI_STYLE["selected"] == "bg:#a8a8a8 fg:#111111"
+    """Selection and focused toggle styles must use a dark grey highlight with
+    noreverse so colored ANSI text never flips into neon backgrounds, and the
+    status bar must be unbold white text on a darker blue background."""
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from prompt_toolkit.styles import Style, default_ui_style, merge_styles
+    import prompt_toolkit.application as pt_app_mod
+
+    assert TUI_STYLE["selected"] == "bg:#222222 fg:#d0d0d0 noreverse"
     assert TUI_STYLE["toggle.focused"] == TUI_STYLE["selected"]
-    assert "reverse" not in TUI_STYLE["selected"]
-    assert "reverse" not in TUI_STYLE["toggle.focused"]
+    assert "noreverse" in TUI_STYLE["selected"]
+    assert "noreverse" in TUI_STYLE["toggle.focused"]
+
+    merged = merge_styles([default_ui_style(), Style.from_dict(TUI_STYLE)])
+    for cls in ("class:selected", "class:selected ansibrightgreen", "class:selected ansibrightred"):
+        attrs = merged.get_attrs_for_style_str(cls)
+        assert attrs.reverse is False
+        assert attrs.bgcolor == "222222"
+    assert merged.get_attrs_for_style_str("class:selected ansibrightgreen").color == "ansibrightgreen"
+    assert merged.get_attrs_for_style_str("class:selected ansibrightred").color == "ansibrightred"
+
+    status_attrs = merged.get_attrs_for_style_str("class:status")
+    assert status_attrs.bold is False
+    assert status_attrs.bgcolor == "002b44"
+    assert status_attrs.color == "ffffff"
+
+    # Verify tui_input and tui_form bound input box widths (never full-terminal stretch)
+    captured_apps = []
+    real_app = pt_app_mod.Application
+
+    def _spy(*args, **kwargs):
+        app = real_app(*args, **kwargs)
+        captured_apps.append(app)
+        return app
+
+    async def _check_widths():
+        with patch.object(pt_app_mod, "Application", side_effect=_spy):
+            with create_pipe_input() as pi:
+                pi.send_text("1\r")
+                await tui_input("Num", "Count", digit=True, input=pi, output=DummyOutput())
+            with create_pipe_input() as pi:
+                pi.send_text("hi\r")
+                await tui_input("Txt", "Name", input=pi, output=DummyOutput())
+            with create_pipe_input() as pi:
+                pi.send_text("\x13")
+                await tui_form(
+                    "Form",
+                    [
+                        Field("n", "Count", kind="int", default=5),
+                        Field("t", "Name", kind="text", default="abc"),
+                    ],
+                    input=pi,
+                    output=DummyOutput(),
+                )
+
+    asyncio.run(_check_widths())
+
+    def _walk_windows(container):
+        out = []
+        if hasattr(container, "content") and hasattr(container, "width"):
+            out.append(container)
+        for attr in ("children", "content"):
+            sub = getattr(container, attr, None)
+            if isinstance(sub, list):
+                for item in sub:
+                    out.extend(_walk_windows(item))
+            elif sub is not None and not hasattr(sub, "document"):
+                out.extend(_walk_windows(sub))
+        return out
+
+    from prompt_toolkit.layout.controls import BufferControl
+
+    def _buf_widths(app):
+        res = []
+        for w in _walk_windows(app.layout.container):
+            if isinstance(getattr(w, "content", None), BufferControl):
+                res.append(w.width)
+        return res
+
+    num_w = _buf_widths(captured_apps[0])
+    assert len(num_w) == 1 and num_w[0].max is not None and num_w[0].max <= 20
+    txt_w = _buf_widths(captured_apps[1])
+    assert len(txt_w) == 1 and txt_w[0].max is not None and txt_w[0].max <= 56
+    form_w = _buf_widths(captured_apps[2])
+    assert len(form_w) == 2
+    assert form_w[0].max is not None and form_w[0].max <= 20
+    assert form_w[1].max is not None and form_w[1].max <= 56
 
 
 def test_tui_screen_session_keeps_single_alternate_screen_across_screens():
@@ -2372,3 +2453,90 @@ def test_non_tty_multi_select_require_one_retries_and_form_required_empty_select
     )
     assert res is None
     assert "Selection is required." in sys.stdout.getvalue()
+
+
+def test_pr536_expandtabs_in_formatted_text():
+    from ikabot.helpers.tui.components import _to_formatted_text
+
+    frags = _to_formatted_text("lv:30\tTown hall")
+    rendered = "".join(t for _s, t in frags)
+    assert "\t" not in rendered
+    assert "lv:30" in rendered and "Town hall" in rendered
+
+
+def test_pr537_tui_select_shortcuts_tty_and_non_tty(monkeypatch):
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    async def _run_tty():
+        with create_pipe_input() as pi:
+            pi.send_text("a\r")
+            return await asyncio.wait_for(
+                tui_select(
+                    "Manage",
+                    [("t1", "Task 1"), ("t2", "Task 2"), ("save_all", "(a) Save all")],
+                    shortcuts=[None, None, "a"],
+                    input=pi,
+                    output=DummyOutput(),
+                ),
+                timeout=3.0,
+            )
+
+    assert asyncio.run(_run_tty()) == "save_all"
+
+    _set_non_tty(monkeypatch, pred=["a"])
+    res = asyncio.run(
+        tui_select(
+            "Manage",
+            [("t1", "Task 1"), ("save_all", "(a) Save all")],
+            shortcuts=[None, "a"],
+        )
+    )
+    assert res == "save_all"
+
+
+@pytest.mark.parametrize("rows,cols", [(24, 80), (15, 60)])
+def test_tui_view_actions_bar_tty_scroll_select_cancel_and_non_tty(monkeypatch, rows, cols):
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output.vt100 import Vt100_Output
+    from prompt_toolkit.data_structures import Size
+
+    body = "\n".join(f"Line {i:02d}" for i in range(1, 35)) + "\nLAST_ACTION_VIEW_ROW"
+    actions = [("back", "Back"), ("save", "Save config"), ("kill", "Kill task")]
+
+    buf = io.StringIO()
+    vt = Vt100_Output(buf, get_size=lambda: Size(rows=rows, columns=cols))
+
+    async def _run_select():
+        with create_pipe_input() as pi:
+            # Scroll to bottom (G), move right twice (-> ->) to "Kill task", press Enter
+            pi.send_text("G\x1b[C\x1b[C\r")
+            return await asyncio.wait_for(
+                tui_view("Task Config", body, subtitle="Started: today", actions=actions, input=pi, output=vt),
+                timeout=3.0,
+            )
+
+    assert asyncio.run(_run_select()) == "kill"
+    rendered = buf.getvalue()
+    assert "LAST_ACTION_VIEW_ROW" in rendered
+    assert "Save config" in rendered
+    assert "Kill task" in rendered
+
+    # Cancel with Esc returns None
+    buf2 = io.StringIO()
+    vt2 = Vt100_Output(buf2, get_size=lambda: Size(rows=rows, columns=cols))
+
+    async def _run_cancel():
+        with create_pipe_input() as pi:
+            pi.send_text("\x1b")
+            return await asyncio.wait_for(
+                tui_view("Task Config", body, actions=actions, input=pi, output=vt2),
+                timeout=3.0,
+            )
+
+    assert asyncio.run(_run_cancel()) is None
+
+    # Non-TTY numbered fallback
+    _set_non_tty(monkeypatch, pred=["2"])
+    assert asyncio.run(tui_view("Task Config", "cfg body", actions=actions)) == "save"
+

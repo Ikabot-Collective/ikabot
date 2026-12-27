@@ -277,7 +277,7 @@ async def activateShrine(session, event, stdin_fd, predetermined_input):
                 "mode",
                 "Activation mode",
                 kind="select",
-                default=1,
+                default=2,
                 choices=[
                     (1, "Specific number of times in a row"),
                     (2, "Autonomously every 70 hours"),

@@ -583,6 +583,8 @@ async def activateMiracle(session, event, stdin_fd, predetermined_input):
             f"{status_line}"
         )
 
+    default_wonder = "1" if "1" in islands_by_wonder else island_choices[0][0]
+
     form = await tui_form(
         "Activate Miracle",
         [
@@ -590,7 +592,7 @@ async def activateMiracle(session, event, stdin_fd, predetermined_input):
                 "island",
                 "Miracle",
                 kind="select",
-                default=island_choices[0][0],
+                default=default_wonder,
                 choices=island_choices,
             ),
             Field(

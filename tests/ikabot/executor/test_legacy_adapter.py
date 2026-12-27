@@ -499,17 +499,20 @@ def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monk
                 tid = started["task_id"]
                 await asyncio.to_thread(started_ev.wait, 2.0)
 
-                # Sequence of selections in killTasks:
-                # ("save_all", None) -> save all task configs
-                # ("view_cfg", None) -> 0 (view task 0 config) -> confirm save=True
-                # ("stop", 0) -> stop task 0 via RPC (next loop sees 0 running tasks and exits)
-                select_answers = iter(
-                    [("save_all", None), ("view_cfg", None), 0, ("stop", 0)]
-                )
+                # New killTasks flow:
+                # 1) ("save_all", None) -> save all task configs
+                # 2) ("task", 0) -> open task 0 config/detail view:
+                #      action 1: "save" (saves single task config and stays in detail view)
+                #      action 2: "kill" (stops task 0 immediately via RPC with no confirm)
+                select_answers = iter([("save_all", None), ("task", 0)])
+                view_actions = iter(["save", "kill"])
                 viewed_bodies = []
+                viewed_actions = []
 
-                async def _fake_view(title, body, **_kw):
+                async def _fake_view(title, body, **kw):
                     viewed_bodies.append(body)
+                    viewed_actions.append(kw.get("actions"))
+                    return next(view_actions)
 
                 def _run_kill_tasks():
                     with (
@@ -521,9 +524,6 @@ def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monk
                             side_effect=lambda *a, **kw: next(select_answers),
                         ),
                         patch.object(killTasks, "tui_view", side_effect=_fake_view),
-                        patch.object(
-                            killTasks, "tui_confirm", new_callable=AsyncMock, return_value=True
-                        ),
                         patch.object(killTasks, "tui_message", new_callable=AsyncMock),
                         patch.object(killTasks, "run") as mock_os_kill,
                     ):
@@ -532,6 +532,12 @@ def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monk
                         mock_os_kill.assert_not_called()
 
                 await asyncio.to_thread(_run_kill_tasks)
+
+                assert viewed_actions[0] == [
+                    ("back", "Back"),
+                    ("save", "Save config"),
+                    ("kill", "Kill task"),
+                ]
 
                 # Verify task was cancelled via Executor stop_task RPC
                 after = (await aclient.get_task(tid))["task"]

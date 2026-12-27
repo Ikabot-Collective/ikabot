@@ -558,7 +558,7 @@ async def loginDaily(session, event, stdin_fd, predetermined_input):
                     "cinetheatre",
                     "Activate cinetheatre bonus",
                     kind="bool",
-                    default=False,
+                    default=True,
                 ),
                 Field(
                     "wood_city",
@@ -582,13 +582,13 @@ async def loginDaily(session, event, stdin_fd, predetermined_input):
                     "collect_ambrosia",
                     "Collect Divine Imagination ambrosia",
                     kind="bool",
-                    default=False,
+                    default=True,
                 ),
                 Field(
                     "collect_favour",
                     "Collect daily favour automatically",
                     kind="bool",
-                    default=False,
+                    default=True,
                 ),
                 Field(
                     "favour_tasks",

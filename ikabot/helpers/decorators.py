@@ -290,6 +290,36 @@ def configurator(_func=None, *, blocking=False):
                     event.set()
                     return
 
+                if isinstance(result, list):
+                    dicts = [r for r in result if isinstance(r, dict)]
+                    if not dicts:
+                        event.set()
+                        return
+                    for r in dicts:
+                        _save_task_config(session, r)
+                    if blocking:
+                        try:
+                            await asyncio.gather(
+                                *(
+                                    r_coro
+                                    for r_coro in (task_func(**r) for r in dicts)
+                                    if inspect.isawaitable(r_coro)
+                                )
+                            )
+                        finally:
+                            event.set()
+                    else:
+                        set_child_mode(session)
+                        event.set()
+                        await asyncio.gather(
+                            *(
+                                r_coro
+                                for r_coro in (task_func(**r) for r in dicts)
+                                if inspect.isawaitable(r_coro)
+                            )
+                        )
+                    return
+
                 _save_task_config(session, result)
 
                 if blocking:
@@ -351,6 +381,30 @@ def configurator(_func=None, *, blocking=False):
                     # No @task registered for this configurator — treat as
                     # config-only (this is a programming error, but fail safe)
                     event.set()
+                    return
+
+                if isinstance(result, list):
+                    dicts = [r for r in result if isinstance(r, dict)]
+                    if not dicts:
+                        event.set()
+                        return
+                    for r in dicts:
+                        _save_task_config(session, r)
+                    if blocking:
+                        try:
+                            for r in dicts:
+                                res = task_func(**r)
+                                if inspect.isawaitable(res):
+                                    asyncio.run(res)
+                        finally:
+                            event.set()
+                    else:
+                        set_child_mode(session)
+                        event.set()
+                        for r in dicts:
+                            res = task_func(**r)
+                            if inspect.isawaitable(res):
+                                asyncio.run(res)
                     return
 
                 _save_task_config(session, result)

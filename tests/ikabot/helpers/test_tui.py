@@ -427,19 +427,23 @@ def test_tui_multi_account_token_saved_switch_detach_and_live_events(tmp_path, m
                 and tui2.state.tasks.get(tid_a, {}).get("status") == "working-A"
             )
 
-            # View mode toggle: Current Account vs All Accounts
-            assert tui1.state.view_mode == "current"
-            assert [t["task_id"] for t in tui1.state.visible_tasks()] == [tid_a]
-            table_cur = tui1.state.format_tasks_table()
-            assert "working-A" in table_cur
-            assert "working-B" not in table_cur
-
-            assert tui1.toggle_view_mode() == "all"
+            # View mode default is All Accounts; toggle switches to Current Account
+            assert tui1.state.view_mode == "all"
             assert [t["task_id"] for t in tui1.state.visible_tasks()] == [tid_a, tid_b]
             table_all = tui1.state.format_tasks_table()
+            assert "Running Tasks" not in table_all
+            assert "press 'v' to toggle" not in table_all
             assert "working-A" in table_all
             assert "working-B" in table_all
             assert "Account" in table_all
+
+            assert tui1.toggle_view_mode() == "current"
+            assert "Task view:" not in tui1.state.notice
+            assert [t["task_id"] for t in tui1.state.visible_tasks()] == [tid_a]
+            table_cur = tui1.state.format_tasks_table()
+            assert "Running Tasks" not in table_cur
+            assert "working-A" in table_cur
+            assert "working-B" not in table_cur
 
             # Instant account switch updates status bar with zero re-login
             assert tui1.select_account(ak_b) is True
@@ -703,7 +707,7 @@ def test_dashboard_prompt_toolkit_app_keybindings_and_menu_coverage():
             app = tui.build_dashboard_app(input=pipe_in, output=DummyOutput())
             pipe_in.send_text("vq")
             result = await app.run_async()
-            assert tui.state.view_mode == "all"
+            assert tui.state.view_mode == "current"
             assert result == ("quit", None)
 
     asyncio.run(_run())
@@ -1186,11 +1190,15 @@ def test_tui_dashboard_r_keybind_handles_refresh_error_and_tasks_window_has_max_
     async def _run():
         with create_pipe_input() as pipe_in:
             app = tui.build_dashboard_app(input=pipe_in, output=DummyOutput())
-            # Verify the Tasks Window enforces a Dimension max height so 24-row terminals never clip menu
+            # Verify the Tasks Window enforces a Dimension max height and no green notice bar exists
             hsplit = app.layout.container
-            tasks_win = hsplit.children[3]
+            tasks_win = hsplit.children[2]
             assert tasks_win.height is not None
             assert tasks_win.height.max is not None and tasks_win.height.max <= 10
+            assert not any(
+                getattr(getattr(ch, "content", None), "style", None) == "class:notice"
+                for ch in hsplit.children
+            )
 
             pipe_in.send_text("r")
             await asyncio.sleep(0.05)
@@ -1755,7 +1763,7 @@ def test_build_dashboard_app_overflow_indicator_and_pinned_actions_header(rows, 
         assert "Actions" in rendered
         # Actions header is in its own height=1 Window above the scrollable menu
         hsplit = app.layout.container
-        assert hsplit.children[5].height == 1
+        assert hsplit.children[4].height == 1
 
     asyncio.run(_run())
 
@@ -1823,3 +1831,58 @@ def test_sync_configurator_runs_inside_suspend_tui_screen_and_credentials_suspen
     asyncio.run(_run())
     assert observed_during_sync == [None]
     assert observed_during_login == [None]
+
+
+def test_run_configurator_submits_multiple_tasks_for_list_result():
+    from ikabot.helpers.decorators import configurator
+
+    ak = ("a@example.com", "Alice", "1", "en")
+    fake_client = MagicMock()
+    fake_client.connected = False
+    fake_client.list_sessions = AsyncMock(return_value={"sessions": []})
+    fake_client.list_tasks = AsyncMock(return_value={"tasks": []})
+    fake_client.start_task = AsyncMock(
+        side_effect=[
+            {"task_id": 10, "task": "constructionList"},
+            {"task_id": 11, "task": "constructionList"},
+        ]
+    )
+    tui = IkabotTUI(client=fake_client, auto_start=False)
+    tui.state.apply_sessions(
+        [
+            {
+                "account_key": list(ak),
+                "email": "a@example.com",
+                "username": "Alice",
+                "mundo": "1",
+                "servidor": "en",
+                "word": "Alpha",
+                "host": "s1-en.ikariam.gameforge.com",
+                "state": "active",
+                "proxy": {"set": False, "conf": {}},
+                "task_count": 0,
+            }
+        ]
+    )
+
+    @configurator
+    async def constructionList(session, event, stdin_fd, pred):
+        return [
+            {"session": session, "city_id": "100", "buildings": []},
+            {"session": session, "city_id": "200", "buildings": []},
+        ]
+
+    res = asyncio.run(tui.run_configurator(constructionList, ak))
+    assert fake_client.start_task.await_count == 2
+    assert fake_client.start_task.await_args_list[0].kwargs["config"] == {
+        "city_id": "100",
+        "buildings": [],
+    }
+    assert fake_client.start_task.await_args_list[1].kwargs["config"] == {
+        "city_id": "200",
+        "buildings": [],
+    }
+    assert res["task_id"] == 10
+    assert len(res["tasks"]) == 2
+    assert "Started 2 constructionList tasks (#10, #11)" in tui.state.notice
+

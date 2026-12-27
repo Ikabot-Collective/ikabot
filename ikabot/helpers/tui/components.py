@@ -31,14 +31,14 @@ from ikabot.helpers.tui.prompts import (
 # ---------------------------------------------------------------------------
 
 TUI_STYLE: Dict[str, str] = {
-    "status": "bg:#004466 fg:#ffffff bold",
+    "status": "bg:#002b44 fg:#ffffff nobold",
     "expired": "bg:#aa0000 fg:#ffff66 bold",
     "notice": "fg:#00aa88 bold",
     "section": "bold fg:ansicyan",
     "title": "bold fg:ansicyan",
     "subtitle": "fg:ansiyellow",
     "info": "",
-    "selected": "bg:#a8a8a8 fg:#111111",
+    "selected": "bg:#222222 fg:#d0d0d0 noreverse",
     "divider": "fg:ansibrightblack",
     "footer": "bg:#222222 fg:#cccccc",
     "error": "bold fg:#ff5555",
@@ -50,7 +50,7 @@ TUI_STYLE: Dict[str, str] = {
     "input": "bg:#1e1e1e fg:#ffffff",
     "input.focused": "bg:#264f78 fg:#ffffff bold",
     "toggle": "fg:ansiwhite",
-    "toggle.focused": "bg:#a8a8a8 fg:#111111",
+    "toggle.focused": "bg:#222222 fg:#d0d0d0 noreverse",
     "button": "bg:#333333 fg:#ffffff",
     "button.focused": "bg:#006699 fg:#ffffff bold",
     "card.info": "bold fg:ansicyan",
@@ -1145,6 +1145,7 @@ async def tui_input(
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, Window
     from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+    from prompt_toolkit.layout.dimension import Dimension
     from prompt_toolkit.layout.processors import PasswordProcessor
     from prompt_toolkit.styles import Style
 
@@ -1161,10 +1162,17 @@ async def tui_input(
 
     buf.on_text_changed += _on_text_changed
 
+    is_numeric = digit or min_val is not None or max_val is not None
+    input_width = (
+        Dimension(min=8, preferred=16, max=20)
+        if is_numeric
+        else Dimension(min=20, preferred=48, max=56)
+    )
     processors = [PasswordProcessor()] if password else []
     input_window = Window(
         content=BufferControl(buffer=buf, input_processors=processors),
         height=1,
+        width=input_width,
         style="class:input.focused",
     )
 
@@ -1222,7 +1230,7 @@ async def tui_input(
             [
                 Window(FormattedTextControl("  > "), width=4, height=1, style="class:label.focused"),
                 input_window,
-                Window(width=2, height=1),
+                Window(height=1),
             ],
             height=1,
         )
@@ -1698,9 +1706,15 @@ async def tui_form(
             )
             buffers[idx] = buf
             processors = [PasswordProcessor()] if f.kind == "password" else []
+            field_width = (
+                Dimension(min=8, preferred=16, max=20)
+                if f.kind == "int"
+                else Dimension(min=16, preferred=36, max=42)
+            )
             ctrl_win = Window(
                 content=BufferControl(buffer=buf, input_processors=processors),
                 height=1,
+                width=field_width,
                 style=lambda i=idx: (
                     "class:input.focused" if focus_index == i else "class:input"
                 ),
@@ -1864,6 +1878,11 @@ async def tui_form(
 
             return _render
 
+        trailing_spacer = (
+            Window(height=1)
+            if f.kind in ("text", "int", "password")
+            else Window(width=2, height=1)
+        )
         field_row: Any = VSplit(
             [
                 Window(
@@ -1872,7 +1891,7 @@ async def tui_form(
                     height=1,
                 ),
                 ctrl_win,
-                Window(width=2, height=1),
+                trailing_spacer,
             ],
             height=1,
         )
@@ -2279,18 +2298,45 @@ async def tui_view(
     *,
     subtitle: Optional[str] = None,
     footer: Optional[str] = None,
+    actions: Optional[Sequence[Tuple[Any, str]]] = None,
+    default_action: int = 0,
     input: Any = None,
     output: Any = None,
-) -> None:
-    """Full-screen scrollable plain/ANSI content viewer with non-TTY fallback."""
+) -> Any:
+    """Full-screen scrollable plain/ANSI content viewer with optional action bar.
+
+    When ``actions`` is ``None`` (default), preserves the classic close-only
+    viewer behavior and returns ``None``. When ``actions`` is a sequence of
+    ``(value, label)`` pairs, renders selectable inline action buttons below
+    the scrollable body and returns the chosen action value (or ``None`` if
+    cancelled with ``Esc`` / ``q`` / ``Ctrl+C``).
+    """
+    action_items = (
+        [(val, str(label)) for val, label in actions] if actions is not None else []
+    )
+
     if not _use_ptk(input, output):
         if title:
             print(f"\n{title}")
         if subtitle:
             print(subtitle)
         print(content)
-        await enter_async()
-        return
+        if not action_items:
+            await enter_async()
+            return None
+        print("")
+        for idx, (_val, label) in enumerate(action_items, start=1):
+            print(f"({idx}) {label}")
+        choice = await read_async(min=1, max=len(action_items), digit=True)
+        if choice is None:
+            return None
+        try:
+            choice_int = int(choice)
+        except (TypeError, ValueError):
+            return None
+        if 1 <= choice_int <= len(action_items):
+            return action_items[choice_int - 1][0]
+        return None
 
     from prompt_toolkit.application import Application
     from prompt_toolkit.formatted_text.utils import split_lines
@@ -2307,8 +2353,14 @@ async def tui_view(
         if subtitle
         else 0
     )
-    chrome_rows = 1 + sub_chrome_rows + 1 + 1  # status + subtitle + divider + footer
+    action_chrome_rows = 2 if action_items else 0  # divider + 1-row action bar
+    chrome_rows = 1 + sub_chrome_rows + 1 + action_chrome_rows + 1
     scroll_offset = 0
+    selected_action = (
+        max(0, min(int(default_action), len(action_items) - 1))
+        if action_items
+        else 0
+    )
     app_ref: List[Any] = [None]
     wrap_cache: Dict[str, Any] = {"cols": None, "lines": raw_lines}
 
@@ -2387,11 +2439,28 @@ async def tui_view(
                 out.append(("", "\n"))
         return out
 
+    def _render_actions():
+        frags: List[Tuple[str, str]] = [("", " ")]
+        for idx, (_val, label) in enumerate(action_items):
+            style = "class:button.focused" if idx == selected_action else "class:button"
+            frags.append((style, f" [ {label} ] "))
+            if idx < len(action_items) - 1:
+                frags.append(("", "  "))
+        return frags
+
     def _render_footer():
         if footer is not None:
             return [("class:footer", f" {footer} ")]
         total_lines = len(_visual_lines())
         cur_line = min(total_lines, scroll_offset + 1)
+        if action_items:
+            return [
+                (
+                    "class:footer",
+                    f" [↑/↓/PgUp/PgDn] Scroll (Line {cur_line}/{total_lines}) "
+                    "| [←/→/Tab] Action | [Enter] Confirm | [Esc/q] Back ",
+                )
+            ]
         return [
             (
                 "class:footer",
@@ -2439,7 +2508,29 @@ async def tui_view(
         nonlocal scroll_offset
         scroll_offset = _max_scroll(event.app)
 
-    @kb.add("enter")
+    if action_items:
+        @kb.add("left")
+        @kb.add("h")
+        @kb.add("s-tab")
+        def _act_prev(event):
+            nonlocal selected_action
+            selected_action = (selected_action - 1) % len(action_items)
+
+        @kb.add("right")
+        @kb.add("l")
+        @kb.add("tab")
+        def _act_next(event):
+            nonlocal selected_action
+            selected_action = (selected_action + 1) % len(action_items)
+
+        @kb.add("enter")
+        def _act_confirm(event):
+            event.app.exit(result=action_items[selected_action][0])
+    else:
+        @kb.add("enter")
+        def _close_enter(event):
+            event.app.exit(result=None)
+
     @kb.add("q")
     @kb.add("escape", eager=True)
     @kb.add("c-c")
@@ -2450,6 +2541,16 @@ async def tui_view(
     widgets.append(
         Window(FormattedTextControl(_render_body), wrap_lines=False, always_hide_cursor=True)
     )
+    if action_items:
+        widgets.append(
+            Window(
+                FormattedTextControl(lambda: [("class:divider", "-" * _terminal_size()[1])]),
+                height=1,
+            )
+        )
+        widgets.append(
+            Window(FormattedTextControl(_render_actions), height=1, always_hide_cursor=True)
+        )
     widgets.append(
         Window(FormattedTextControl(_render_footer), height=1, style="class:footer")
     )
@@ -2463,7 +2564,7 @@ async def tui_view(
         output=get_tui_output(output),
     )
     app_ref[0] = app
-    await app.run_async()
+    return await app.run_async()
 
 
 # ---------------------------------------------------------------------------
@@ -2594,6 +2695,930 @@ async def tui_enter(msg: str = "\n[Enter]") -> None:
     await enter_async(msg)
 
 
+# ---------------------------------------------------------------------------
+# 9. tui_construction_planner
+# ---------------------------------------------------------------------------
+
+_PLANNER_ORDER_OPTIONS: Tuple[Tuple[str, str], ...] = (
+    ("priority", "In queue order (priority)"),
+    ("time", "Shortest construction time first"),
+    ("cost", "Lowest resource cost first"),
+)
+
+
+async def tui_construction_planner(
+    city_choices: Sequence[Tuple[str, str]],
+    load_city: Callable[[str], Any],
+    load_ground_options: Callable[[Dict[str, Any], int], Any],
+    *,
+    title: str = "Construction List",
+    initial_city: Optional[Dict[str, Any]] = None,
+    input: Any = None,
+    output: Any = None,
+) -> Optional[Tuple[List[str], Dict[str, Dict[int, Dict[str, Any]]], Dict[str, str], Dict[str, Dict[str, Any]]]]:
+    """Unified multi-city full-screen Construction List planner.
+
+    Layout (top to bottom):
+      1. Header bar + live queued summary across all cities
+      2. City left-right selector (persists queued upgrades across switches)
+      3. Scrollable colored vertical building & empty-plot list
+      4. Dynamic inline editor (existing target level OR empty-plot building
+         left-right selector + target level)
+      5. Dynamic per-city build-order left-right selector (shown when the
+         active city has >= 2 queued upgrades)
+      6. Inline validation/error row
+      7. Confirm / Cancel buttons + context-sensitive footer
+
+    Returns ``(city_queue_order, queued_by_city, order_by_city, city_cache)``
+    on confirm, or ``None`` on cancel / non-TTY.
+    """
+    cities = [(str(cid), str(label)) for cid, label in city_choices]
+    if not cities:
+        return None
+    if not _use_ptk(input, output):
+        return None
+
+    import asyncio
+
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, Window
+    from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+    from prompt_toolkit.layout.dimension import Dimension
+    from prompt_toolkit.styles import Style
+
+    city_cache: Dict[str, Dict[str, Any]] = {}
+    if initial_city is not None:
+        city_cache[cities[0][0]] = initial_city
+    if cities[0][0] not in city_cache:
+        city_cache[cities[0][0]] = await load_city(cities[0][0])
+
+    loading_cities: set = set()
+    ground_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+    loading_ground: List[Optional[Tuple[str, int]]] = [None]
+    bg_tasks: List[Any] = []
+
+    queued_by_city: Dict[str, Dict[int, Dict[str, Any]]] = {}
+    order_by_city: Dict[str, str] = {}
+    city_queue_order: List[str] = []
+    row_by_city: Dict[str, int] = {}
+    scroll_by_city: Dict[str, int] = {}
+
+    city_idx = 0
+    focus_zone = "list"
+    editing_pos: Optional[int] = None
+    editing_is_new = False
+    new_bldg_options: List[Dict[str, Any]] = []
+    new_bldg_idx = 0
+    level_buffer = Buffer(multiline=False)
+    inline_error = ""
+    app_ref: List[Any] = [None]
+
+    def _current_cid() -> str:
+        return cities[city_idx][0]
+
+    def _current_city_label() -> str:
+        return cities[city_idx][1]
+
+    def _current_places() -> List[Dict[str, Any]]:
+        city = city_cache.get(_current_cid())
+        if not city:
+            return []
+        return list(city.get("position") or [])
+
+    def _city_queue(cid: Optional[str] = None) -> Dict[int, Dict[str, Any]]:
+        key = _current_cid() if cid is None else cid
+        return queued_by_city.get(key) or {}
+
+    def _total_queued() -> Tuple[int, int]:
+        total = 0
+        ncities = 0
+        for cid in city_queue_order:
+            q = queued_by_city.get(cid)
+            if q:
+                total += len(q)
+                ncities += 1
+        return total, ncities
+
+    def _set_queued(cid: str, pos: int, target: Dict[str, Any]) -> None:
+        q = queued_by_city.setdefault(cid, {})
+        q[pos] = target
+        if cid not in city_queue_order:
+            city_queue_order.append(cid)
+
+    def _remove_queued(cid: str, pos: int) -> None:
+        nonlocal focus_zone
+        q = queued_by_city.get(cid)
+        if not q or pos not in q:
+            return
+        del q[pos]
+        if not q:
+            queued_by_city.pop(cid, None)
+            if cid in city_queue_order:
+                city_queue_order.remove(cid)
+        if focus_zone == "order" and len(_city_queue()) < 2:
+            focus_zone = "confirm"
+
+    def _close_editor(app_obj=None) -> None:
+        nonlocal editing_pos, editing_is_new, new_bldg_options, new_bldg_idx, focus_zone
+        editing_pos = None
+        editing_is_new = False
+        new_bldg_options = []
+        new_bldg_idx = 0
+        loading_ground[0] = None
+        level_buffer.text = ""
+        focus_zone = "list"
+        if app_obj is not None:
+            try:
+                app_obj.layout.focus(list_win)
+            except Exception:
+                pass
+
+    def _terminal_size(app_obj=None) -> Tuple[int, int]:
+        target = app_obj if app_obj is not None else app_ref[0]
+        if target is not None:
+            try:
+                sz = target.output.get_size()
+                return max(1, int(sz.rows)), max(1, int(sz.columns))
+            except Exception:
+                pass
+        return 24, 80
+
+    def _order_idx(cid: str) -> int:
+        cur = order_by_city.get(cid, "priority")
+        for i, (k, _lbl) in enumerate(_PLANNER_ORDER_OPTIONS):
+            if k == cur:
+                return i
+        return 0
+
+    def _summary_subtitle() -> str:
+        total, ncities = _total_queued()
+        if total == 0:
+            return "Select a city above, pick buildings or empty plots below, then Confirm."
+        parts = []
+        for cid in city_queue_order:
+            q = queued_by_city.get(cid)
+            if not q:
+                continue
+            cname = (city_cache.get(cid) or {}).get("name") or cid
+            parts.append(f"{cname}: {len(q)}")
+        city_word = "city" if ncities == 1 else "cities"
+        return f"Queued: {total} upgrade(s) across {ncities} {city_word} ({', '.join(parts)})"
+
+    def _track_bg_task(coro, app_obj) -> None:
+        task = app_obj.create_background_task(coro)
+        bg_tasks.append(task)
+
+        def _cleanup(t):
+            try:
+                bg_tasks.remove(t)
+            except ValueError:
+                pass
+
+        task.add_done_callback(_cleanup)
+
+    def _ensure_city_loaded(cid: str, app_obj) -> None:
+        if cid in city_cache or cid in loading_cities:
+            return
+        loading_cities.add(cid)
+
+        async def _fetch():
+            nonlocal inline_error
+            try:
+                city_data = await load_city(cid)
+                city_cache[cid] = city_data
+                if _current_cid() == cid and inline_error.startswith("Failed to load"):
+                    inline_error = ""
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if _current_cid() == cid:
+                    inline_error = f"Failed to load city: {exc}"
+            finally:
+                loading_cities.discard(cid)
+                app_obj.invalidate()
+
+        _track_bg_task(_fetch(), app_obj)
+
+    def _open_new_bldg_editor(cid: str, pos: int, options: List[Dict[str, Any]], app_obj) -> None:
+        nonlocal editing_pos, editing_is_new, new_bldg_options, new_bldg_idx, focus_zone, inline_error
+        if not options:
+            inline_error = f"Nothing can be built at position {pos}."
+            return
+        editing_pos = pos
+        editing_is_new = True
+        new_bldg_options = list(options)
+        existing = _city_queue(cid).get(pos)
+        new_bldg_idx = 0
+        default_lv = "1"
+        if existing and existing.get("new"):
+            for i, opt in enumerate(new_bldg_options):
+                if str(opt.get("buildingId")) == str(existing.get("buildingId")):
+                    new_bldg_idx = i
+                    break
+            default_lv = str(existing.get("upgradeTo", 1))
+        level_buffer.text = default_lv
+        level_buffer.cursor_position = len(default_lv)
+        focus_zone = "editor_new_bldg"
+        inline_error = ""
+        try:
+            app_obj.layout.focus(list_win)
+        except Exception:
+            pass
+
+    def _start_open_empty_plot(cid: str, city: Dict[str, Any], pos: int, app_obj) -> None:
+        nonlocal inline_error
+        key = (cid, pos)
+        if key in ground_cache:
+            _open_new_bldg_editor(cid, pos, ground_cache[key], app_obj)
+            return
+        if loading_ground[0] == key:
+            return
+        loading_ground[0] = key
+        inline_error = ""
+
+        async def _fetch_ground():
+            nonlocal inline_error
+            try:
+                opts = await load_ground_options(city, pos)
+                ground_cache[key] = list(opts or [])
+                if loading_ground[0] == key and _current_cid() == cid:
+                    loading_ground[0] = None
+                    _open_new_bldg_editor(cid, pos, ground_cache[key], app_obj)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if loading_ground[0] == key:
+                    loading_ground[0] = None
+                    inline_error = f"Failed to load options for pos {pos}: {exc}"
+            finally:
+                if loading_ground[0] == key:
+                    loading_ground[0] = None
+                app_obj.invalidate()
+
+        _track_bg_task(_fetch_ground(), app_obj)
+
+    def _switch_city(delta: int, app_obj) -> None:
+        nonlocal city_idx, inline_error
+        if len(cities) <= 1:
+            return
+        if editing_pos is not None or loading_ground[0] is not None:
+            _close_editor(app_obj)
+        city_idx = (city_idx + delta) % len(cities)
+        inline_error = ""
+        cid = _current_cid()
+        _ensure_city_loaded(cid, app_obj)
+
+    def _commit_editor(app_obj) -> bool:
+        nonlocal inline_error
+        if editing_pos is None:
+            return False
+        cid = _current_cid()
+        city = city_cache.get(cid)
+        if not city:
+            return False
+        pos = editing_pos
+        raw_lv = level_buffer.text.strip()
+        existing = _city_queue(cid).get(pos)
+
+        if (raw_lv == "" or raw_lv == "0") and existing is not None:
+            _remove_queued(cid, pos)
+            inline_error = ""
+            _close_editor(app_obj)
+            return True
+
+        if editing_is_new:
+            if not new_bldg_options:
+                inline_error = "No building available."
+                return False
+            if raw_lv == "":
+                final_level = 1
+            elif re.fullmatch(r"\d+", raw_lv):
+                final_level = int(raw_lv)
+            else:
+                inline_error = "Target level must be a positive integer."
+                return False
+            if final_level < 1:
+                inline_error = "Target level must be at least 1."
+                return False
+            opt = new_bldg_options[new_bldg_idx]
+            target = {
+                "position": int(pos),
+                "building": opt["building"],
+                "name": opt["name"],
+                "new": True,
+                "level": 0,
+                "buildingId": opt["buildingId"],
+                "costs": opt["costs"],
+                "canAfford": opt["canAfford"],
+                "upgradeTo": final_level,
+                "transport": None,
+            }
+            _set_queued(cid, int(pos), target)
+            inline_error = ""
+            _close_editor(app_obj)
+            return True
+
+        places = _current_places()
+        place = next((p for p in places if int(p["position"]) == int(pos)), None)
+        if place is None:
+            _close_editor(app_obj)
+            return False
+        current_level = int(place["level"]) + (1 if place.get("isBusy") else 0)
+        if not re.fullmatch(r"\d+", raw_lv):
+            inline_error = f"Target level must be an integer greater than {current_level}."
+            return False
+        final_level = int(raw_lv)
+        if final_level <= current_level:
+            inline_error = f"Target level must be greater than {current_level}."
+            return False
+        target = {
+            "position": int(pos),
+            "building": place["building"],
+            "name": place["name"],
+            "new": False,
+            "level": current_level,
+            "upgradeTo": final_level,
+            "transport": None,
+        }
+        _set_queued(cid, int(pos), target)
+        inline_error = ""
+        _close_editor(app_obj)
+        return True
+
+    def _has_order_row() -> bool:
+        return len(_city_queue()) >= 2
+
+    def _has_editor() -> bool:
+        return editing_pos is not None or loading_ground[0] is not None
+
+    def _editor_rows() -> int:
+        if loading_ground[0] is not None:
+            return 2
+        if editing_pos is not None:
+            return 3 if editing_is_new else 2
+        return 0
+
+    def _list_body_height() -> int:
+        rows, _cols = _terminal_size()
+        # header(1) + subtitle(1) + divider(1) + city(1) + divider(1)
+        # + editor + order + error + divider(1) + buttons(1) + footer(1)
+        fixed = (
+            1 + 1 + 1 + 1 + 1
+            + _editor_rows()
+            + (1 if _has_order_row() else 0)
+            + (1 if inline_error else 0)
+            + 1 + 1 + 1
+        )
+        return max(3, rows - fixed)
+
+    def _render_city_bar() -> List[Tuple[str, str]]:
+        cid = _current_cid()
+        q_count = len(_city_queue(cid))
+        q_suffix = f"  ({q_count} queued)" if q_count > 0 else ""
+        left_arrow = "◄ " if len(cities) > 1 else "  "
+        right_arrow = " ►" if len(cities) > 1 else "  "
+        text = f" {left_arrow}[{city_idx + 1}/{len(cities)}] {_current_city_label()}{right_arrow}{q_suffix}"
+        if focus_zone == "city":
+            return [("class:label", " City: "), ("class:selected", text)]
+        return [("class:label", " City: "), ("", text)]
+
+    def _render_list() -> List[Tuple[str, str]]:
+        cid = _current_cid()
+        if cid not in city_cache:
+            return [("class:subtitle", f"  Loading {_current_city_label()}...")]
+        places = _current_places()
+        if not places:
+            return [("class:warning", "  No building slots found in this city.")]
+
+        sel = row_by_city.get(cid, 0)
+        sel = max(0, min(sel, len(places) - 1))
+        row_by_city[cid] = sel
+
+        body_h = _list_body_height()
+        sc = scroll_by_city.get(cid, 0)
+        if sel < sc:
+            sc = sel
+        elif sel >= sc + body_h:
+            sc = sel - body_h + 1
+        sc = max(0, min(sc, max(0, len(places) - body_h)))
+        scroll_by_city[cid] = sc
+
+        visible = places[sc : sc + body_h]
+        q_map = _city_queue(cid)
+        frags: List[Tuple[str, str]] = []
+        for offset, place in enumerate(visible):
+            idx = sc + offset
+            pos = int(place["position"])
+            is_sel = focus_zone == "list" and idx == sel
+            is_editing_row = editing_pos is not None and int(editing_pos) == pos
+            row_style = "class:selected" if is_sel else ""
+
+            if place["building"] == "empty":
+                if is_sel:
+                    line_ansi = f"({pos:>2})          empty ({place.get('type', '?')})"
+                else:
+                    line_ansi = f"({pos:>2})          \033[37mempty ({place.get('type', '?')})\033[0m"
+            else:
+                lv = int(place["level"])
+                lv_str = f"{lv:>2}+" if place.get("isBusy") else f"{lv:>2} "
+                if place.get("isMaxLevel"):
+                    color = "\033[90m"
+                    max_tag = " (MAX)"
+                elif place.get("canUpgrade"):
+                    color = "\033[92m"
+                    max_tag = ""
+                else:
+                    color = "\033[91m"
+                    max_tag = ""
+                line_ansi = f"({pos:>2})  lv:{lv_str}  {color}{place['name']}\033[0m{max_tag}"
+
+            queued = q_map.get(pos)
+            badge = ""
+            if queued is not None:
+                if queued.get("new"):
+                    badge = f"  => NEW: {queued['name']} -> lv {queued['upgradeTo']}"
+                else:
+                    badge = f"  => lv {queued['upgradeTo']}"
+
+            if is_sel:
+                frags.append(("[SetCursorPosition]", ""))
+                frags.append((row_style, " > "))
+            elif is_editing_row:
+                frags.append(("class:info", " > "))
+            else:
+                frags.append(("", "   "))
+            frags.extend(_to_formatted_text(line_ansi, default_style=row_style))
+            if badge:
+                frags.append(("class:selected" if is_sel else "class:info", badge))
+            if offset < len(visible) - 1:
+                frags.append(("", "\n"))
+        return frags
+
+    def _render_new_bldg_row() -> List[Tuple[str, str]]:
+        if loading_ground[0] is not None:
+            return [("class:subtitle", f" Loading buildable options for position {loading_ground[0][1]}...")]
+        if editing_pos is None or not editing_is_new or not new_bldg_options:
+            return []
+        opt = new_bldg_options[new_bldg_idx]
+        cid = _current_cid()
+        chosen_new = {
+            t["building"]
+            for p, t in _city_queue(cid).items()
+            if t.get("new") and p != editing_pos
+        }
+        color = "\033[92m" if opt.get("canAfford") else "\033[91m"
+        repeated = " (already chosen)" if opt["building"] in chosen_new else ""
+        left_arrow = "◄ " if len(new_bldg_options) > 1 else "  "
+        right_arrow = " ►" if len(new_bldg_options) > 1 else "  "
+        sel_style = "class:selected" if focus_zone == "editor_new_bldg" else ""
+        frags: List[Tuple[str, str]] = [
+            ("class:label", f" New building (pos {editing_pos}): "),
+            (sel_style, f" {left_arrow}"),
+        ]
+        frags.extend(_to_formatted_text(f"{color}{opt['name']}\033[0m{repeated}", default_style=sel_style))
+        frags.append((sel_style, f"{right_arrow} "))
+        return frags
+
+    def _render_level_label() -> List[Tuple[str, str]]:
+        if editing_pos is None:
+            return []
+        if editing_is_new:
+            return [("class:label", " Build up to level: ")]
+        places = _current_places()
+        place = next((p for p in places if int(p["position"]) == int(editing_pos)), None)
+        if place is None:
+            return [("class:label", " Target level: ")]
+        cur = int(place["level"]) + (1 if place.get("isBusy") else 0)
+        return [("class:label", f" Target lv ({place['name']}, cur {cur}): ")]
+
+    def _render_order_row() -> List[Tuple[str, str]]:
+        cid = _current_cid()
+        cname = (city_cache.get(cid) or {}).get("name") or cid
+        oi = _order_idx(cid)
+        label = _PLANNER_ORDER_OPTIONS[oi][1]
+        style = "class:selected" if focus_zone == "order" else ""
+        return [
+            ("class:label", f" Build order ({cname}): "),
+            (style, f" ◄ {label} ► "),
+        ]
+
+    def _render_buttons() -> List[Tuple[str, str]]:
+        total, ncities = _total_queued()
+        if ncities > 1:
+            confirm_label = f"Confirm ({total} queued across {ncities} cities)"
+        elif total > 0:
+            confirm_label = f"Confirm ({total} queued)"
+        else:
+            confirm_label = "Confirm"
+        c_style = "class:button.focused" if focus_zone == "confirm" else "class:button"
+        x_style = "class:button.focused" if focus_zone == "cancel" else "class:button"
+        return [
+            ("", " "),
+            (c_style, f" [ {confirm_label} ] "),
+            ("", "   "),
+            (x_style, " [ Cancel ] "),
+        ]
+
+    def _render_footer() -> List[Tuple[str, str]]:
+        if focus_zone == "city":
+            hint = " [←/→] Switch City | [↓/Enter] Buildings | [Esc/q] Cancel "
+        elif focus_zone == "editor_new_bldg":
+            hint = " [←/→] Building | [↓/Tab] Target Level | [Enter] Queue | [Esc] Back "
+        elif focus_zone == "editor_level":
+            hint = " [Type] Level | [Enter] Save (blank/0 removes) | [↑/Shift+Tab] Back | [Esc] Cancel "
+        elif focus_zone == "order":
+            hint = " [←/→] Build Order | [↑] Buildings | [↓/Tab] Buttons | [Esc/q] Cancel "
+        elif focus_zone in ("confirm", "cancel"):
+            hint = " [←/→/Tab] Switch | [Enter] Select | [↑] Back | [Esc/q] Cancel "
+        else:
+            hint = " [↑/↓] Move | [←/→] City ([/]) | [Enter] Queue/Edit | [x] Remove | [Tab] Confirm | [Esc/q] Cancel "
+        return [("class:footer", hint)]
+
+    def _render_divider() -> List[Tuple[str, str]]:
+        _rows, cols = _terminal_size()
+        return [("class:divider", "-" * cols)]
+
+    is_not_level = Condition(lambda: focus_zone != "editor_level")
+    is_city_zone = Condition(lambda: focus_zone == "city")
+    is_list_zone = Condition(lambda: focus_zone == "list")
+    is_new_bldg_zone = Condition(lambda: focus_zone == "editor_new_bldg")
+    is_level_zone = Condition(lambda: focus_zone == "editor_level")
+    is_order_zone = Condition(lambda: focus_zone == "order")
+    is_btn_zone = Condition(lambda: focus_zone in ("confirm", "cancel"))
+
+    kb = KeyBindings()
+
+    # Global Ctrl+C always exits cleanly
+    @kb.add("c-c")
+    def _ctrl_c(event):
+        event.app.exit(result=None)
+
+    # Escape / q: close editor if open, otherwise cancel planner
+    @kb.add("escape", eager=True)
+    def _escape(event):
+        nonlocal inline_error
+        if loading_ground[0] is not None or editing_pos is not None:
+            inline_error = ""
+            _close_editor(event.app)
+            return
+        event.app.exit(result=None)
+
+    @kb.add("q", filter=is_not_level)
+    def _quit_key(event):
+        nonlocal inline_error
+        if loading_ground[0] is not None or editing_pos is not None:
+            inline_error = ""
+            _close_editor(event.app)
+            return
+        event.app.exit(result=None)
+
+    # Convenience city switches from list
+    @kb.add("[", filter=is_not_level)
+    def _prev_city_bracket(event):
+        _switch_city(-1, event.app)
+
+    @kb.add("]", filter=is_not_level)
+    def _next_city_bracket(event):
+        _switch_city(1, event.app)
+
+    # City selector navigation
+    @kb.add("left", filter=is_city_zone)
+    @kb.add("h", filter=is_city_zone)
+    def _city_left(event):
+        _switch_city(-1, event.app)
+
+    @kb.add("right", filter=is_city_zone)
+    @kb.add("l", filter=is_city_zone)
+    def _city_right(event):
+        _switch_city(1, event.app)
+
+    @kb.add("down", filter=is_city_zone)
+    @kb.add("j", filter=is_city_zone)
+    @kb.add("enter", filter=is_city_zone)
+    @kb.add("tab", filter=is_city_zone)
+    def _city_down(event):
+        nonlocal focus_zone
+        focus_zone = "list"
+
+    # Building list navigation
+    @kb.add("left", filter=is_list_zone)
+    @kb.add("h", filter=is_list_zone)
+    def _list_left_city(event):
+        _switch_city(-1, event.app)
+
+    @kb.add("right", filter=is_list_zone)
+    @kb.add("l", filter=is_list_zone)
+    def _list_right_city(event):
+        _switch_city(1, event.app)
+
+    @kb.add("up", filter=is_list_zone)
+    @kb.add("k", filter=is_list_zone)
+    def _list_up(event):
+        nonlocal focus_zone
+        if loading_ground[0] is not None:
+            return
+        cid = _current_cid()
+        cur = row_by_city.get(cid, 0)
+        if cur <= 0:
+            focus_zone = "city"
+        else:
+            row_by_city[cid] = cur - 1
+
+    @kb.add("down", filter=is_list_zone)
+    @kb.add("j", filter=is_list_zone)
+    def _list_down(event):
+        nonlocal focus_zone
+        cid = _current_cid()
+        if cid not in city_cache or loading_ground[0] is not None:
+            return
+        places = _current_places()
+        cur = row_by_city.get(cid, 0)
+        if not places or cur >= len(places) - 1:
+            focus_zone = "order" if _has_order_row() else "confirm"
+        else:
+            row_by_city[cid] = cur + 1
+
+    @kb.add("tab", filter=is_list_zone)
+    def _list_tab(event):
+        nonlocal focus_zone
+        focus_zone = "order" if _has_order_row() else "confirm"
+
+    @kb.add("s-tab", filter=is_list_zone)
+    def _list_stab(event):
+        nonlocal focus_zone
+        focus_zone = "city"
+
+    @kb.add("x", filter=is_list_zone)
+    @kb.add("delete", filter=is_list_zone)
+    @kb.add("backspace", filter=is_list_zone)
+    def _list_remove(event):
+        nonlocal inline_error
+        cid = _current_cid()
+        places = _current_places()
+        if not places:
+            return
+        cur = max(0, min(row_by_city.get(cid, 0), len(places) - 1))
+        pos = int(places[cur]["position"])
+        if pos in _city_queue(cid):
+            _remove_queued(cid, pos)
+            inline_error = ""
+
+    @kb.add("enter", filter=is_list_zone)
+    def _list_enter(event):
+        nonlocal editing_pos, editing_is_new, focus_zone, inline_error
+        if loading_ground[0] is not None:
+            return
+        cid = _current_cid()
+        city = city_cache.get(cid)
+        if not city:
+            return
+        places = _current_places()
+        if not places:
+            return
+        cur = max(0, min(row_by_city.get(cid, 0), len(places) - 1))
+        place = places[cur]
+        pos = int(place["position"])
+        if place["building"] == "empty":
+            _start_open_empty_plot(cid, city, pos, event.app)
+            return
+        if place.get("isMaxLevel"):
+            inline_error = f"{place['name']} is already at max level."
+            return
+        current_level = int(place["level"]) + (1 if place.get("isBusy") else 0)
+        existing = _city_queue(cid).get(pos)
+        prefill = str(existing["upgradeTo"]) if existing else str(current_level + 1)
+        editing_pos = pos
+        editing_is_new = False
+        new_bldg_options.clear()
+        level_buffer.text = prefill
+        level_buffer.cursor_position = len(prefill)
+        focus_zone = "editor_level"
+        inline_error = ""
+        try:
+            event.app.layout.focus(level_win)
+        except Exception:
+            pass
+
+    # New building left-right selector (inside empty-plot editor)
+    @kb.add("left", filter=is_new_bldg_zone)
+    @kb.add("h", filter=is_new_bldg_zone)
+    def _nb_left(event):
+        nonlocal new_bldg_idx
+        if new_bldg_options:
+            new_bldg_idx = (new_bldg_idx - 1) % len(new_bldg_options)
+
+    @kb.add("right", filter=is_new_bldg_zone)
+    @kb.add("l", filter=is_new_bldg_zone)
+    def _nb_right(event):
+        nonlocal new_bldg_idx
+        if new_bldg_options:
+            new_bldg_idx = (new_bldg_idx + 1) % len(new_bldg_options)
+
+    @kb.add("down", filter=is_new_bldg_zone)
+    @kb.add("j", filter=is_new_bldg_zone)
+    @kb.add("tab", filter=is_new_bldg_zone)
+    def _nb_down(event):
+        nonlocal focus_zone
+        focus_zone = "editor_level"
+        try:
+            event.app.layout.focus(level_win)
+        except Exception:
+            pass
+
+    @kb.add("enter", filter=is_new_bldg_zone)
+    def _nb_enter(event):
+        _commit_editor(event.app)
+
+    # Target level input (inside inline editor)
+    @kb.add("enter", filter=is_level_zone)
+    def _lvl_enter(event):
+        _commit_editor(event.app)
+
+    @kb.add("up", filter=is_level_zone)
+    @kb.add("s-tab", filter=is_level_zone)
+    def _lvl_up(event):
+        nonlocal focus_zone
+        if editing_is_new:
+            focus_zone = "editor_new_bldg"
+            try:
+                event.app.layout.focus(list_win)
+            except Exception:
+                pass
+
+    @kb.add("tab", filter=is_level_zone)
+    def _lvl_tab(event):
+        _commit_editor(event.app)
+
+    # Build order selector
+    @kb.add("left", filter=is_order_zone)
+    @kb.add("h", filter=is_order_zone)
+    def _ord_left(event):
+        cid = _current_cid()
+        oi = (_order_idx(cid) - 1) % len(_PLANNER_ORDER_OPTIONS)
+        order_by_city[cid] = _PLANNER_ORDER_OPTIONS[oi][0]
+
+    @kb.add("right", filter=is_order_zone)
+    @kb.add("l", filter=is_order_zone)
+    def _ord_right(event):
+        cid = _current_cid()
+        oi = (_order_idx(cid) + 1) % len(_PLANNER_ORDER_OPTIONS)
+        order_by_city[cid] = _PLANNER_ORDER_OPTIONS[oi][0]
+
+    @kb.add("up", filter=is_order_zone)
+    @kb.add("k", filter=is_order_zone)
+    @kb.add("s-tab", filter=is_order_zone)
+    def _ord_up(event):
+        nonlocal focus_zone
+        focus_zone = "list"
+
+    @kb.add("down", filter=is_order_zone)
+    @kb.add("j", filter=is_order_zone)
+    @kb.add("tab", filter=is_order_zone)
+    @kb.add("enter", filter=is_order_zone)
+    def _ord_down(event):
+        nonlocal focus_zone
+        focus_zone = "confirm"
+
+    # Confirm / Cancel buttons
+    @kb.add("left", filter=is_btn_zone)
+    @kb.add("right", filter=is_btn_zone)
+    @kb.add("h", filter=is_btn_zone)
+    @kb.add("l", filter=is_btn_zone)
+    @kb.add("tab", filter=is_btn_zone)
+    @kb.add("s-tab", filter=is_btn_zone)
+    def _btn_toggle(event):
+        nonlocal focus_zone
+        focus_zone = "cancel" if focus_zone == "confirm" else "confirm"
+
+    @kb.add("up", filter=is_btn_zone)
+    @kb.add("k", filter=is_btn_zone)
+    def _btn_up(event):
+        nonlocal focus_zone
+        focus_zone = "order" if _has_order_row() else "list"
+
+    @kb.add("enter", filter=is_btn_zone)
+    def _btn_enter(event):
+        nonlocal inline_error
+        if focus_zone == "cancel":
+            event.app.exit(result=None)
+            return
+        total, _ncities = _total_queued()
+        if total == 0:
+            inline_error = "Queue at least one building first."
+            return
+        ordered_cids = [cid for cid in city_queue_order if queued_by_city.get(cid)]
+        event.app.exit(result=(ordered_cids, queued_by_city, order_by_city, city_cache))
+
+    # Build layout widgets
+    list_win = Window(
+        FormattedTextControl(_render_list),
+        wrap_lines=False,
+        always_hide_cursor=True,
+    )
+    level_win = Window(
+        BufferControl(buffer=level_buffer),
+        height=1,
+        width=Dimension(min=4, preferred=6, max=10),
+        style="class:input.focused",
+    )
+
+    editor_block = ConditionalContainer(
+        HSplit(
+            [
+                Window(FormattedTextControl(_render_divider), height=1),
+                ConditionalContainer(
+                    Window(
+                        FormattedTextControl(_render_new_bldg_row),
+                        height=1,
+                        always_hide_cursor=True,
+                    ),
+                    filter=Condition(lambda: editing_is_new or loading_ground[0] is not None),
+                ),
+                ConditionalContainer(
+                    VSplit(
+                        [
+                            Window(
+                                FormattedTextControl(_render_level_label),
+                                height=1,
+                                dont_extend_width=True,
+                                always_hide_cursor=True,
+                            ),
+                            level_win,
+                            Window(FormattedTextControl(lambda: [("", " ")]), height=1),
+                        ]
+                    ),
+                    filter=Condition(lambda: editing_pos is not None and loading_ground[0] is None),
+                ),
+            ]
+        ),
+        filter=Condition(_has_editor),
+    )
+
+    order_block = ConditionalContainer(
+        Window(
+            FormattedTextControl(_render_order_row),
+            height=1,
+            always_hide_cursor=True,
+        ),
+        filter=Condition(_has_order_row),
+    )
+
+    error_block = ConditionalContainer(
+        Window(
+            FormattedTextControl(lambda: [("class:card.error", f" {inline_error}")]),
+            height=1,
+            always_hide_cursor=True,
+        ),
+        filter=Condition(lambda: bool(inline_error)),
+    )
+
+    widgets: List[Any] = [
+        Window(
+            FormattedTextControl(lambda: [("class:status", _format_header_bar(title))]),
+            height=1,
+            style="class:status",
+        ),
+        Window(
+            FormattedTextControl(lambda: [("class:subtitle", f" {_summary_subtitle()}")]),
+            height=1,
+            always_hide_cursor=True,
+        ),
+        Window(FormattedTextControl(_render_divider), height=1),
+        Window(FormattedTextControl(_render_city_bar), height=1, always_hide_cursor=True),
+        Window(FormattedTextControl(_render_divider), height=1),
+        list_win,
+        editor_block,
+        order_block,
+        error_block,
+        Window(FormattedTextControl(_render_divider), height=1),
+        Window(FormattedTextControl(_render_buttons), height=1, always_hide_cursor=True),
+        Window(FormattedTextControl(_render_footer), height=1, style="class:footer"),
+    ]
+
+    app = Application(
+        layout=Layout(HSplit(widgets), focused_element=list_win),
+        key_bindings=kb,
+        style=Style.from_dict(TUI_STYLE),
+        full_screen=True,
+        input=input,
+        output=get_tui_output(output),
+    )
+    app_ref[0] = app
+
+    try:
+        return await app.run_async()
+    finally:
+        pending = list(bg_tasks)
+        for t in pending:
+            if not t.done():
+                t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 __all__ = [
     "TUI_STYLE",
     "Field",
@@ -2606,6 +3631,7 @@ __all__ = [
     "tui_view",
     "tui_message",
     "tui_enter",
+    "tui_construction_planner",
     "tui_screen_session",
     "suspend_tui_screen",
     "get_tui_output",

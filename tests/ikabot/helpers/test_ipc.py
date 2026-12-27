@@ -8,7 +8,7 @@ import os
 import tempfile
 import threading
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.killTasks import killTasks
 from ikabot.helpers.decorators import _TASK_REGISTRY, task
@@ -162,9 +162,10 @@ class TestIPCCompat(unittest.TestCase):
         one_path = os.path.join(tasks_dir, "PlayerOne_s74-es_webServer.json")
         all_path = os.path.join(tasks_dir, "PlayerOne_s74-es_all.json")
         with patch("sys.stdout", io.StringIO()):
-            # Menu items: 1-3 stop tasks, 4 = view/save config, 5 = save all, 0 = exit
-            # Pick 4 (view/save), 2 (webServer), 'y' (confirm save), 5 (save all), 0 (exit)
-            asyncio.run(killTasks(session, threading.Event(), None, [4, 2, "y", 5, 0]))
+            # New flow:
+            # Menu items: 1-3 tasks (open config/actions), 4 = (a) save all, 0 = exit
+            # Pick 2 (webServer) -> action 2 (Save config) -> action 1 (Back) -> 4 (save all) -> 0 (exit)
+            asyncio.run(killTasks(session, threading.Event(), None, [2, 2, 1, 4, 0]))
 
         # a single task is saved as a plain --config file
         self.assertEqual(
@@ -180,6 +181,30 @@ class TestIPCCompat(unittest.TestCase):
         self.assertEqual(requests[0]["player"], "PlayerOne")
         self.assertEqual(requests[0]["world"], "s74-es")
         self.assertEqual(requests[0]["config"], {"minutes": 20})
+
+    @patch("ikabot.function.killTasks._stop_running_task", new_callable=AsyncMock)
+    @patch("ikabot.function.killTasks.updateProcessList")
+    def test_kill_tasks_detail_immediate_kill_and_no_config_omits_save(self, mock_update_plist, mock_stop):
+        tasks = [
+            {"pid": 1, "action": "alertAttacks", "date": 1700000000, "status": "running", "config": {"minutes": 20}},
+            {"pid": 2, "action": "legacyTask", "date": 1700000000, "status": "running"},
+        ]
+        mock_update_plist.side_effect = [list(tasks), [tasks[0]], [tasks[0]]]
+        session = self._player_session()
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            # Pick 2 (legacyTask, no config -> actions: 1=Back, 2=Kill task), choose 2 (Kill task immediately), then 0 (Exit)
+            asyncio.run(killTasks(session, threading.Event(), None, [2, 2, 0]))
+
+        mock_stop.assert_awaited_once()
+        self.assertEqual(mock_stop.await_args.args[1]["pid"], 2)
+        out = buf.getvalue()
+        self.assertNotIn("Stop:", out)
+        self.assertNotIn("(c) View", out)
+        self.assertIn("(a) Save all", out)
+        self.assertIn("(1) Back", out)
+        self.assertIn("(2) Kill task", out)
+        self.assertNotIn("Save config", out)
 
     def test_build_batch_entry_and_save_helpers(self):
         session = self._player_session()

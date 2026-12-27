@@ -87,6 +87,7 @@ class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields["gods"].kind, "multi_select")
         self.assertTrue(fields["gods"].require_one)
         self.assertEqual(len(fields["gods"].choices), 6)
+        self.assertEqual(fields["mode"].default, 2)
         self.assertEqual(fields["times"].indent, 2)
         self.assertEqual((fields["times"].min_val, fields["times"].max_val), (1, 10))
         self.assertTrue(fields["times"].visible_when({"mode": 1}))
@@ -145,8 +146,8 @@ class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
 
         session = MagicMock()
         with create_pipe_input() as pipe:
-            # Select Pan (Space), Tab -> mode, Space -> mode 2 (hides times), Ctrl+S -> submit!
-            pipe.send_text(" \t \x13")
+            # Select Pan (Space); mode already defaults to 2 (autonomous, times hidden); Ctrl+S -> submit!
+            pipe.send_text(" \x13")
 
             async def tty_form(*args, **kwargs):
                 return await real_tui_form(*args, input=pipe, output=DummyOutput(), **kwargs)

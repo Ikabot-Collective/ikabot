@@ -10,7 +10,7 @@ from ikabot.executor.protocol import session_account_key
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.ipc import build_task_command, save_batch_file, save_task_config
 from ikabot.helpers.process import run, updateProcessList
-from ikabot.helpers.tui import tui_confirm, tui_message, tui_select, tui_view
+from ikabot.helpers.tui import tui_message, tui_select, tui_view
 
 
 def _get_executor_client(session):
@@ -123,19 +123,18 @@ async def killTasks(session, event, stdin_fd, predetermined_input):
                 return None
 
             choices = [
-                (("stop", idx), "Stop: " + _format_task_label(process))
+                (("task", idx), _format_task_label(process))
                 for idx, process in enumerate(process_list)
             ]
-            choices.append((("view_cfg", None), "(c) View / save a task config"))
             choices.append((("save_all", None), "(a) Save all task configs to a file"))
 
             picked = await tui_select(
                 "Manage Running Tasks",
                 choices,
-                subtitle="Select a running task to stop it, or inspect/save task configs.",
+                subtitle="Select a running task to view its config or kill it, or press (a) to save all configs.",
                 allow_cancel=True,
                 cancel_label="Exit",
-                shortcuts=[None] * len(process_list) + ["c", "a"],
+                shortcuts=[None] * len(process_list) + ["a"],
             )
             if picked is None:
                 event.set()
@@ -149,51 +148,62 @@ async def killTasks(session, event, stdin_fd, predetermined_input):
                     msg,
                     level="success" if ok else "warning",
                 )
-            elif kind == "view_cfg":
-                cfg_choices = [
-                    (i, _format_task_label(process))
-                    for i, process in enumerate(process_list)
-                ]
-                cfg_idx = await tui_select(
-                    "View / Save Task Config",
-                    cfg_choices,
-                    subtitle="Select a task whose config you wish to inspect:",
-                    allow_cancel=True,
-                    cancel_label="Back",
-                )
-                if cfg_idx is None:
-                    continue
-                target = process_list[cfg_idx]
-                tid = target.get("task_id", target.get("pid"))
-                cfg = target.get("config")
-                if cfg is None:
-                    await tui_message(
-                        f"Task: {target['action']} (Task ID: {tid})",
-                        "No config dictionary available for this task.",
-                        level="warning",
-                    )
-                    continue
-                pretty_json = json.dumps(cfg, indent=2, ensure_ascii=False)
-                compact_json = json.dumps(cfg, ensure_ascii=False)
-                body = (
-                    f"Task: {target['action']} (Task ID: {tid})\n\n"
-                    f"{pretty_json}\n\n"
-                    f"Single-line JSON (--config):\n{compact_json}"
-                )
-                await tui_view(f"Task Config — {target['action']}", body)
-                should_save = await tui_confirm(
-                    "Save Task Config",
-                    f"Save config for {target['action']} (Task ID: {tid}) to a file to relaunch from CLI?",
-                    default=False,
-                    yes_label="Save",
-                    no_label="Back",
-                )
-                if should_save:
-                    msg = _save_one_config(session, target)
-                    await tui_message("Task Config Saved", msg, level="success")
             else:
                 target = process_list[idx]
-                await _stop_running_task(session, target)
+                tid = target.get("task_id", target.get("pid"))
+                cfg = target.get("config")
+                subtitle_parts = []
+                if "date" in target and target["date"] is not None:
+                    subtitle_parts.append(
+                        "Started: "
+                        + datetime.datetime.fromtimestamp(target["date"]).strftime(
+                            "%b %d %H:%M:%S"
+                        )
+                    )
+                if target.get("status"):
+                    subtitle_parts.append(f"Status: {target['status']}")
+                subtitle = " | ".join(subtitle_parts) or None
+
+                if cfg is not None:
+                    pretty_json = json.dumps(cfg, indent=2, ensure_ascii=False)
+                    compact_json = json.dumps(cfg, ensure_ascii=False)
+                    body = (
+                        f"Task: {target['action']} (Task ID: {tid})\n\n"
+                        f"{pretty_json}\n\n"
+                        f"Single-line JSON (--config):\n{compact_json}"
+                    )
+                    detail_actions = [
+                        ("back", "Back"),
+                        ("save", "Save config"),
+                        ("kill", "Kill task"),
+                    ]
+                else:
+                    body = (
+                        f"Task: {target['action']} (Task ID: {tid})\n\n"
+                        "No config dictionary available for this task."
+                    )
+                    detail_actions = [
+                        ("back", "Back"),
+                        ("kill", "Kill task"),
+                    ]
+
+                while True:
+                    action = await tui_view(
+                        f"Task Config — {target['action']}",
+                        body,
+                        subtitle=subtitle,
+                        actions=detail_actions,
+                        default_action=0,
+                    )
+                    if action in (None, "back"):
+                        break
+                    if action == "save":
+                        msg = _save_one_config(session, target)
+                        await tui_message("Task Config Saved", msg, level="success")
+                        continue
+                    if action == "kill":
+                        await _stop_running_task(session, target)
+                        break
     except KeyboardInterrupt:
         event.set()
         return None

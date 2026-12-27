@@ -22,13 +22,15 @@ from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
 from ikabot.helpers.gui import bcolors
-from ikabot.helpers.pedirInfo import chooseCity, getIdsOfCities
+from ikabot.helpers.pedirInfo import chooseCity, format_city_choices, getIdsOfCities
 from ikabot.helpers.planRoutes import *
 from ikabot.helpers.resources import getAvailableResources
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.tui import (
     Field,
+    tui_active,
     tui_confirm,
+    tui_construction_planner,
     tui_form,
     tui_message,
     tui_multi_select,
@@ -2067,6 +2069,62 @@ async def _fetch_origin_cities(session, city_id):
     return origins
 
 
+async def _construction_planner_non_tty(session, city_ids, cities_meta):
+    """Non-TTY sequential multi-city planner fallback (never imports prompt_toolkit)."""
+    city_cache = {}
+    queued_by_city = {}
+    order_by_city = {}
+    city_queue_order = []
+
+    while True:
+        city = await chooseCity(
+            session,
+            title="Construction List — Select City",
+            allow_none=True,
+        )
+        if city is None:
+            break
+        cid = str(city["id"])
+        loaded_city, targets = await choose_places(session, cid)
+        city_cache[cid] = loaded_city
+        if targets:
+            q = queued_by_city.setdefault(cid, {})
+            for t in targets:
+                q[int(t["position"])] = t
+            if cid not in city_queue_order:
+                city_queue_order.append(cid)
+            if len(q) >= 2:
+                selected_order = await tui_select(
+                    f"Construction Order — {loaded_city['name']}",
+                    [
+                        ("priority", "In the order of the list (default)"),
+                        ("time", "Shortest construction time first"),
+                        ("cost", "Lowest resource cost first (all resources count the same)"),
+                    ],
+                    subtitle=f"Choose build order for {len(q)} queued buildings",
+                    allow_cancel=True,
+                    cancel_label="Cancel",
+                )
+                if selected_order is None:
+                    return None
+                order_by_city[cid] = selected_order
+
+        if len(city_ids) <= 1:
+            break
+        another = await tui_confirm(
+            "Construction List",
+            "Queue buildings in another city before confirming?",
+            default=False,
+        )
+        if not another:
+            break
+
+    ordered_cids = [cid for cid in city_queue_order if queued_by_city.get(cid)]
+    if not ordered_cids:
+        return None
+    return ordered_cids, queued_by_city, order_by_city, city_cache
+
+
 @configurator
 async def constructionList(session, event, stdin_fd, predetermined_input):
     """
@@ -2077,142 +2135,165 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    city = await chooseCity(
-        session,
-        title="Construction List — Select City",
-        allow_none=True,
-    )
-    if city is None:
-        return None
-    cityId = city["id"]
-    city, targets = await choose_places(session, cityId)
-    if not targets:
+    city_ids, cities_meta = await getIdsOfCities(session)
+    if not city_ids:
+        await tui_message(
+            "Construction List",
+            "No own cities found.",
+            level="warning",
+        )
         return None
 
-    chronos_level, time_reduction = await getChronosForgeReduction(session, city)
-    chronos_note = ""
-    if time_reduction is None:
-        chronos_note = (
-            f"Could not read Chronoforge (lv {chronos_level}) reduction; "
-            "construction times shown without it."
+    async def _load_city(cid):
+        html = await session.get(city_url + str(cid))
+        return getCity(html)
+
+    async def _load_ground(city_obj, pos):
+        opts, _ = await ground_options(session, city_obj, pos)
+        return opts
+
+    if tui_active():
+        city_choices = format_city_choices(city_ids, cities_meta)
+        plan_result = await tui_construction_planner(
+            city_choices,
+            load_city=_load_city,
+            load_ground_options=_load_ground,
+            title="Construction List",
         )
-        time_reduction = 0.0
-    elif chronos_level > 0:
-        chronos_note = (
-            f"Chronoforge lv {chronos_level}: construction times -{time_reduction * 100:.3f}%"
+    else:
+        plan_result = await _construction_planner_non_tty(
+            session, city_ids, cities_meta
         )
 
-    # the help table ends at the building's last level
-    cache = {}
-    checked = []
-    for target in targets:
-        summary = (await plan_steps(session, city, [target], "priority", time_reduction, cache))["targets"][0]
-        levels_available = summary["upgradeTo"] - target["level"]
-        if levels_available < target["upgradeTo"] - target["level"]:
-            if levels_available == 0:
-                await tui_message(
-                    f"{target['name']} — Max Level",
-                    f"{_construction_breadcrumb(city, building=target, targets=targets)}\n\n"
-                    f"{target['name']} cannot be expanded further. Skipping.",
-                    level="warning",
-                )
-                continue
-            cap_ok = await tui_confirm(
-                f"{target['name']} — Level Cap",
-                f"{target['name']} only allows expanding {levels_available} more level(s) "
-                f"(up to lv {summary['upgradeTo']}).\nExpand {levels_available} level(s) instead?",
-                default=True,
-                info=_construction_breadcrumb(
-                    city,
-                    building=target,
-                    targets=targets,
-                    extra=chronos_note or None,
-                ),
-            )
-            if cap_ok is None:
-                return None
-            if not cap_ok:
-                continue
-            # the task would otherwise try the levels the building does not have
-            target["upgradeTo"] = summary["upgradeTo"]
-        checked.append(target)
-    targets = checked
-    if not targets:
+    if plan_result is None:
         return None
 
-    order = "priority"
-    if len(targets) > 1:
-        selected_order = await tui_select(
-            "Construction Order",
-            [
-                ("priority", "In the order of the list (default)"),
-                ("time", "Shortest construction time first"),
-                ("cost", "Lowest resource cost first (all resources count the same)"),
-            ],
-            subtitle=f"Choose build order for {len(targets)} queued buildings",
-            info=_construction_breadcrumb(
-                city,
-                targets=targets,
-                include_queue=True,
-                extra=chronos_note or None,
-            ),
-            allow_cancel=True,
-            cancel_label="Cancel",
-        )
-        if selected_order is None:
-            return None
-        order = selected_order
-
-    confirmed_buildings = []
-    expand_overall = True
-    origin_cities_cache = None
+    ordered_cids, queued_by_city, order_by_city, city_cache = plan_result
+    num_cities = len(ordered_cids)
     tradegood_initials = [material_name[0] for material_name in materials_names]
+    origin_cities_by_dest = {}
+    city_configs = []
+    summary_sections = []
 
-    for i, target in enumerate(targets):
-        # what this building costs and lacks, as if the ones not asked yet are kept too
-        plan = await plan_steps(session, city, confirmed_buildings + targets[i:], order, time_reduction, cache)
-        summary = plan["targets"][len(confirmed_buildings)]
-        resourcesNeeded = summary["costs"]
-        missing = summary["missing"]
-        final_level = summary["upgradeTo"]
-        summary_info = _formatUpgradeSummary(
-            target,
-            final_level,
-            resourcesNeeded,
-            summary["times"],
-            missing=missing,
-            chronos_note=chronos_note,
-        )
-        compact_lines = _format_compact_upgrade_lines(
-            resourcesNeeded,
-            summary["times"],
-            missing=missing,
-            chronos_note=chronos_note,
+    for city_pos, cid in enumerate(ordered_cids, start=1):
+        city = city_cache.get(cid)
+        if city is None:
+            city = await _load_city(cid)
+            city_cache[cid] = city
+
+        targets = []
+        for idx, raw_t in enumerate(queued_by_city[cid].values()):
+            t = dict(raw_t)
+            t["item"] = idx
+            targets.append(t)
+        if not targets:
+            continue
+
+        order = order_by_city.get(cid, "priority")
+        city_tag = (
+            f"City {city_pos}/{num_cities} — {city['name']}"
+            if num_cities > 1
+            else city["name"]
         )
 
-        # show missing resources to the user
-        if sum(missing) > 0:
-            if origin_cities_cache is None:
-                origin_cities_cache = await _fetch_origin_cities(session, cityId)
+        chronos_level, time_reduction = await getChronosForgeReduction(session, city)
+        chronos_note = ""
+        if time_reduction is None:
+            chronos_note = (
+                f"Could not read Chronoforge (lv {chronos_level}) reduction; "
+                "construction times shown without it."
+            )
+            time_reduction = 0.0
+        elif chronos_level > 0:
+            chronos_note = (
+                f"Chronoforge lv {chronos_level}: construction times -{time_reduction * 100:.3f}%"
+            )
+
+        # the help table ends at the building's last level
+        cache = {}
+        checked = []
+        for target in targets:
+            summary = (
+                await plan_steps(session, city, [target], "priority", time_reduction, cache)
+            )["targets"][0]
+            levels_available = summary["upgradeTo"] - target["level"]
+            if summary["upgradeTo"] < target["upgradeTo"]:
+                if levels_available == 0:
+                    await tui_message(
+                        f"{city_tag} | {target['name']} — Max Level",
+                        f"{_construction_breadcrumb(city, building=target, targets=targets)}\n\n"
+                        f"{target['name']} cannot be expanded further. Skipping.",
+                        level="warning",
+                    )
+                    continue
+                cap_ok = await tui_confirm(
+                    f"{city_tag} | {target['name']} — Level Cap",
+                    f"{target['name']} only allows expanding {levels_available} more level(s) "
+                    f"(up to lv {summary['upgradeTo']}).\nExpand {levels_available} level(s) instead?",
+                    default=True,
+                    info=_construction_breadcrumb(
+                        city,
+                        building=target,
+                        targets=targets,
+                        extra=chronos_note or None,
+                    ),
+                )
+                if cap_ok is None:
+                    return None
+                if not cap_ok:
+                    continue
+                target["upgradeTo"] = summary["upgradeTo"]
+            checked.append(target)
+        targets = checked
+        if not targets:
+            continue
+
+        confirmed_buildings = []
+        expand_overall = True
+
+        for i, target in enumerate(targets):
+            plan = await plan_steps(
+                session, city, confirmed_buildings + targets[i:], order, time_reduction, cache
+            )
+            summary = plan["targets"][len(confirmed_buildings)]
+            resourcesNeeded = summary["costs"]
+            missing = summary["missing"]
+            final_level = summary["upgradeTo"]
+
+            # Skip redundant confirmations when the city already has enough resources.
+            if sum(missing) == 0:
+                confirmed_buildings.append(target)
+                continue
+
+            compact_lines = _format_compact_upgrade_lines(
+                resourcesNeeded,
+                summary["times"],
+                missing=missing,
+                chronos_note=chronos_note,
+            )
+
+            if cid not in origin_cities_by_dest:
+                origin_cities_by_dest[cid] = await _fetch_origin_cities(session, cid)
+            origin_cities_cache = origin_cities_by_dest[cid]
 
             missing_resources = [r for r in range(len(missing)) if missing[r] > 0]
             provider_choices = {}
             provider_defaults = {}
             for r in missing_resources:
                 candidates = [
-                    (cid, meta, cdata, int(cdata["availableResources"][r]))
-                    for cid, (meta, cdata) in origin_cities_cache.items()
+                    (ocid, meta, cdata, int(cdata["availableResources"][r]))
+                    for ocid, (meta, cdata) in origin_cities_cache.items()
                     if int(cdata["availableResources"][r]) > 0
                 ]
                 if candidates:
                     max_name = max(
-                        len(str(meta.get("name") or cdata.get("name") or cid))
-                        for cid, meta, cdata, _ in candidates
+                        len(str(meta.get("name") or cdata.get("name") or ocid))
+                        for ocid, meta, cdata, _ in candidates
                     )
                     opts = []
                     defaults = []
-                    for cid, meta, cdata, avail in candidates:
-                        cname = str(meta.get("name") or cdata.get("name") or cid)
+                    for ocid, meta, cdata, avail in candidates:
+                        cname = str(meta.get("name") or cdata.get("name") or ocid)
                         pad = " " * (max_name - len(cname) + 2)
                         tg_raw = meta.get("tradegood")
                         tg_int = int(tg_raw) if tg_raw is not None and str(tg_raw).isdigit() else None
@@ -2222,22 +2303,27 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
                             else ""
                         )
                         label = f"{cname}{pad}{tg_tag}{addThousandSeparator(avail)} available"
-                        opts.append((cid, label))
+                        opts.append((ocid, label))
                         if tg_int == int(r):
-                            defaults.append(cid)
+                            defaults.append(ocid)
                     provider_choices[r] = opts
                     provider_defaults[r] = defaults
                 else:
                     provider_choices[r] = []
                     provider_defaults[r] = []
 
-            def _has_shortfall(values, _miss_res=missing_resources, _miss=missing, _cache=origin_cities_cache):
+            def _has_shortfall(
+                values,
+                _miss_res=missing_resources,
+                _miss=missing,
+                _cache=origin_cities_cache,
+            ):
                 for r in _miss_res:
                     picked = values.get(f"providers_{r}") or []
                     avail = sum(
-                        int(_cache[str(cid)][1]["availableResources"][r])
-                        for cid in picked
-                        if str(cid) in _cache
+                        int(_cache[str(ocid)][1]["availableResources"][r])
+                        for ocid in picked
+                        if str(ocid) in _cache
                     )
                     if avail < _miss[r]:
                         return True
@@ -2245,7 +2331,10 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
 
             def _building_transport_info(
                 values,
+                _city=city,
                 _target=target,
+                _targets=targets,
+                _order=order,
                 _final=final_level,
                 _compact=compact_lines,
                 _miss_res=missing_resources,
@@ -2254,10 +2343,10 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
                 _cache=origin_cities_cache,
             ):
                 base = _construction_breadcrumb(
-                    city,
+                    _city,
                     building=dict(_target, upgradeTo=_final),
-                    targets=targets,
-                    order=order if len(targets) > 1 else None,
+                    targets=_targets,
+                    order=_order if len(_targets) > 1 else None,
                     extra=_compact,
                 )
                 if values.get("action") != "transport":
@@ -2266,9 +2355,9 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
                 for r in _miss_res:
                     picked = values.get(f"providers_{r}") or []
                     avail = sum(
-                        int(_cache[str(cid)][1]["availableResources"][r])
-                        for cid in picked
-                        if str(cid) in _cache
+                        int(_cache[str(ocid)][1]["availableResources"][r])
+                        for ocid in picked
+                        if str(ocid) in _cache
                     )
                     if not _pchoices[r]:
                         cov_parts.append(f"{materials_names[r]}: no providers")
@@ -2342,7 +2431,7 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
             )
 
             form = await tui_form(
-                f"{target['name']} (lv {target['level']} -> {final_level})",
+                f"{city_tag} | {target['name']} (lv {target['level']} -> {final_level})",
                 transport_fields,
                 subtitle="Configure resource transport for this building",
                 info_fn=_building_transport_info,
@@ -2357,7 +2446,7 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
             if choice_action == "transport":
                 non_empty = {}
                 for r in missing_resources:
-                    picked_cids = [str(cid) for cid in (form.get(f"providers_{r}") or [])]
+                    picked_cids = [str(ocid) for ocid in (form.get(f"providers_{r}") or [])]
                     if picked_cids:
                         non_empty[RESOURCE_KEYS[int(r)]] = picked_cids
                 if non_empty:
@@ -2370,59 +2459,55 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
                     if not non_empty:
                         continue
                     expand_overall = False
-        else:
-            proceed = await tui_confirm(
-                f"{target['name']} (lv {target['level']} -> {final_level})",
-                "You have enough materials. Proceed with this upgrade?",
-                default=True,
-                info=_construction_breadcrumb(
-                    city,
-                    building=dict(target, upgradeTo=final_level),
-                    targets=targets,
-                    order=order if len(targets) > 1 else None,
-                    extra=summary_info,
-                ),
-            )
-            if proceed is None:
-                return None
-            if not proceed:
-                continue
 
-        confirmed_buildings.append(target)
+            confirmed_buildings.append(target)
 
-    # every shipment belongs to a confirmed building: without buildings there is nothing to do
-    if not confirmed_buildings:
+        if not confirmed_buildings:
+            continue
+
+        plan = await plan_steps(session, city, confirmed_buildings, order, time_reduction, cache)
+        total_time = sum(step["time"] or 0 for step in plan["steps"])
+        active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
+        total_time += max(0, active_time)
+
+        queued_lines = [
+            f"  - {t['name']} (pos {t['position']}): {'new, ' if t.get('new') else ''}lv {t['level']} -> {t['upgradeTo']}"
+            for t in confirmed_buildings
+        ]
+        summary_sections.append(
+            f"City: {_city_label(city)}\n"
+            f"Order: {order}\n"
+            f"Expand buildings: {'Yes' if expand_overall else 'No (transport only)'}\n"
+            f"Total construction time: {daysHoursMinutes(total_time)}\n"
+            + "\n".join(queued_lines)
+        )
+
+        city_configs.append(
+            {
+                "session": session,
+                "city_id": str(cid),
+                "buildings": [
+                    dict(
+                        {"position": t["position"], "building": t["building"], "upgradeTo": t["upgradeTo"]},
+                        **({"transport": t["transport"]} if t.get("transport") else {}),
+                    )
+                    for t in confirmed_buildings
+                ],
+                "transport": None,
+                "expand": expand_overall,
+                "order": order,
+            }
+        )
+
+    if not city_configs:
         return None
 
-    plan = await plan_steps(session, city, confirmed_buildings, order, time_reduction, cache)
-    total_time = sum(step["time"] or 0 for step in plan["steps"])
-    active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
-    total_time += max(0, active_time)
-
-    queued_lines = [
-        f"  - {t['name']} (pos {t['position']}): lv {t['level']} -> {t['upgradeTo']}"
-        for t in confirmed_buildings
-    ]
-    summary_body = (
-        f"City: {_city_label(city)}\n"
-        f"Order: {order}\n"
-        f"Expand buildings: {'Yes' if expand_overall else 'No (transport only)'}\n"
-        f"Total construction time: {daysHoursMinutes(total_time)}\n\n"
-        + "\n".join(queued_lines)
+    await tui_message(
+        "Construction List Queued",
+        "\n\n".join(summary_sections),
+        level="success",
     )
-    await tui_message("Construction List Queued", summary_body, level="success")
 
-    # the task works out the costs, what is missing and the times again when it starts: the
-    # config keeps the buildings, their levels and where their resources come from
-    return {
-        "session": session,
-        "city_id": str(cityId),
-        "buildings": [
-            dict({"position": target["position"], "building": target["building"], "upgradeTo": target["upgradeTo"]},
-                 **({"transport": target["transport"]} if target.get("transport") else {}))
-            for target in confirmed_buildings
-        ],
-        "transport": None,
-        "expand": expand_overall,
-        "order": order,
-    }
+    if len(city_configs) == 1:
+        return city_configs[0]
+    return city_configs

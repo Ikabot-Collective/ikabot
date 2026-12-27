@@ -129,6 +129,8 @@ class TestActivateMiracleConfigurator(unittest.IsolatedAsyncioTestCase):
 
         fmap = captured["fields"]
         self.assertEqual(list(fmap.keys()), ["island", "activate_now", "iterations"])
+        # Hephaestus's Forge ("1") is selected by default even when Hermes is higher level
+        self.assertEqual(fmap["island"].default, "1")
         self.assertEqual(fmap["iterations"].min_val, 1)
         # activate_now is visible for ready wonder, hidden for cooldown wonder
         self.assertTrue(fmap["activate_now"].visible_when({"island": "5"}))
@@ -144,6 +146,17 @@ class TestActivateMiracleConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Hephaistos' Forge", forge_info)
         self.assertIn("Level 2", forge_info)
         self.assertIn("cooldown", forge_info)
+        # When Hephaestus is not owned, falls back to highest-level wonder
+        with (
+            patch(
+                "ikabot.function.activateMiracle.obtainMiraclesAvailable",
+                new_callable=AsyncMock,
+                return_value=[HERMES],
+            ),
+            patch("ikabot.function.activateMiracle.tui_form", side_effect=_capture),
+        ):
+            self.assertIsNone(await activateMiracle(session, None, None, []))
+        self.assertEqual(captured["fields"]["island"].default, "5")
 
     async def test_available_miracle_activates_and_schedules_round_trip(self):
         session = MagicMock()
