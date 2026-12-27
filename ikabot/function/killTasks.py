@@ -135,6 +135,7 @@ async def killTasks(session, event, stdin_fd, predetermined_input):
                 subtitle="Select a running task to stop it, or inspect/save task configs.",
                 allow_cancel=True,
                 cancel_label="Exit",
+                shortcuts=[None] * len(process_list) + ["c", "a"],
             )
             if picked is None:
                 event.set()
