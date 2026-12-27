@@ -1194,11 +1194,15 @@ def _is_action(url: str, *params: Optional[Dict[str, Any]]) -> bool:
     )
 
 
+def _is_building_page(url: str, params: Optional[Dict[str, Any]]) -> bool:
+    """The costs of a building, or what can be built in a free place"""
+    match = re.search(r"(?:^|[?&])view=(\w+)", url)
+    view = match.group(1) if match else (params or {}).get("view")
+    return view in ("buildingDetail", "buildingGround") and not _is_action(url, params)
+
+
 class AsyncProxySession:
     """Async Session-compatible proxy delegating operations over AsyncExecutorClient."""
-
-    # how long a city page read by a menu can be used again, in seconds
-    CITY_PAGES_MAX_AGE = 120
 
     def __init__(
         self,
@@ -1232,20 +1236,20 @@ class AsyncProxySession:
         self._task_id = task_id
         self._last_status: str = ""
         self._bg_tasks: Set[asyncio.Task] = set()
-        self._city_pages: Optional[Dict[str, Tuple[float, str]]] = None
+        self._pages: Optional[Dict[Any, str]] = None
         self._city_to_open: Optional[str] = None
         self.logger = getLogger(__name__)
 
-    def rememberCityPages(self) -> None:
-        """Keep the city pages read from now on and return them again instead of asking the
-        game for them, until they are ``CITY_PAGES_MAX_AGE`` seconds old or this session
-        does an action in the game."""
-        self._city_pages = {}
+    def rememberPages(self) -> None:
+        """Keep the pages of the cities and of their buildings read from now on and return
+        them again instead of asking the game for them, until this session does an action in
+        the game. For a session that lasts one launch of a function."""
+        self._pages = {}
         self._city_to_open = None
 
-    def _forget_city_pages(self) -> None:
-        if self._city_pages is not None:
-            self._city_pages = {}
+    def _forget_pages(self) -> None:
+        if self._pages is not None:
+            self._pages = {}
 
     async def _open_pending_city(self) -> None:
         """Reading a city also selects it in the game, and other pages show the selected
@@ -1291,15 +1295,14 @@ class AsyncProxySession:
         **_kwargs: Any,
     ) -> Union[str, ProxyResponse]:
         remember = (
-            self._city_pages is not None
+            self._pages is not None
             and re.fullmatch(re.escape(config.city_url) + r"\d+", url) is not None
             and not (params or ignoreExpire or noIndex or fullResponse or noQuery or _kwargs)
         )
         if remember:
-            read_at, page = self._city_pages.get(url, (0.0, None))
-            if page is not None and time.monotonic() - read_at < self.CITY_PAGES_MAX_AGE:
+            if url in self._pages:
                 self._city_to_open = url
-                return page
+                return self._pages[url]
             self._city_to_open = None
         else:
             await self._open_pending_city()
@@ -1315,9 +1318,9 @@ class AsyncProxySession:
             allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
         if remember:
-            self._city_pages[url] = (time.monotonic(), res.get("text", ""))
+            self._pages[url] = res.get("text", "")
         elif _is_action(url, params):
-            self._forget_city_pages()
+            self._forget_pages()
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
     async def post(
@@ -1331,6 +1334,15 @@ class AsyncProxySession:
         noQuery: bool = False,
         **_kwargs: Any,
     ) -> Union[str, ProxyResponse]:
+        page_key = None
+        if (
+            self._pages is not None
+            and _is_building_page(url, params)
+            and not (payloadPost or ignoreExpire or fullResponse or noQuery or _kwargs)
+        ):
+            page_key = (url, noIndex, tuple(sorted((k, str(v)) for k, v in (params or {}).items())))
+            if page_key in self._pages:
+                return self._pages[page_key]
         await self._open_pending_city()
         res = await self._executor_client.session_http(
             self.account_key,
@@ -1344,8 +1356,10 @@ class AsyncProxySession:
             no_query=noQuery,
             allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
-        if _is_action(url, params, payloadPost):
-            self._forget_city_pages()
+        if page_key is not None:
+            self._pages[page_key] = res.get("text", "")
+        elif _is_action(url, params, payloadPost):
+            self._forget_pages()
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
     async def raw_request(
@@ -1365,7 +1379,7 @@ class AsyncProxySession:
             else bool(allow_redirects)
         )
         await self._open_pending_city()
-        self._forget_city_pages()
+        self._forget_pages()
         res = await self._executor_client.session_http(
             self.account_key,
             method,

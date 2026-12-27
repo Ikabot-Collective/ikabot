@@ -1579,7 +1579,7 @@ class IkabotTUI:
         if is_async_fn:
             proxy: Any = self.make_async_proxy_session(ak)
             if prepare_in_menu:
-                proxy.rememberCityPages()
+                proxy.rememberPages()
                 clear_city_cache(ak)  # the menu may have been open since before a city changed
         else:
             sync_client, proxy = await asyncio.to_thread(self.make_sync_proxy_session, ak)

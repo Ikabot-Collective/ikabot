@@ -123,7 +123,7 @@ ikabot --task=alertAttacks --config=@alert.json
 The config is checked before the task starts: its values, and also the game, for example that the cities are yours. If something is wrong, the task does not start and the error says why.
 
 - **From the command line**, the check always reads the game at that moment. The list of your cities is read once per launch, however many cities the config has.
-- **From the menu**, the same check runs on what you chose. Most tasks use the cities the menu has just read, so the same pages are not requested twice. If the form was open for more than two minutes, they are read again. Tasks that also depend on the market, the workshop, the barracks or the troops still read everything again.
+- **From the menu**, the same check runs on what you chose. Most tasks use the pages the menu read since you opened the function, so they are not requested twice. The next time you open it, they are read again. Tasks that also depend on the market, the workshop, the barracks or the troops still read everything again.
 
 ---
 

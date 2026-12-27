@@ -12,6 +12,7 @@ from ikabot.helpers.tui.app import IkabotTUI
 ACCOUNT = ("a@example.com", "Alice", "1", "en")
 CITY_1 = "view=city&cityId=1"
 CITY_2 = "view=city&cityId=2"
+COSTS = "view=buildingDetail&buildingId=0&helpId=1&backgroundView=city&currentCityId=1"
 MARKET = "view=branchOffice&actionRequest=REQUESTID"
 MAIN_PAGE = (
     r"relatedCityData: JSON.parse('{\"city_1\":{\"id\":1,\"name\":\"A\",\"relationship\":\"ownCity\"},"
@@ -27,7 +28,7 @@ class FakeGame:
 
     async def session_http(self, account_key, method, url="", **kwargs):
         self.asked.append(url)
-        if url == "":
+        if url == "" and not kwargs.get("params"):
             return {"text": MAIN_PAGE}
         return {"text": "{} #{}".format(url, len(self.asked))}
 
@@ -40,7 +41,7 @@ def game():
 @pytest.fixture
 def session(game):
     session = AsyncProxySession(game, ACCOUNT)
-    session.rememberCityPages()
+    session.rememberPages()
     return session
 
 
@@ -84,14 +85,21 @@ def test_an_action_makes_it_read_the_cities_again(game, session, action):
     assert game.asked.count(CITY_1) == 2
 
 
-def test_an_old_page_is_read_again(game, session):
+def test_the_pages_of_a_building_are_asked_for_once(game, session):
+    async def ground(position):
+        return await session.post(params={"view": "buildingGround", "cityId": 1, "position": position}, noIndex=True)
+
     async def run():
-        await session.get(CITY_1)
-        session.CITY_PAGES_MAX_AGE = 0
-        await session.get(CITY_1)
+        costs = await session.post(COSTS)
+        assert await session.post(COSTS) == costs
+        first = await ground(3)
+        assert await ground(3) == first
+        assert await ground(4) != first
+        await session.post("action=CityScreen&function=upgradeBuilding")
+        await session.post(COSTS)
 
     asyncio.run(run())
-    assert game.asked == [CITY_1, CITY_1]
+    assert game.asked == [COSTS, "", "", "action=CityScreen&function=upgradeBuilding", COSTS]
 
 
 def test_the_city_is_selected_again_before_reading_another_page_of_it(game, session):
