@@ -389,7 +389,10 @@ async def prepare_resourceTransportManager(
     notify = str(notify_from_saved(notify, telegram_enabled, notify_on_start)).strip().lower()
     if notify not in NOTIFY:
         raise ValueError('notify must be "none", "start" or "all", got {!r}'.format(notify))
-    if notify != "none" and not (telegramDataIsValid(session) or discordDataIsValid(session)):
+    if notify != "none" and not (
+        await telegramDataIsValidAsync(session)
+        or await discordDataIsValidAsync(session)
+    ):
         raise ValueError('notify "{}" needs Telegram or Discord, set one of them up first (Options > Notifications) or use "none"'.format(notify))
     own_ids, _ = await getIdsOfCities(session)
     config = {"mode": mode, "interval_hours": interval_hours, "useFreighters": useFreighters, "notify": notify}
@@ -498,7 +501,8 @@ async def resourceTransportManager(session, event, stdin_fd, predetermined_input
         city_opts = format_city_choices(own_ids, own_cities)
         all_city_ids = [cid for cid, _lbl in city_opts]
         notifications_available = bool(
-            telegramDataIsValid(session) or discordDataIsValid(session)
+            await telegramDataIsValidAsync(session)
+            or await discordDataIsValidAsync(session)
         )
 
         def _city_name(cid):
@@ -863,8 +867,26 @@ async def resourceTransportManager(session, event, stdin_fd, predetermined_input
                             level="error",
                         )
                         continue
+                    if (
+                        "x" in island
+                        and "y" in island
+                        and (
+                            str(island["x"]) != str(x_coord)
+                            or str(island["y"]) != str(y_coord)
+                        )
+                    ):
+                        await tui_message(
+                            "Resource Transport Manager",
+                            f"No island found at [{x_coord}:{y_coord}].",
+                            level="error",
+                        )
+                        continue
 
-                    cities_on_island = [c for c in island["cities"] if c["type"] == "city"]
+                    cities_on_island = [
+                        c
+                        for c in island["cities"]
+                        if c["type"] == "city" and c.get("state", "") == ""
+                    ]
                     if not cities_on_island:
                         await tui_message(
                             "Resource Transport Manager",
@@ -911,13 +933,7 @@ async def resourceTransportManager(session, event, stdin_fd, predetermined_input
                         return None
 
                     dest_city_id = str(destination_city_data["id"])
-                    dest_is_own = (
-                        dest_city_id in own_ids
-                        or (
-                            destination_city_data.get("state", "") == ""
-                            and destination_city_data.get("Name", "") == getattr(session, "username", None)
-                        )
-                    )
+                    dest_is_own = str(dest_city_id) in {str(i) for i in own_ids}
                     dest_display = (
                         f"{decodeUnicodeEscape(destination_city_data.get('name', dest_city_id))} "
                         f"[{island['x']}:{island['y']}]"
@@ -937,7 +953,7 @@ async def resourceTransportManager(session, event, stdin_fd, predetermined_input
                         "No source cities remaining after excluding the destination city.",
                         level="error",
                     )
-                    return None
+                    continue
 
                 summary_lines = [
                     f"Ship type:     {'Freighters' if useFreighters else 'Merchant ships'}",

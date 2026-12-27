@@ -14,7 +14,7 @@ from ikabot.function.alertAttacks import (
 )
 
 
-@patch("ikabot.function.alertAttacks.requireNotifications")
+@patch("ikabot.function.alertAttacks.requireNotificationsAsync", new_callable=AsyncMock)
 class TestPrepareAlertAttacks(unittest.IsolatedAsyncioTestCase):
     async def test_defaults_to_twenty_minutes(self, _mock_bot):
         self.assertEqual(await prepare_alertAttacks(MagicMock()), {"minutes": 20})
@@ -106,14 +106,26 @@ class TestAlertAttacksAsync(unittest.IsolatedAsyncioTestCase):
 
     async def test_configurator_checks_telegram_and_returns_config(self):
         session = MagicMock()
-        with patch(
-            "ikabot.function.alertAttacks.checkTelegramData",
-            new_callable=AsyncMock,
-            return_value=False,
+        with (
+            patch(
+                "ikabot.function.alertAttacks.discordDataIsValidAsync",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            patch(
+                "ikabot.function.alertAttacks.checkTelegramData",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
         ):
             self.assertIsNone(await alertAttacks(session, None, None, []))
 
         with (
+            patch(
+                "ikabot.function.alertAttacks.discordDataIsValidAsync",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
             patch(
                 "ikabot.function.alertAttacks.checkTelegramData",
                 new_callable=AsyncMock,
@@ -135,7 +147,7 @@ class TestAlertAttacksAsync(unittest.IsolatedAsyncioTestCase):
         mock_msg.assert_awaited_once()
         self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
 
-        with patch("ikabot.function.alertAttacks.requireNotifications"):
+        with patch("ikabot.function.alertAttacks.requireNotificationsAsync", new_callable=AsyncMock):
             prepared = await prepare_alertAttacks(
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )
@@ -144,6 +156,11 @@ class TestAlertAttacksAsync(unittest.IsolatedAsyncioTestCase):
     async def test_configurator_cancel_returns_none(self):
         session = MagicMock()
         with (
+            patch(
+                "ikabot.function.alertAttacks.discordDataIsValidAsync",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
             patch(
                 "ikabot.function.alertAttacks.checkTelegramData",
                 new_callable=AsyncMock,

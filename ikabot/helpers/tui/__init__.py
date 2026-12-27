@@ -12,6 +12,7 @@ from ikabot.helpers.tui.components import (
     TUI_STYLE,
     get_tui_output,
     render_tui_loading,
+    suspend_tui_screen,
     tui_active,
     tui_confirm,
     tui_enter,
@@ -62,6 +63,7 @@ __all__ = [
     "tui_message",
     "tui_enter",
     "tui_screen_session",
+    "suspend_tui_screen",
     "get_tui_output",
     "render_tui_loading",
 ]

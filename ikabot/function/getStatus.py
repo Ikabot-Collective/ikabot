@@ -298,7 +298,7 @@ def formatCityDetail(city, city_header, wood_prod, good_prod, color_arr):
                 )
             )
         else:
-            if typeGood == 1 and (good_prod * 3600) > consumption_per_hour:
+            if typeGood == 1 and good_prod >= consumption_per_hour:
                 elapsed_time_run_out = "∞"
             else:
                 consumption_per_second = Decimal(consumption_per_hour) / Decimal(3600)
@@ -392,7 +392,7 @@ def saveCache(session, data):
     """
     cache_file = getCacheFile(session)
     try:
-        with open(cache_file, "w") as f:
+        with open(cache_file, "w", encoding="utf-8") as f:
             data["saved_at"] = time.time()
             json.dump(data, f, ensure_ascii=False)
     except OSError:
@@ -409,7 +409,7 @@ def loadCache(session):
         or does not hold any own city (in which case a fresh scan is required).
     """
     try:
-        with open(getCacheFile(session)) as f:
+        with open(getCacheFile(session), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return None

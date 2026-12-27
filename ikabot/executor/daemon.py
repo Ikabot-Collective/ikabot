@@ -186,10 +186,18 @@ def ensure_executor_running(
         status = is_executor_running(data_dir=data_dir)
         if status is not None:
             return status
-        # Clean up any stale executor.json whose PID is dead or zombie
+        # Clean up any stale executor.json whose PID is dead, zombie, or recycled
         stale = read_executor_info(data_dir=data_dir)
-        if stale and not is_pid_alive(int(stale["pid"])):
-            remove_executor_info(expected_pid=int(stale["pid"]), data_dir=data_dir)
+        if stale:
+            stale_pid = int(stale["pid"])
+            remove_stale = not is_pid_alive(stale_pid)
+            if not remove_stale:
+                try:
+                    remove_stale = not _is_executor_process(psutil.Process(stale_pid), stale)
+                except (psutil.Error, OSError):
+                    remove_stale = True
+            if remove_stale:
+                remove_executor_info(expected_pid=stale_pid, data_dir=data_dir)
         return spawn_executor_background(data_dir=data_dir, wait_timeout=wait_timeout)
 
 

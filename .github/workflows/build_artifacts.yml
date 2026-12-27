@@ -43,6 +43,7 @@ jobs:
         --hidden-import=ikabot.executor.legacy_adapter
         --hidden-import=ikabot.helpers.tui
         --hidden-import=ikabot.helpers.tui.app
+        --hidden-import=ikabot.helpers.tui.components
         --hidden-import=ikabot.helpers.tui.prompts
         --collect-submodules=httpx
         --collect-submodules=httpcore

@@ -34,8 +34,8 @@ def patches(test, notifications=True):
         ("ikabot.helpers.taskConfig.getIdsOfCities", {"new_callable": AsyncMock, "return_value": OWN}),
         ("ikabot.function.resourceTransportManager.getIdsOfCities", {"new_callable": AsyncMock, "return_value": OWN}),
         ("ikabot.function.sendResources.getIsland", {"return_value": ISLAND}),
-        ("ikabot.function.resourceTransportManager.telegramDataIsValid", {"return_value": notifications}),
-        ("ikabot.function.resourceTransportManager.discordDataIsValid", {"return_value": False}),
+        ("ikabot.function.resourceTransportManager.telegramDataIsValidAsync", {"new_callable": AsyncMock, "return_value": notifications}),
+        ("ikabot.function.resourceTransportManager.discordDataIsValidAsync", {"new_callable": AsyncMock, "return_value": False}),
     ]:
         patcher = patch(target, **kwargs)
         patcher.start()
@@ -101,7 +101,7 @@ class TestPrepareResourceTransportManager(unittest.IsolatedAsyncioTestCase):
                     await prepare_resourceTransportManager(_mock_session(), **config)
 
     async def test_notifications_need_a_bot(self):
-        with patch("ikabot.function.resourceTransportManager.telegramDataIsValid", return_value=False):
+        with patch("ikabot.function.resourceTransportManager.telegramDataIsValidAsync", new_callable=AsyncMock, return_value=False):
             with self.assertRaisesRegex(ValueError, 'notify "all" needs Telegram or Discord'):
                 await prepare_resourceTransportManager(_mock_session(), **dict(CONSOLIDATE, notify="all"))
             self.assertEqual((await prepare_resourceTransportManager(_mock_session(), **CONSOLIDATE))["notify"], "none")
@@ -466,7 +466,7 @@ class TestResourceTransportManagerConfigurator(unittest.IsolatedAsyncioTestCase)
             "interval_hours": 0,
             "notify": "none",
         }
-        with patch("ikabot.function.resourceTransportManager.telegramDataIsValid", return_value=False), \
+        with patch("ikabot.function.resourceTransportManager.telegramDataIsValidAsync", new_callable=AsyncMock, return_value=False), \
                 patch("ikabot.function.resourceTransportManager.tui_form", new_callable=AsyncMock, return_value=form_vals) as mock_form, \
                 patch("ikabot.function.resourceTransportManager.tui_confirm", new_callable=AsyncMock, return_value=True):
             cfg = await resourceTransportManager(session, None, None, [])

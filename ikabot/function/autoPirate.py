@@ -17,7 +17,7 @@ from ikabot.helpers.botComm import getUserResponse, sendToBot
 from ikabot.helpers.getJson import getCity
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.pedirInfo import getIdsOfCities
-from ikabot.helpers.process import updateProcessList
+from ikabot.helpers.process import updateProcessListAsync
 from ikabot.helpers.tui import Field, tui_form, tui_message
 from ikabot.helpers.varios import timeStringToSec, wait
 from ikabot.helpers.apiComm import getPiratesCaptchaSolution
@@ -169,7 +169,9 @@ async def prepare_autoPirate(
 
     # missions are shared by the whole account: a second task would wait for the first one's
     # missions and then race it for the fortress (scoped strictly to session's account_key)
-    running = [p for p in updateProcessList(session) if p["action"] == "autoPirate"]
+    running = [
+        p for p in await updateProcessListAsync(session) if p["action"] == "autoPirate"
+    ]
     if running:
         raise ValueError("autoPirate is already running for this account (pid {})".format(running[0]["pid"]))
 
@@ -355,7 +357,7 @@ def _validate_pirate_count(val):
     raw = str(val or "").strip()
     if raw.lower() == "all":
         return None
-    if raw.isdigit() and int(raw) >= 1:
+    if raw.isascii() and raw.isdigit() and int(raw) >= 1:
         return None
     return "Enter a positive integer (>= 1) or 'all'."
 
@@ -364,7 +366,7 @@ def _validate_convert_points(val):
     raw = str(val or "").strip()
     if raw.lower() == "all":
         return None
-    if raw.isdigit() and int(raw) >= 0:
+    if raw.isascii() and raw.isdigit() and int(raw) >= 0:
         return None
     return "Enter a non-negative integer or 'all'."
 

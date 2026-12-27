@@ -54,7 +54,8 @@ class TestActivateShrineTask(unittest.IsolatedAsyncioTestCase):
 
 
 class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_cancel_at_dynamic_form_returns_none(self):
+    @patch("ikabot.function.activateShrine.findShrine", new_callable=AsyncMock, return_value=("111", 7))
+    async def test_cancel_at_dynamic_form_returns_none(self, _mock_shrine):
         from ikabot.function import activateShrine as mod
 
         session = MagicMock()
@@ -135,7 +136,8 @@ class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_interactive_tty_dynamic_form_hides_times_in_mode_two(self):
+    @patch("ikabot.function.activateShrine.findShrine", new_callable=AsyncMock, return_value=("111", 7))
+    async def test_interactive_tty_dynamic_form_hides_times_in_mode_two(self, _mock_shrine):
         from prompt_toolkit.input.defaults import create_pipe_input
         from prompt_toolkit.output import DummyOutput
         from ikabot.function import activateShrine as mod

@@ -147,11 +147,10 @@ async def updateDiscordData(session, event=None, stdin_fd=None, predetermined_in
     stdin_fd : int
     predetermined_input : list
     """
-    if predetermined_input is None:
-        predetermined_input = []
     if event is not None and stdin_fd is not None:
         sys.stdin = os.fdopen(stdin_fd, closefd=False)
-    config.predetermined_input = predetermined_input
+    if predetermined_input is not None:
+        config.predetermined_input = predetermined_input
 
     from ikabot.helpers.tui.prompts import is_interactive_tty
 
@@ -436,11 +435,10 @@ async def updateTelegramData(session, event=None, stdin_fd=None, predetermined_i
     """Ask the user to input the Telegram bot token, verify ownership with a 4-digit code,
     and save the botToken and chatId to shared session data.
     """
-    if predetermined_input is None:
-        predetermined_input = []
     if event is not None and stdin_fd is not None:
         sys.stdin = os.fdopen(stdin_fd, closefd=False)  # give process access to terminal
-    config.predetermined_input = predetermined_input
+    if predetermined_input is not None:
+        config.predetermined_input = predetermined_input
 
     from ikabot.helpers.tui.prompts import is_interactive_tty
 

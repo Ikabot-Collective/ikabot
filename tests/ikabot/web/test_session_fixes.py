@@ -900,6 +900,192 @@ class TestHelperFixes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Polis", pedirInfo.menu_cities)
         pedirInfo.clear_city_cache()
 
+    async def test_interactive_login_guards_none_on_account_selection_eof(self):
+        # 1. Saved-account selection returns None on EOF -> KeyboardInterrupt (not TypeError)
+        with (
+            mock.patch("ikabot.web.session.banner"),
+            mock.patch("ikabot.web.session.read", side_effect=["", None]),
+            mock.patch(
+                "ikabot.web.session.get_saved_users",
+                return_value=["a@example.com", "b@example.com"],
+            ),
+            mock.patch("ikabot.web.session.os.path.exists", return_value=False),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                await AsyncSession.interactive_login()
+
+        # 2. Lobby unblocked-account selection returns None on EOF -> KeyboardInterrupt (not TypeError)
+        accounts = [
+            {
+                "name": "One",
+                "blocked": False,
+                "accountGroup": "en_1",
+                "lastLogin": "2026-01-01T00:00:00Z",
+                "server": {"language": "en", "number": 1},
+            },
+            {
+                "name": "Two",
+                "blocked": False,
+                "accountGroup": "en_2",
+                "lastLogin": "2026-01-01T00:00:00Z",
+                "server": {"language": "en", "number": 2},
+            },
+        ]
+        servers = [
+            {"accountGroup": "en_1", "name": "Alpha", "language": "en"},
+            {"accountGroup": "en_2", "name": "Beta", "language": "en"},
+        ]
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            u = str(request.url)
+            if "/api/users/me/accounts" in u:
+                return httpx.Response(200, json=accounts)
+            if "/api/servers" in u:
+                return httpx.Response(200, json=servers)
+            return httpx.Response(200, json={})
+
+        transport = httpx.MockTransport(handler)
+        with (
+            mock.patch("ikabot.web.session.banner"),
+            mock.patch("ikabot.web.session.find_user_file_for_email", return_value=(None, False)),
+            mock.patch(
+                "ikabot.web.session.get_session_data",
+                return_value={"shared": {"lobby": {"gf-token-production": "valid-tok"}}},
+            ),
+            mock.patch("ikabot.web.session.set_session_data"),
+            mock.patch.object(
+                AsyncSession,
+                "_test_lobby_cookie",
+                new_callable=mock.AsyncMock,
+                return_value=True,
+            ),
+            mock.patch("ikabot.web.session.read", return_value=None) as mock_read,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                await AsyncSession.interactive_login(
+                    mail="a@example.com",
+                    password="secret",
+                    transport=transport,
+                )
+        mock_read.assert_called_once_with(min=1, max=2)
+
+    async def test_import_ikariam_cookie_refreshes_and_pops_action_request_token(self):
+        pages = {
+            "with_tok": '<html>actionRequest: "NEW_TOKEN_XYZ"</html>',
+            "without_tok": "<html><body>logged in without token</body></html>",
+        }
+        current = {"html": pages["with_tok"]}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=current["html"])
+
+        sess = _make_mock_session(
+            handler,
+            stored={
+                "cookies": {"ikariam": "OLD_COOKIE", "PHPSESSID": "oldphp"},
+                "actionRequestToken": "STALE_OLD_SESSION_TOKEN",
+            },
+            cookies={"ikariam": "OLD_COOKIE", "PHPSESSID": "oldphp"},
+        )
+        try:
+            res1 = await sess.import_ikariam_cookie("ikariam=FRESH_COOKIE_1")
+            self.assertTrue(res1["ok"])
+            self.assertEqual(
+                sess.getSessionData().get("actionRequestToken"),
+                "NEW_TOKEN_XYZ",
+            )
+
+            current["html"] = pages["without_tok"]
+            res2 = await sess.import_ikariam_cookie("FRESH_COOKIE_2")
+            self.assertTrue(res2["ok"])
+            self.assertNotIn("actionRequestToken", sess.getSessionData())
+        finally:
+            await sess.aclose()
+
+    async def test_market_get_commercial_cities_skips_empty_range_options(self):
+        from ikabot.helpers import market
+
+        fake_session = mock.MagicMock()
+        fake_session.get = mock.AsyncMock(return_value="<html>city</html>")
+        cities = (["1", "2"], {"1": {"id": "1"}, "2": {"id": "2"}})
+
+        def _fake_city(html):
+            return {"id": "1", "position": [{"building": "branchOffice"}]}
+
+        with (
+            mock.patch(
+                "ikabot.helpers.market.getIdsOfCities",
+                new_callable=mock.AsyncMock,
+                return_value=cities,
+            ),
+            mock.patch("ikabot.helpers.market.getCity", side_effect=_fake_city),
+            mock.patch(
+                "ikabot.helpers.market.getMarketHtml",
+                new_callable=mock.AsyncMock,
+                side_effect=[
+                    "<select></select>",
+                    "<select><option>1</option><option>4</option></select>",
+                ],
+            ),
+        ):
+            result = await market.getCommercialCities(fake_session)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["rango"], 4)
+
+    async def test_config_windows_unset_temp_fallback(self):
+        import importlib
+        import tempfile
+
+        env_without_temp = {
+            k: v for k, v in os.environ.items() if k.lower() != "temp"
+        }
+        try:
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.dict(os.environ, env_without_temp, clear=True),
+                mock.patch.object(tempfile, "gettempdir", return_value=r"C:\FallbackTemp"),
+            ):
+                reloaded = importlib.reload(config)
+                self.assertEqual(
+                    reloaded.LOGS_DIRECTORY_FILE,
+                    os.path.join(r"C:\FallbackTemp", "ikabot.log"),
+                )
+        finally:
+            importlib.reload(config)
+
+    async def test_configurator_forwards_args_and_kwargs(self):
+        from ikabot.helpers.decorators import configurator
+
+        seen_sync = []
+        seen_async = []
+
+        @configurator
+        def sync_cfg(session, event, stdin_fd, predetermined_input, extra, flag=False):
+            seen_sync.append((extra, flag))
+            return {"session": session, "extra": extra, "flag": flag}
+
+        @configurator
+        async def async_cfg(session, event, stdin_fd, predetermined_input, extra, flag=False):
+            seen_async.append((extra, flag))
+            return {"session": session, "extra": extra, "flag": flag}
+
+        ev_sync = threading.Event()
+        res_sync_direct = sync_cfg(None, None, None, [], "a1", flag=True)
+        res_sync_ev = sync_cfg(None, ev_sync, None, [], "a2", flag=False)
+        self.assertEqual(res_sync_direct, {"session": None, "extra": "a1", "flag": True})
+        self.assertIsNone(res_sync_ev)
+        self.assertTrue(ev_sync.is_set())
+        self.assertEqual(seen_sync, [("a1", True), ("a2", False)])
+
+        ev_async = threading.Event()
+        res_async_direct = await async_cfg(None, None, None, [], "b1", flag=True)
+        res_async_ev = await async_cfg(None, ev_async, None, [], "b2", flag=False)
+        self.assertEqual(res_async_direct, {"session": None, "extra": "b1", "flag": True})
+        self.assertIsNone(res_async_ev)
+        self.assertTrue(ev_async.is_set())
+        self.assertEqual(seen_async, [("b1", True), ("b2", False)])
+
 
 if __name__ == "__main__":
     unittest.main()

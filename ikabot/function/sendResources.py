@@ -42,7 +42,7 @@ async def get_island(session, value, name):
         html = await session.get("view=island&xcoord={}&ycoord={}".format(x, y))
         try:
             island = getIsland(html)
-        except (AttributeError, KeyError, TypeError, ValueError):
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             raise ValueError("{}: no island found at {}:{}".format(name, x, y))
         if "x" in island and "y" in island and (str(island["x"]) != str(x) or str(island["y"]) != str(y)):
             raise ValueError("{}: no island found at {}:{}".format(name, x, y))
@@ -50,7 +50,7 @@ async def get_island(session, value, name):
     island_id = asId(value, name)
     try:
         return getIsland(await session.get(island_url + island_id))
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         raise ValueError("{}: island {} was not found".format(name, island_id))
 
 
@@ -307,6 +307,22 @@ async def sendResources(session, event, stdin_fd, predetermined_input):
                     await tui_message(
                         "Send Resources",
                         "Incorrect coordinates [{}:{}]. Please try again.".format(
+                            x_coord, y_coord
+                        ),
+                        level="error",
+                    )
+                    continue
+                if (
+                    "x" in island
+                    and "y" in island
+                    and (
+                        str(island["x"]) != str(x_coord)
+                        or str(island["y"]) != str(y_coord)
+                    )
+                ):
+                    await tui_message(
+                        "Send Resources",
+                        "No island found at [{}:{}]. Please try again.".format(
                             x_coord, y_coord
                         ),
                         level="error",

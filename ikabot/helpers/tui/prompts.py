@@ -11,6 +11,7 @@ headless environments never initialize VT100/Win32 console drivers.
 
 import asyncio
 import getpass
+import re
 import sys
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -45,8 +46,10 @@ def _plain_input(msg: str, password: bool = False) -> str:
 async def _raw_prompt(msg: str, *, default: str = "", password: bool = False) -> str:
     if is_interactive_tty():
         from prompt_toolkit import PromptSession
+        from ikabot.helpers.tui.components import get_tui_output
 
-        session = PromptSession()
+        tui_out = get_tui_output()
+        session = PromptSession(output=tui_out) if tui_out is not None else PromptSession()
         return await session.prompt_async(msg, default=default, is_password=password)
     return await asyncio.to_thread(_plain_input, msg, password)
 
@@ -95,7 +98,9 @@ async def read_async(
 
         parsed: Any = raw
         if digit or min is not None or max is not None:
-            if not raw.isdigit():
+            allow_neg = min is None or min < 0
+            pattern = r"-?\d+" if allow_neg else r"\d+"
+            if not re.fullmatch(pattern, raw):
                 print("Invalid option")
                 continue
             try:

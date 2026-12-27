@@ -84,12 +84,16 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
         }
         session = MagicMock()
         with (
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city_one_wood),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="111"),
+            patch.object(mod, "getCityById", new_callable=AsyncMock, return_value=city_one_wood),
             patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info),
             patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target": "resource", "amount": "half"}),
+            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
         ):
             cfg = await donate(session, None, None, [])
         self.assertIsNone(cfg)
+        mock_msg.assert_awaited_once()
 
     async def test_configurator_cancel_and_both_upgrading_return_none(self):
         from ikabot.function import donate as mod
@@ -102,16 +106,21 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
             "tradegood": {"name": "Quarry", "level": 10, "donated": 200, "needed": 1000, "upgrading": False, "endUpgradeTime": 0},
         }
         session = MagicMock()
-        # Cancel on Stage 1 chooseCity
-        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=None):
+        # Cancel on Stage 1 tui_select
+        with patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN), \
+                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await donate(session, None, None, []))
         # Cancel on Stage 2 form
-        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
+        with patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN), \
+                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="111"), \
+                patch.object(mod, "getCityById", new_callable=AsyncMock, return_value=city), \
                 patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info), \
                 patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await donate(session, None, None, []))
         # Cancel on confirm
-        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
+        with patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN), \
+                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="111"), \
+                patch.object(mod, "getCityById", new_callable=AsyncMock, return_value=city), \
                 patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info), \
                 patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target": "resource", "amount": "500"}), \
                 patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=False):
@@ -123,7 +132,9 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
             "resource": {"name": "Saw mill", "level": 10, "donated": 0, "needed": 1000, "upgrading": True, "endUpgradeTime": 3600},
             "tradegood": {"name": "Quarry", "level": 10, "donated": 0, "needed": 1000, "upgrading": True, "endUpgradeTime": 7200},
         }
-        with patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city), \
+        with patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN), \
+                patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="111"), \
+                patch.object(mod, "getCityById", new_callable=AsyncMock, return_value=city), \
                 patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=upgrading_info), \
                 patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg:
             self.assertIsNone(await donate(session, None, None, []))
@@ -141,7 +152,8 @@ class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
         }
         session = MagicMock()
         with (
-            patch.object(mod, "chooseCity", new_callable=AsyncMock, return_value=city),
+            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=OWN),
+            patch.object(mod, "tui_select", new_callable=AsyncMock, return_value="111"),
             patch.object(mod, "donation_info", new_callable=AsyncMock, return_value=full_info),
             patch.object(mod, "tui_form", new_callable=AsyncMock, return_value={"target": "tradegood", "amount": "all"}) as mock_form,
             patch.object(mod, "tui_confirm", new_callable=AsyncMock, return_value=True),

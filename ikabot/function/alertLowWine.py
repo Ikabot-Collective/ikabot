@@ -10,13 +10,13 @@ from decimal import *
 import json
 
 from ikabot.config import *
-from ikabot.helpers.botComm import checkTelegramData, sendToBot
+from ikabot.helpers.botComm import checkTelegramData, discordDataIsValidAsync, sendToBot
 from ikabot.helpers.getJson import getCity
 from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.resources import getWineConsumptionPerHour, getAvailableResources, getProductionPerHour
 from ikabot.helpers.signals import setInfoSignal
-from ikabot.helpers.taskConfig import asBool, asInt, requireNotifications
+from ikabot.helpers.taskConfig import asBool, asInt, requireNotificationsAsync
 from ikabot.helpers.tui import Field, tui_form, tui_message
 from ikabot.helpers.varios import daysHoursMinutes
 from ikabot.helpers.planRoutes import executeRoutes
@@ -100,7 +100,7 @@ async def prepare_alertLowWine(session, hours, auto_transfer=False, transfer_amo
     -------
     config : dict
     """
-    requireNotifications(session)
+    await requireNotificationsAsync(session)
     auto_transfer = asBool(auto_transfer, "auto_transfer")
     return {
         "hours": asInt(hours, "hours", minimum=1),
@@ -251,7 +251,7 @@ async def alertLowWine(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    if await checkTelegramData(session) is False:
+    if not await discordDataIsValidAsync(session) and await checkTelegramData(session) is False:
         return None
 
     form = await tui_form(

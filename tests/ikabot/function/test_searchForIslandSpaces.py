@@ -12,7 +12,7 @@ from ikabot.function.searchForIslandSpaces import (
 )
 
 
-@patch("ikabot.function.searchForIslandSpaces.requireNotifications")
+@patch("ikabot.function.searchForIslandSpaces.requireNotificationsAsync", new_callable=AsyncMock)
 class TestPrepareSearchForIslandSpaces(unittest.IsolatedAsyncioTestCase):
     async def test_defaults_to_all_islands_without_fights(self, _mock_bot):
         self.assertEqual(
@@ -121,10 +121,17 @@ class TestSearchForIslandSpacesAsync(unittest.IsolatedAsyncioTestCase):
 class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
     async def test_configurator_checks_telegram(self):
         session = MagicMock()
-        with patch(
-            "ikabot.function.searchForIslandSpaces.checkTelegramData",
-            new_callable=AsyncMock,
-            return_value=False,
+        with (
+            patch(
+                "ikabot.function.searchForIslandSpaces.discordDataIsValidAsync",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            patch(
+                "ikabot.function.searchForIslandSpaces.checkTelegramData",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
         ):
             self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
 
@@ -138,6 +145,11 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch(
+                "ikabot.function.searchForIslandSpaces.discordDataIsValidAsync",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            patch(
                 "ikabot.function.searchForIslandSpaces.checkTelegramData",
                 new_callable=AsyncMock,
                 return_value=True,
@@ -146,19 +158,26 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
 
-        self.assertEqual(list(seen.keys()), ["mode", "x", "y", "waiting_time", "notify_fights"])
+        self.assertEqual(
+            list(seen.keys()),
+            ["mode", "x", "y", "add_another", "waiting_time", "notify_fights"],
+        )
         self.assertEqual(seen["x"].indent, 2)
         self.assertEqual(seen["y"].indent, 2)
+        self.assertEqual(seen["add_another"].indent, 2)
         self.assertEqual(seen["waiting_time"].default, 20)
         self.assertEqual(seen["waiting_time"].min_val, 3)
         self.assertFalse(seen["x"].visible_when({"mode": "own"}))
         self.assertTrue(seen["x"].visible_when({"mode": "custom"}))
         self.assertFalse(seen["y"].visible_when({"mode": "own"}))
         self.assertTrue(seen["y"].visible_when({"mode": "custom"}))
+        self.assertFalse(seen["add_another"].visible_when({"mode": "own"}))
+        self.assertTrue(seen["add_another"].visible_when({"mode": "custom"}))
 
     async def test_configurator_own_islands_round_trips_through_prepare(self):
         session = MagicMock()
         with (
+            patch("ikabot.function.searchForIslandSpaces.discordDataIsValidAsync", new_callable=AsyncMock, return_value=False),
             patch("ikabot.function.searchForIslandSpaces.checkTelegramData", new_callable=AsyncMock, return_value=True),
             patch(
                 "ikabot.function.searchForIslandSpaces.tui_form",
@@ -167,6 +186,7 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
                     "mode": "own",
                     "x": None,
                     "y": None,
+                    "add_another": False,
                     "waiting_time": 15,
                     "notify_fights": False,
                 },
@@ -180,7 +200,7 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
             {"session": session, "islandList": [], "time": 15, "fights": "n"},
         )
         mock_msg.assert_awaited_once()
-        with patch("ikabot.function.searchForIslandSpaces.requireNotifications"):
+        with patch("ikabot.function.searchForIslandSpaces.requireNotificationsAsync", new_callable=AsyncMock):
             prepared = await prepare_searchForIslandSpaces(
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )
@@ -197,6 +217,7 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
                     "mode": "custom",
                     "x": 99,
                     "y": 99,
+                    "add_another": False,
                     "waiting_time": 10,
                     "notify_fights": True,
                 }
@@ -204,11 +225,13 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
                 "mode": "custom",
                 "x": 50,
                 "y": 60,
+                "add_another": False,
                 "waiting_time": 10,
                 "notify_fights": True,
             }
 
         with (
+            patch("ikabot.function.searchForIslandSpaces.discordDataIsValidAsync", new_callable=AsyncMock, return_value=False),
             patch("ikabot.function.searchForIslandSpaces.checkTelegramData", new_callable=AsyncMock, return_value=True),
             patch("ikabot.function.searchForIslandSpaces.tui_form", side_effect=_fake_form),
             patch(
@@ -237,7 +260,7 @@ class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
         mock_msg.assert_awaited_once()
         self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
 
-        with patch("ikabot.function.searchForIslandSpaces.requireNotifications"):
+        with patch("ikabot.function.searchForIslandSpaces.requireNotificationsAsync", new_callable=AsyncMock):
             prepared = await prepare_searchForIslandSpaces(
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )

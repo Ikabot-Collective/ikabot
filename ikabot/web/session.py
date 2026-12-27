@@ -1522,18 +1522,24 @@ class AsyncSession:
             verified_cookies = _cookie_dict(test_client.cookies)
             verified_cookies["ikariam"] = cleaned
 
+        new_tok = re.search(r'actionRequest"?:\s*"(.*?)"', html)
         async with self._get_auth_lock():
             if self.s is None:
                 await self._ensure_client_locked()
             self._restore_cookies(self.s.cookies, verified_cookies)
-            with session_data_lock():
-                sessionData = self.getSessionData()
-                sessionData.pop("shared", None)
-                cookies = dict(sessionData.get("cookies") or {})
-                cookies.update(verified_cookies)
-                cookies["ikariam"] = cleaned
-                sessionData["cookies"] = cookies
-                self.setSessionData(sessionData)
+            async with self._get_token_lock():
+                with session_data_lock():
+                    sessionData = self.getSessionData()
+                    sessionData.pop("shared", None)
+                    cookies = dict(sessionData.get("cookies") or {})
+                    cookies.update(verified_cookies)
+                    cookies["ikariam"] = cleaned
+                    sessionData["cookies"] = cookies
+                    if new_tok:
+                        sessionData["actionRequestToken"] = new_tok.group(1)
+                    else:
+                        sessionData.pop("actionRequestToken", None)
+                    self.setSessionData(sessionData)
             self._stored_ikariam = cleaned
             self._stored_php = cookies.get("PHPSESSID")
             self.dev_ikariam_cookie = cleaned
@@ -2161,7 +2167,10 @@ class AsyncSession:
                         print("\nNo default account found. Select a saved account:")
                         for i, user in enumerate(saved_users, start=1):
                             print("  {}. {}".format(i, user))
-                        selected = saved_users[read(min=1, max=len(saved_users), digit=True) - 1]
+                        num = read(min=1, max=len(saved_users), digit=True)
+                        if num is None:
+                            raise KeyboardInterrupt("Account selection cancelled.")
+                        selected = saved_users[int(num) - 1]
                     self.mail = selected
                 if password:
                     self.password = password
@@ -2677,7 +2686,9 @@ class AsyncSession:
                     pad = " " * (max_name - len(acc["name"]))
                     print(f"({idx:d}) {acc['name']}{pad} [{lastlogin} - {slang} - {wname}]")
                 num = read(min=1, max=len(unblocked))
-                self.account = unblocked[num - 1]
+                if num is None:
+                    raise KeyboardInterrupt("Account selection cancelled.")
+                self.account = unblocked[int(num) - 1]
 
             self.username = self.account["name"]
             self.login_servidor = self.account["server"]["language"]

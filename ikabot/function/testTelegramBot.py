@@ -1,7 +1,7 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-from ikabot.helpers.botComm import sendToBot
+from ikabot.helpers.botComm import checkTelegramData, sendToBot
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.tui import tui_input, tui_message
 
@@ -16,6 +16,9 @@ async def testTelegramBot(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
+    if not await checkTelegramData(session):
+        event.set()
+        return None
     user_input = await tui_input(
         "Test Telegram Bot",
         "Message to send",

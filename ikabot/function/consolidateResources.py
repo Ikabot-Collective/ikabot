@@ -272,76 +272,86 @@ async def consolidateResources(session, event, stdin_fd, predetermined_input):
             ),
         ])
 
-        form_vals = await tui_form(
-            "Consolidate Resources",
-            form_fields,
-            subtitle="Configure destination, origins, keep limits, and schedule",
-            info_fn=_form_info,
-            submit_label="Review Plan",
-        )
-        if form_vals is None:
-            return None
-
-        destination_id_str = str(form_vals["destination"])
-        selected_sources = [
-            str(cid)
-            for cid in (form_vals.get("origins") or [])
-            if str(cid) != destination_id_str
-        ]
-        if not selected_sources:
-            await tui_message(
+        while True:
+            form_vals = await tui_form(
                 "Consolidate Resources",
-                "No source cities selected (other than the destination).",
-                level="warning",
+                form_fields,
+                subtitle="Configure destination, origins, keep limits, and schedule",
+                info_fn=_form_info,
+                submit_label="Review Plan",
             )
-            return None
+            if form_vals is None:
+                return None
 
-        limits = [
-            -1 if form_vals[k] is None else int(form_vals[k])
-            for k in resource_keys
-        ]
-        intervalInHours = int(form_vals["interval"])
-        shipType = int(form_vals["ship_type"])
-
-        summary_lines = [
-            "The process will transfer everything above these limits:",
-            "",
-        ]
-        for i, resource in enumerate(materials_names):
-            if limits[i] < 0:
-                summary_lines.append("  - Keep all {} (ignored)".format(resource))
-            elif limits[i] == 0:
-                summary_lines.append("  - Send all {}".format(resource))
-            else:
-                summary_lines.append(
-                    "  - Keep up to {} {} and send excess".format(
-                        addThousandSeparator(limits[i]), resource
-                    )
+            destination_id_str = str(form_vals["destination"])
+            selected_sources = [
+                str(cid)
+                for cid in (form_vals.get("origins") or [])
+                if str(cid) != destination_id_str
+            ]
+            if not selected_sources:
+                await tui_message(
+                    "Consolidate Resources",
+                    "No source cities selected (other than the destination).",
+                    level="warning",
                 )
+                return None
 
-        destination_name = all_cities.get(destination_id_str, {}).get(
-            "name", destination_id_str
-        )
-        source_city_names_str = ", ".join(
-            all_cities.get(cid, {}).get("name", cid) for cid in selected_sources
-        )
-        summary_lines.extend([
-            "",
-            "From:     {}".format(source_city_names_str),
-            "To:       {}".format(destination_name),
-            "Interval: Every {} hour(s)".format(intervalInHours),
-            "Ships:    {}".format(SHIP_TYPE_NAMES[shipType]),
-        ])
+            limits = [
+                -1 if form_vals[k] is None else int(form_vals[k])
+                for k in resource_keys
+            ]
+            if all(x < 0 for x in limits):
+                await tui_message(
+                    "Consolidate Resources",
+                    "Configure at least one resource limit (0 to send all, or a positive keep limit).",
+                    level="warning",
+                )
+                continue
 
-        proceed = await tui_confirm(
-            "Confirm Resource Consolidation",
-            "\n".join(summary_lines),
-            default=True,
-            yes_label="Start Consolidation",
-            no_label="Cancel",
-        )
-        if not proceed:
-            return None
+            intervalInHours = int(form_vals["interval"])
+            shipType = int(form_vals["ship_type"])
+
+            summary_lines = [
+                "The process will transfer everything above these limits:",
+                "",
+            ]
+            for i, resource in enumerate(materials_names):
+                if limits[i] < 0:
+                    summary_lines.append("  - Keep all {} (ignored)".format(resource))
+                elif limits[i] == 0:
+                    summary_lines.append("  - Send all {}".format(resource))
+                else:
+                    summary_lines.append(
+                        "  - Keep up to {} {} and send excess".format(
+                            addThousandSeparator(limits[i]), resource
+                        )
+                    )
+
+            destination_name = all_cities.get(destination_id_str, {}).get(
+                "name", destination_id_str
+            )
+            source_city_names_str = ", ".join(
+                all_cities.get(cid, {}).get("name", cid) for cid in selected_sources
+            )
+            summary_lines.extend([
+                "",
+                "From:     {}".format(source_city_names_str),
+                "To:       {}".format(destination_name),
+                "Interval: Every {} hour(s)".format(intervalInHours),
+                "Ships:    {}".format(SHIP_TYPE_NAMES[shipType]),
+            ])
+
+            proceed = await tui_confirm(
+                "Confirm Resource Consolidation",
+                "\n".join(summary_lines),
+                default=True,
+                yes_label="Start Consolidation",
+                no_label="Cancel",
+            )
+            if not proceed:
+                return None
+            break
     except KeyboardInterrupt:
         return None
 

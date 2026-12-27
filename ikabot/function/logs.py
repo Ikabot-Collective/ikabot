@@ -5,7 +5,12 @@ import inspect
 import logging
 
 from ikabot.config import LOGS_DIRECTORY_FILE
-from ikabot.helpers.botComm import sendToBot
+from ikabot.helpers.botComm import (
+    checkTelegramData,
+    discordDataIsValidAsync,
+    sendToBot,
+    telegramDataIsValidAsync,
+)
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.tui import tui_message, tui_select, tui_view
@@ -147,6 +152,12 @@ async def logs(session, event, stdin_fd, predetermined_input):
             elif choice == "view":
                 await viewLogs(session)
             elif choice == "send":
+                if not (
+                    await telegramDataIsValidAsync(session)
+                    or await discordDataIsValidAsync(session)
+                ):
+                    if not await checkTelegramData(session):
+                        continue
                 body, log_file, _src = await _fetch_recent_logs(session)
                 snippet = body[-3500:] if len(body) > 3500 else body
                 await sendToBot(session, f"Recent Ikabot logs ({log_file}):\n{snippet}")

@@ -170,6 +170,10 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
             return f"Mode: Copy Template Layout | Template: {disp} (need >= 2 cities)"
         return f"Mode: Copy Template Layout | Template: {disp} | Targets: {len(targets)} city/cities"
 
+    mode_choices = [("swap", "Swap two building slots in a single city")]
+    if len(ids) >= 2:
+        mode_choices.insert(0, ("template", "Copy layout from a template city to target cities"))
+
     stage1 = await tui_form(
         "Reorganize City Buildings",
         [
@@ -178,10 +182,7 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
                 "Mode",
                 kind="select",
                 default=default_mode,
-                choices=[
-                    ("template", "Copy layout from a template city to target cities"),
-                    ("swap", "Swap two building slots in a single city"),
-                ],
+                choices=mode_choices,
             ),
             Field(
                 "swap_city",
@@ -233,6 +234,14 @@ async def reorganizeCityBuildings(session, event, stdin_fd, predetermined_input)
         html = await session.get(city_url + swap_cid)
         city = getCity(html)
         city_disp = _city_display(city, cities.get(swap_cid))
+
+        if len(city["position"]) < 2:
+            await tui_message(
+                "Reorganize City Buildings",
+                f"{city_disp} has fewer than 2 building slots to swap.",
+                level="warning",
+            )
+            return None
 
         source_choices = [
             (slot["position"], _slot_label(slot))

@@ -371,3 +371,67 @@ def test_spawn_executor_background_windows_flags_no_detached_conflict(tmp_path, 
     flags = captured["kwargs"]["creationflags"]
     assert flags == (create_new_group | create_no_window)
     assert not (flags & detached_process)
+
+
+def test_ensure_executor_running_removes_stale_recycled_pid_info(tmp_path):
+    """ensure_executor_running must clean up stale executor.json when a live PID
+    does not match an Executor process (or psutil raises Error/OSError)."""
+    from ikabot.executor.daemon import ensure_executor_running
+
+    # Case 1: live unrelated recycled PID
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 77771,
+            "host": "127.0.0.1",
+            "port": 59991,
+            "authkey": "a" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    removed_pids = []
+
+    def _spy_spawn(**_kw):
+        assert read_executor_info(data_dir=tmp_path) is None
+        return {"pid": 77772, "port": 59992}
+
+    unrelated_proc = MagicMock()
+    unrelated_proc.cmdline.return_value = ["/usr/bin/notepad"]
+    unrelated_proc.create_time.return_value = 2000.0
+
+    with (
+        patch("ikabot.executor.daemon.is_executor_running", return_value=None),
+        patch("ikabot.executor.daemon.is_pid_alive", return_value=True),
+        patch("ikabot.executor.daemon.psutil.Process", return_value=unrelated_proc),
+        patch("ikabot.executor.daemon.remove_executor_info", wraps=lambda expected_pid, data_dir: (removed_pids.append(expected_pid), __import__("ikabot.executor.protocol", fromlist=["remove_executor_info"]).remove_executor_info(expected_pid=expected_pid, data_dir=data_dir))),
+        patch("ikabot.executor.daemon.spawn_executor_background", side_effect=_spy_spawn),
+    ):
+        res = ensure_executor_running(data_dir=tmp_path, wait_timeout=1.0)
+
+    assert res["pid"] == 77772
+    assert removed_pids == [77771]
+    assert read_executor_info(data_dir=tmp_path) is None
+
+    # Case 2: psutil.Process raises NoSuchProcess
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 77773,
+            "host": "127.0.0.1",
+            "port": 59993,
+            "authkey": "b" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=tmp_path,
+    )
+    with (
+        patch("ikabot.executor.daemon.is_executor_running", return_value=None),
+        patch("ikabot.executor.daemon.is_pid_alive", return_value=True),
+        patch("ikabot.executor.daemon.psutil.Process", side_effect=psutil.NoSuchProcess(77773)),
+        patch("ikabot.executor.daemon.spawn_executor_background", side_effect=_spy_spawn),
+    ):
+        res = ensure_executor_running(data_dir=tmp_path, wait_timeout=1.0)
+
+    assert res["pid"] == 77772
+    assert read_executor_info(data_dir=tmp_path) is None

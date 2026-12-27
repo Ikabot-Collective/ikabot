@@ -1403,3 +1403,209 @@ def test_legacy_sigterm_handler_performs_no_rpc_in_signal_frame(tmp_path):
     # Outside the signal handler (except SystemExit), client.close() ran BEFORE update_legacy_task(cancelled)
     assert ("update", 55, {"state": "cancelled"}) in rpc_events
     assert rpc_events.index("close") < rpc_events.index(("update", 55, {"state": "cancelled"}))
+
+
+def test_normal_get_is_in_legacy_async_helper_targets_and_shimmed(monkeypatch):
+    import importlib
+    from ikabot.executor.legacy_adapter import (
+        _LEGACY_ASYNC_HELPER_TARGETS,
+        _install_legacy_async_shims,
+    )
+    from ikabot.web import session as session_mod
+
+    assert any(
+        mod == "ikabot.web.session" and "normal_get" in funcs
+        for mod, funcs in _LEGACY_ASYNC_HELPER_TARGETS
+    )
+
+    saved = []
+    for mod_path, func_names in _LEGACY_ASYNC_HELPER_TARGETS:
+        mod = importlib.import_module(mod_path)
+        for fname in func_names:
+            if hasattr(mod, fname):
+                saved.append((mod, fname, getattr(mod, fname)))
+
+    async def _fake_normal_get(url, params=None):
+        return f"resp:{url}:{params}"
+
+    monkeypatch.setattr(session_mod, "normal_get", _fake_normal_get)
+    loop = asyncio.new_event_loop()
+    try:
+        _install_legacy_async_shims(loop)
+        assert session_mod.normal_get("https://example.test", params={"a": 1}) == "resp:https://example.test:{'a': 1}"
+    finally:
+        for mod, fname, orig_fn in saved:
+            setattr(mod, fname, orig_fn)
+        loop.close()
+
+
+def test_spawn_legacy_custom_module_cancel_event_terminates_child(tmp_path):
+    from ikabot.executor.legacy_adapter import (
+        _run_legacy_custom_module_cancellable,
+        spawn_legacy_custom_module,
+    )
+
+    mod_file = tmp_path / "cancel_mod.py"
+    mod_file.write_text("def cancel_mod(session, event, stdin_fd, pred):\n    pass\n", encoding="utf-8")
+
+    fake_session = SimpleNamespace(
+        mail="u@e.com",
+        username="U",
+        mundo="1",
+        servidor="en",
+        word="Alpha",
+        host="s1-en.ikariam.gameforge.com",
+        _executor_client=SimpleNamespace(
+            _host="127.0.0.1", _port=54321, _authkey="k" * 64, _data_dir=str(tmp_path)
+        ),
+    )
+
+    # 1. Cancel during srv_sock.accept() loop
+    fake_proc = MagicMock()
+    fake_proc.pid = 42424
+    fake_proc.poll.return_value = None
+    fake_proc.wait.return_value = 0
+
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+
+    with (
+        patch("ikabot.executor.legacy_adapter.subprocess.Popen", return_value=fake_proc),
+        patch("ikabot.executor.legacy_adapter._track_legacy_child"),
+    ):
+        with pytest.raises(KeyboardInterrupt, match="Legacy custom module cancelled"):
+            spawn_legacy_custom_module(
+                fake_session, str(mod_file), cancel_event=cancel_ev
+            )
+
+    fake_proc.terminate.assert_called_once()
+    fake_proc.wait.assert_called()
+
+    # 2. Cancel during sync_read_message() loop (with fallback kill on TimeoutExpired)
+    import subprocess as sp
+
+    fake_proc2 = MagicMock()
+    fake_proc2.pid = 42425
+    fake_proc2.poll.return_value = None
+    fake_proc2.wait.side_effect = [sp.TimeoutExpired("child", 1.0), -9]
+
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    fake_conn.__exit__.return_value = False
+    fake_rfile = MagicMock()
+    fake_conn.makefile.return_value = fake_rfile
+
+    fake_srv = MagicMock()
+    fake_srv.getsockname.return_value = ("127.0.0.1", 55555)
+    fake_srv.accept.return_value = (fake_conn, ("127.0.0.1", 55556))
+
+    cancel_ev2 = threading.Event()
+    captured_tokens = []
+
+    def _capture_env(_cmd, **kwargs):
+        captured_tokens.append(kwargs["env"]["IKABOT_LEGACY_BOOTSTRAP_TOKEN"])
+        return fake_proc2
+
+    def _fake_read(_rfile):
+        if len(captured_tokens) == 1:
+            tok = captured_tokens[0]
+            captured_tokens.append("sent")
+            return {"token": tok, "pid": 42425}
+        cancel_ev2.set()
+        raise socket.timeout("timed out")
+
+    with (
+        patch("ikabot.executor.legacy_adapter.socket.socket", return_value=fake_srv),
+        patch("ikabot.executor.legacy_adapter.subprocess.Popen", side_effect=_capture_env),
+        patch("ikabot.executor.legacy_adapter.sync_read_message", side_effect=_fake_read),
+        patch("ikabot.executor.legacy_adapter.sync_write_message"),
+        patch("ikabot.executor.legacy_adapter._track_legacy_child"),
+    ):
+        with pytest.raises(KeyboardInterrupt, match="Legacy custom module cancelled"):
+            spawn_legacy_custom_module(
+                fake_session, str(mod_file), cancel_event=cancel_ev2
+            )
+
+    fake_proc2.terminate.assert_called_once()
+    fake_proc2.kill.assert_called_once()
+
+    # 3. _run_legacy_custom_module_cancellable sets cancel_event and re-raises CancelledError
+    saw_cancel = threading.Event()
+    started = threading.Event()
+
+    def _blocking_spawn(*_args, cancel_event=None, **_kwargs):
+        started.set()
+        assert cancel_event is not None
+        assert cancel_event.wait(timeout=2.0)
+        saw_cancel.set()
+        raise KeyboardInterrupt("Legacy custom module cancelled")
+
+    async def _run_cancel():
+        with patch(
+            "ikabot.executor.legacy_adapter.spawn_legacy_custom_module",
+            side_effect=_blocking_spawn,
+        ):
+            t = asyncio.create_task(
+                _run_legacy_custom_module_cancellable(fake_session, str(mod_file))
+            )
+            await asyncio.to_thread(started.wait, 2.0)
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+
+    asyncio.run(_run_cancel())
+    assert saw_cancel.is_set()
+
+
+def test_run_modern_custom_module_async_suspends_tui_for_sync_non_native_only(tmp_path):
+    import contextlib
+    from ikabot.executor.legacy_adapter import run_modern_custom_module_async
+
+    mod_file = tmp_path / "sync_cfg.py"
+    mod_file.write_text("# dummy\n", encoding="utf-8")
+
+    entered = []
+
+    @contextlib.contextmanager
+    def _fake_suspend():
+        entered.append("enter")
+        try:
+            yield
+        finally:
+            entered.append("exit")
+
+    def _sync_cfg(session, event, stdin_fd, predetermined_input):
+        return None
+
+    _sync_cfg._is_configurator = True
+    _sync_cfg._tui_native = False
+
+    fake_session = SimpleNamespace(
+        mail="u@e.com",
+        username="U",
+        mundo="1",
+        servidor="en",
+        word="Alpha",
+        host="s1-en.ikariam.gameforge.com",
+        _executor_client=SimpleNamespace(
+            _host="127.0.0.1", _port=54321, _authkey="k" * 64, _data_dir=str(tmp_path)
+        ),
+    )
+
+    async def _run():
+        with patch(
+            "ikabot.executor.legacy_adapter._suspend_tui_screen_ctx",
+            _fake_suspend,
+        ):
+            await run_modern_custom_module_async(
+                fake_session, str(mod_file), name="sync_cfg", fn=_sync_cfg
+            )
+            assert entered == ["enter", "exit"]
+
+            _sync_cfg._tui_native = True
+            await run_modern_custom_module_async(
+                fake_session, str(mod_file), name="sync_cfg", fn=_sync_cfg
+            )
+            assert entered == ["enter", "exit"]
+
+    asyncio.run(_run())

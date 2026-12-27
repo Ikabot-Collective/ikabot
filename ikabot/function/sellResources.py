@@ -240,7 +240,7 @@ async def sellToOffers(session, city_to_buy_from, resource_type, *, gold=None):
                     label="Amount to sell",
                     kind="int",
                     default=default_amount,
-                    min_val=0,
+                    min_val=1,
                     max_val=available,
                     required=True,
                     help_text="Max available in city: {}".format(
@@ -260,11 +260,19 @@ async def sellToOffers(session, city_to_buy_from, resource_type, *, gold=None):
         if not selected_indices:
             return None
 
-        chosen_offers = [offers[i] for i in selected_indices]
+        chosen_offers = sorted(
+            (offers[i] for i in selected_indices),
+            key=lambda o: -int(o[3]),
+        )
         total_amount = sum(int(offer[2]) for offer in chosen_offers)
         max_sellable = min(available, total_amount)
         amount_to_sell = int(form_vals["amount"])
         if amount_to_sell <= 0:
+            await tui_message(
+                "Sell Resources",
+                "Sale cancelled (amount must be at least 1).",
+                level="warning",
+            )
             return None
 
         if amount_to_sell > max_sellable:
@@ -336,6 +344,18 @@ async def createOffer(session, my_offering_market_city, resource_type, *, gold=N
     gold : int or None
     """
     html = await getMarketInfo(session, my_offering_market_city)
+    current = own_offers(html)[resource_type]
+    if current["type"] == BUY and current["amount"] > 0:
+        await tui_message(
+            "Create Market Offer",
+            "{} has an offer to buy {} {}: remove it first, the trading post has one offer per resource.".format(
+                my_offering_market_city["name"],
+                addThousandSeparator(current["amount"]),
+                materials_names[resource_type],
+            ),
+            level="warning",
+        )
+        return None
     total_available_amount_of_resource = my_offering_market_city["availableResources"][
         resource_type
     ]
@@ -375,7 +395,7 @@ async def createOffer(session, my_offering_market_city, resource_type, *, gold=N
                 kind="int",
                 default=total_available_amount_of_resource,
                 required=True,
-                min_val=0,
+                min_val=1,
                 max_val=total_available_amount_of_resource,
                 help_text="Max available: {}".format(
                     addThousandSeparator(total_available_amount_of_resource)
@@ -403,7 +423,12 @@ async def createOffer(session, my_offering_market_city, resource_type, *, gold=N
         return None
 
     amount_to_sell = int(form_vals["amount"])
-    if amount_to_sell == 0:
+    if amount_to_sell <= 0:
+        await tui_message(
+            "Create Market Offer",
+            "Offer cancelled (amount must be at least 1).",
+            level="warning",
+        )
         return None
     price = int(form_vals["price"])
 

@@ -41,6 +41,9 @@ from ikabot.helpers.tui.components import (
     _format_header_bar,
     get_tui_output,
     render_tui_loading,
+    suspend_tui_screen,
+    tui_confirm,
+    tui_input,
     tui_message,
     tui_screen_session,
 )
@@ -499,7 +502,7 @@ class TUIDashboardState:
             f"— Press [R] to re-auth or [a] for Accounts. "
         )
 
-    def format_tasks_table(self) -> str:
+    def format_tasks_table(self, max_rows: Optional[int] = None) -> str:
         rows = self.visible_tasks(include_finished=False)
         mode_label = (
             "Current Account"
@@ -535,16 +538,35 @@ class TUIDashboardState:
         else:
             headers = ("ID", "Task", "Started", "Status")
 
+        hidden_count = 0
+        display_rows = rendered_rows
+        if max_rows is not None:
+            data_budget = max(0, int(max_rows) - 3)
+            if len(rendered_rows) > data_budget:
+                if data_budget >= 2:
+                    show_n = data_budget - 1
+                    display_rows = rendered_rows[:show_n]
+                    hidden_count = len(rendered_rows) - show_n
+                elif data_budget == 1:
+                    display_rows = []
+                    hidden_count = len(rendered_rows)
+                else:
+                    display_rows = []
+                    hidden_count = len(rendered_rows)
+
+        size_basis = display_rows or rendered_rows[:1]
         widths = [
-            max(len(headers[i]), *(len(r[i]) for r in rendered_rows))
+            max(len(headers[i]), *(len(r[i]) for r in size_basis))
             for i in range(len(headers))
         ]
         sep = " | "
         hdr = "   " + sep.join(headers[i].ljust(widths[i]) for i in range(len(headers)))
         rule = "   " + "-+-".join("-" * w for w in widths)
         lines = [header_line, hdr, rule]
-        for r in rendered_rows:
+        for r in display_rows:
             lines.append("   " + sep.join(r[i].ljust(widths[i]) for i in range(len(headers))))
+        if hidden_count > 0:
+            lines.append(f"   (+{hidden_count} more)")
         return "\n".join(lines)
 
 
@@ -755,19 +777,36 @@ class IkabotTUI:
                 )
                 attached.append(summary)
             except RPCError as exc:
-                print(
-                    f"{bcolors.RED}[ERROR]{bcolors.ENDC} Could not attach "
-                    f"{player} ({world_spec}): {exc}"
-                )
+                err_msg = f"Could not attach {player} ({world_spec}): {exc}"
                 if not allow_cookie_fallback:
+                    if is_interactive_tty():
+                        await tui_message("Attach Failed", err_msg, level="error")
+                    else:
+                        print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {err_msg}")
                     continue
-                if await prompt_confirm_async(
-                    "Provide browser 'ikariam' cookie manually for this world?",
-                    default=False,
-                ):
-                    cookie_val = await prompt_text_async(
-                        f"Enter 'ikariam' cookie for {world_spec}: ", allow_empty=True
+                if is_interactive_tty():
+                    want_cookie = await tui_confirm(
+                        "Attach Failed",
+                        f"{err_msg}\n\nProvide browser 'ikariam' cookie manually for this world?",
+                        default=False,
                     )
+                else:
+                    print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {err_msg}")
+                    want_cookie = await prompt_confirm_async(
+                        "Provide browser 'ikariam' cookie manually for this world?",
+                        default=False,
+                    )
+                if want_cookie:
+                    if is_interactive_tty():
+                        cookie_val = await tui_input(
+                            "Manual Cookie",
+                            f"Enter 'ikariam' cookie for {world_spec}",
+                            allow_empty=True,
+                        )
+                    else:
+                        cookie_val = await prompt_text_async(
+                            f"Enter 'ikariam' cookie for {world_spec}: ", allow_empty=True
+                        )
                     if cookie_val and cookie_val.strip():
                         ck = cookie_val.strip().split("=")[-1]
                         cookies = {"ikariam": ck}
@@ -791,7 +830,14 @@ class IkabotTUI:
                             )
                             attached.append(summary)
                         except RPCError as exc2:
-                            print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Cookie attach failed: {exc2}")
+                            if is_interactive_tty():
+                                await tui_message(
+                                    "Cookie Attach Failed",
+                                    f"Cookie attach failed: {exc2}",
+                                    level="error",
+                                )
+                            else:
+                                print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Cookie attach failed: {exc2}")
 
         if attached:
             await self.refresh()
@@ -882,16 +928,31 @@ class IkabotTUI:
         """Flow 2: Add account(s) via ``gf-token-production`` token only."""
         if gf_token is None:
             if is_interactive_tty():
-                clear()
-            print("\n=== Add Account via gf-token-production ===")
-            print("1. Log into the Ikariam lobby in your browser.")
-            print("2. Open DevTools Console (F12 or Ctrl+Shift+J) and run:")
-            print(f"   {DEVTOOLS_GF_TOKEN_SNIPPET}")
-            print("3. Paste the token value below.\n")
-            cancelled, gf_token = await self._run_cancellable_subtask(
-                prompt_text_async("gf-token-production (blank to cancel): ", allow_empty=True),
-                cancel_notice="Cancelled adding account.",
-            )
+                info_txt = (
+                    "1. Log into the Ikariam lobby in your browser.\n"
+                    "2. Open DevTools Console (F12 or Ctrl+Shift+J) and run:\n"
+                    f"   {DEVTOOLS_GF_TOKEN_SNIPPET}\n"
+                    "3. Paste the token value below."
+                )
+                cancelled, gf_token = await self._run_cancellable_subtask(
+                    tui_input(
+                        "Add Account via gf-token-production",
+                        "gf-token-production (blank to cancel)",
+                        info=info_txt,
+                        allow_empty=True,
+                    ),
+                    cancel_notice="Cancelled adding account.",
+                )
+            else:
+                print("\n=== Add Account via gf-token-production ===")
+                print("1. Log into the Ikariam lobby in your browser.")
+                print("2. Open DevTools Console (F12 or Ctrl+Shift+J) and run:")
+                print(f"   {DEVTOOLS_GF_TOKEN_SNIPPET}")
+                print("3. Paste the token value below.\n")
+                cancelled, gf_token = await self._run_cancellable_subtask(
+                    prompt_text_async("gf-token-production (blank to cancel): ", allow_empty=True),
+                    cancel_notice="Cancelled adding account.",
+                )
             if cancelled or not gf_token or not gf_token.strip():
                 return []
 
@@ -904,7 +965,11 @@ class IkabotTUI:
         resolved_email = res.get("email") or ""
         accounts = res.get("accounts") or []
         if not accounts:
-            print(f"No unblocked Ikariam accounts found on lobby '{resolved_email}'.")
+            msg = f"No unblocked Ikariam accounts found on lobby '{resolved_email}'."
+            if is_interactive_tty():
+                await tui_message("No Accounts Found", msg, level="warning")
+            else:
+                print(msg)
             return []
 
         if selected_indices is not None:
@@ -946,7 +1011,10 @@ class IkabotTUI:
         saved = await self.client.list_saved_accounts()
         lobbies = saved.get("lobbies") or []
         if not lobbies:
-            print("No saved accounts found on disk.")
+            if is_interactive_tty():
+                await tui_message("Saved Accounts", "No saved accounts found on disk.", level="info")
+            else:
+                print("No saved accounts found on disk.")
             return []
 
         chosen_lobby: Optional[Dict[str, Any]] = None
@@ -980,7 +1048,11 @@ class IkabotTUI:
                 live = await self.client.list_lobby_accounts(lob_email or "default_user")
                 world_entries = live.get("accounts") or []
             except RPCError as exc:
-                print(f"Could not query live lobby accounts ({exc}); falling back to saved disk entries.")
+                msg = f"Could not query live lobby accounts ({exc}); falling back to saved disk entries."
+                if is_interactive_tty():
+                    await tui_message("Lobby Lookup Failed", msg, level="warning")
+                else:
+                    print(msg)
 
         if not world_entries:
             for item in chosen_lobby.get("accounts") or []:
@@ -995,7 +1067,11 @@ class IkabotTUI:
                 )
 
         if not world_entries:
-            print(f"No worlds found for '{lob_email or 'default_user'}'.")
+            msg = f"No worlds found for '{lob_email or 'default_user'}'."
+            if is_interactive_tty():
+                await tui_message("No Worlds Found", msg, level="warning")
+            else:
+                print(msg)
             return []
 
         if selected_indices is not None:
@@ -1031,13 +1107,11 @@ class IkabotTUI:
         allow_cookie_fallback: bool = True,
     ) -> List[Dict[str, Any]]:
         """Flow 1: Interactive Email & Password login -> save token -> attach world(s)."""
-        if is_interactive_tty():
-            clear()
-
         async def _do_cred_login():
-            login_res = await interactive_email_password_login(
-                email=email, password=password
-            )
+            with suspend_tui_screen():
+                login_res = await interactive_email_password_login(
+                    email=email, password=password
+                )
             if not login_res:
                 return None
             tok_res = await self.client.login_with_token(
@@ -1057,7 +1131,11 @@ class IkabotTUI:
         resolved_email = res.get("email") or login_result["email"]
         accounts = res.get("accounts") or []
         if not accounts:
-            print(f"No unblocked Ikariam accounts found on lobby '{resolved_email}'.")
+            msg = f"No unblocked Ikariam accounts found on lobby '{resolved_email}'."
+            if is_interactive_tty():
+                await tui_message("No Accounts Found", msg, level="warning")
+            else:
+                print(msg)
             return []
 
         if selected_indices is not None:
@@ -1114,11 +1192,17 @@ class IkabotTUI:
             self.state.notice = "Cancelled adding account."
             return []
         except RPCError as exc:
-            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
-            await enter_async()
+            if is_interactive_tty():
+                await tui_message("Error", str(exc), level="error")
+            else:
+                print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+                await enter_async()
         except Exception as exc:
-            print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
-            await enter_async()
+            if is_interactive_tty():
+                await tui_message("Error", str(exc), level="error")
+            else:
+                print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+                await enter_async()
         return []
 
     async def reauth_account(
@@ -1153,11 +1237,17 @@ class IkabotTUI:
             if mode == "cookie":
                 if cookie is None:
                     if is_interactive_tty():
-                        clear()
-                    cancelled, cookie = await self._run_cancellable_subtask(
-                        prompt_text_async(
+                        cookie_coro = tui_input(
+                            f"Re-authenticate {username} @ {world_spec}",
+                            f"'ikariam' cookie for {world_spec}",
+                            allow_empty=True,
+                        )
+                    else:
+                        cookie_coro = prompt_text_async(
                             f"Paste 'ikariam' cookie for {world_spec}: ", allow_empty=True
-                        ),
+                        )
+                    cancelled, cookie = await self._run_cancellable_subtask(
+                        cookie_coro,
                         cancel_notice="Re-authentication cancelled.",
                     )
                     if cancelled:
@@ -1174,18 +1264,29 @@ class IkabotTUI:
                     await self.refresh()
                     self.state.notice = f"Re-authenticated {username} @ {world_spec} via cookie."
                     return True
-                print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {res.get('message', 'Cookie rejected.')}")
+                err_msg = res.get("message", "Cookie rejected.")
+                if is_interactive_tty():
+                    await tui_message("Re-authentication Failed", err_msg, level="error")
+                else:
+                    print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {err_msg}")
                 return False
 
             if mode == "token":
                 if gf_token is None:
                     if is_interactive_tty():
-                        clear()
-                    print(f"\nDevTools Console snippet:\n  {DEVTOOLS_GF_TOKEN_SNIPPET}\n")
-                    cancelled, gf_token = await self._run_cancellable_subtask(
-                        prompt_text_async(
+                        tok_coro = tui_input(
+                            f"Re-authenticate {username} @ {world_spec}",
+                            "gf-token-production",
+                            info=f"DevTools Console snippet:\n  {DEVTOOLS_GF_TOKEN_SNIPPET}",
+                            allow_empty=True,
+                        )
+                    else:
+                        print(f"\nDevTools Console snippet:\n  {DEVTOOLS_GF_TOKEN_SNIPPET}\n")
+                        tok_coro = prompt_text_async(
                             "Enter gf-token-production: ", allow_empty=True
-                        ),
+                        )
+                    cancelled, gf_token = await self._run_cancellable_subtask(
+                        tok_coro,
                         cancel_notice="Re-authentication cancelled.",
                     )
                     if cancelled:
@@ -1216,11 +1317,9 @@ class IkabotTUI:
                 return True
 
             if mode == "credentials":
-                if is_interactive_tty():
-                    clear()
-
                 async def _reauth_creds():
-                    login_res = await interactive_email_password_login(email=email or None)
+                    with suspend_tui_screen():
+                        login_res = await interactive_email_password_login(email=email or None)
                     if not login_res:
                         return False
                     await self.client.login_with_token(
@@ -1269,7 +1368,14 @@ class IkabotTUI:
             self.state.notice = "Re-authentication cancelled."
             return False
         except RPCError as exc:
-            print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Re-authentication failed: {exc}")
+            if is_interactive_tty():
+                await tui_message(
+                    "Re-authentication Failed",
+                    f"Re-authentication failed: {exc}",
+                    level="error",
+                )
+            else:
+                print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} Re-authentication failed: {exc}")
             return False
         return False
 
@@ -1289,7 +1395,18 @@ class IkabotTUI:
                     attached = await self.add_account_wizard()
                     if attached:
                         return True
-                    if not await prompt_confirm_async("No account attached. Try adding an account again?", default=True):
+                    if is_interactive_tty():
+                        retry = await tui_confirm(
+                            "No Account Attached",
+                            "No account attached. Try adding an account again?",
+                            default=True,
+                        )
+                    else:
+                        retry = await prompt_confirm_async(
+                            "No account attached. Try adding an account again?",
+                            default=True,
+                        )
+                    if not retry:
                         return False
                     continue
 
@@ -1323,7 +1440,7 @@ class IkabotTUI:
                     cancel_label="Exit TUI" if startup else "Back to Dashboard",
                 )
                 if picked is None:
-                    return not startup or self.state.active_account_key is not None
+                    return not startup
 
                 kind, payload = picked
                 if kind == "select":
@@ -1345,15 +1462,26 @@ class IkabotTUI:
                         running_n = self.state.running_task_count(target_ak)
                         stop_tasks = False
                         if running_n > 0:
-                            stop_tasks = await prompt_confirm_async(
-                                f"Stop {running_n} running task(s) for this account too?",
-                                default=False,
-                            )
+                            if is_interactive_tty():
+                                stop_ans = await tui_confirm(
+                                    "Detach Account",
+                                    f"Stop {running_n} running task(s) for this account too?",
+                                    default=False,
+                                )
+                                stop_tasks = bool(stop_ans)
+                            else:
+                                stop_tasks = await prompt_confirm_async(
+                                    f"Stop {running_n} running task(s) for this account too?",
+                                    default=False,
+                                )
                         try:
                             await self.detach_account(target_ak, stop_tasks=stop_tasks)
                         except RPCError as exc:
-                            print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
-                            await enter_async()
+                            if is_interactive_tty():
+                                await tui_message("Detach Failed", str(exc), level="error")
+                            else:
+                                print(f"{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
+                                await enter_async()
                 elif kind == "reauth":
                     expired = self.state.expired_accounts()
                     if len(expired) == 1:
@@ -1370,7 +1498,7 @@ class IkabotTUI:
                             await self.reauth_account(target_ak)
         except KeyboardInterrupt:
             self.state.notice = "Cancelled."
-            return not startup or self.state.active_account_key is not None
+            return not startup
         finally:
             gui.set_active_session(prev_banner_sess)
 
@@ -1477,24 +1605,55 @@ class IkabotTUI:
         try:
             is_cfg = bool(getattr(fn, "_is_configurator", False))
             is_native_tui = bool(getattr(fn, "_tui_native", False)) or (
-                is_async_fn
-                and is_cfg
-                and getattr(fn, "__name__", "") != "loadCustomModule"
+                is_async_fn and is_cfg
             )
-            if is_interactive_tty() and not is_native_tui:
-                clear()
-            elif is_native_tui and get_tui_output() is not None:
+            if is_native_tui and get_tui_output() is not None:
                 render_tui_loading(getattr(fn, "__name__", "Loading"), "Loading...")
+
+            async def _run_sync_in_thread_suspended():
+                # Suspend the persistent alt-screen so legacy CLI configurators
+                # write to the primary buffer. If cancelled while the worker thread
+                # is still running, wait briefly for a clean unwind before restoring
+                # raw-mode Dashboard so both do not fight over stdin simultaneously.
+                with suspend_tui_screen():
+                    if is_interactive_tty():
+                        clear()
+                    thread_task = asyncio.create_task(
+                        asyncio.to_thread(fn, proxy, None, None, pred)
+                    )
+                    try:
+                        return await thread_task
+                    except (asyncio.CancelledError, KeyboardInterrupt):
+                        try:
+                            await asyncio.wait_for(asyncio.shield(thread_task), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            logger.warning(
+                                "Sync configurator %s still running after cancel; "
+                                "restoring TUI screen.",
+                                getattr(fn, "__name__", fn),
+                            )
+                            self.state.notice = (
+                                "Action cancelled (background prompt still closing)."
+                            )
+                        except Exception:
+                            pass
+                        raise
 
             async def _invoke_cfg():
                 if is_cfg:
                     if is_async_fn:
                         return await fn(proxy, None, None, pred)
-                    return await asyncio.to_thread(fn, proxy, None, None, pred)
+                    return await _run_sync_in_thread_suspended()
                 if is_async_fn:
-                    await fn(proxy, None, None, pred)
+                    if is_native_tui:
+                        await fn(proxy, None, None, pred)
+                    else:
+                        with suspend_tui_screen():
+                            if is_interactive_tty():
+                                clear()
+                            await fn(proxy, None, None, pred)
                 else:
-                    await asyncio.to_thread(fn, proxy, None, None, pred)
+                    await _run_sync_in_thread_suspended()
                 return None
 
             cancelled, result = await self._run_cancellable_subtask(
@@ -1633,14 +1792,26 @@ class IkabotTUI:
                     self.state.tasks[tid] = snap
                     if snap.get("state") in TERMINAL_TASK_STATES:
                         state = str(snap["state"])
-                        print(
-                            f"\nTask #{tid} ({action or snap.get('action', '')}) "
-                            f"{state}: {snap.get('status', '')}"
-                        )
-                        if snap.get("error"):
-                            print(f"{bcolors.RED}Error:{bcolors.ENDC} {snap['error']}")
-                        if use_ptk and input is None and output is None:
-                            await enter_async()
+                        task_label = action or snap.get("action", "")
+                        status_txt = str(snap.get("status", ""))
+                        err_txt = snap.get("error")
+                        if use_ptk:
+                            body = status_txt
+                            if err_txt:
+                                body = f"{body}\nError: {err_txt}" if body else f"Error: {err_txt}"
+                            lvl = "error" if state == "failed" else ("warning" if state == "cancelled" else "success")
+                            await tui_message(
+                                f"Task #{tid} ({task_label}) {state}",
+                                body,
+                                level=lvl,
+                                wait_enter=(input is None and output is None),
+                                input=input,
+                                output=output,
+                            )
+                        else:
+                            print(f"\nTask #{tid} ({task_label}) {state}: {status_txt}")
+                            if err_txt:
+                                print(f"{bcolors.RED}Error:{bcolors.ENDC} {err_txt}")
                         return state
             except RPCError:
                 pass
@@ -1655,7 +1826,10 @@ class IkabotTUI:
                     if detach_event is not None and detach_event.is_set():
                         return "detached"
                     if cancel_event is not None and cancel_event.is_set():
-                        await self.client.stop_task(task_id=tid)
+                        try:
+                            await self.client.stop_task(task_id=tid)
+                        except RPCError as exc:
+                            self.state.notice = f"Failed to cancel task #{tid}: {exc}"
                         return "cancelled"
 
                     updated_ev.clear()
@@ -1793,17 +1967,27 @@ class IkabotTUI:
                         pass
 
             if res == "cancel_requested":
-                await self.client.stop_task(task_id=tid)
+                try:
+                    await self.client.stop_task(task_id=tid)
+                except RPCError as exc:
+                    self.state.notice = f"Failed to cancel task #{tid}: {exc}"
                 return "cancelled"
             if res in TERMINAL_TASK_STATES:
                 rec = self.state.tasks.get(tid) or {}
-                print(
-                    f"\nTask #{tid} ({action}) {res}: {rec.get('status', '')}"
+                status_txt = str(rec.get("status", ""))
+                err_txt = rec.get("error")
+                body = status_txt
+                if err_txt:
+                    body = f"{body}\nError: {err_txt}" if body else f"Error: {err_txt}"
+                lvl = "error" if res == "failed" else ("warning" if res == "cancelled" else "success")
+                await tui_message(
+                    f"Task #{tid} ({action}) {res}",
+                    body,
+                    level=lvl,
+                    wait_enter=(input is None and output is None),
+                    input=input,
+                    output=output,
                 )
-                if rec.get("error"):
-                    print(f"{bcolors.RED}Error:{bcolors.ENDC} {rec['error']}")
-                if input is None and output is None:
-                    await enter_async()
                 return str(res)
             return str(res or "detached")
         finally:
@@ -1827,6 +2011,7 @@ class IkabotTUI:
 
         selected_idx = 0
         number_buf = ""
+        app_ref: List[Any] = [None]
 
         def _render_status():
             return [("class:status", self.state.format_status_bar())]
@@ -1839,10 +2024,27 @@ class IkabotTUI:
             return [("class:notice", f" {self.state.notice}")] if self.state.notice else []
 
         def _render_tasks():
-            return [("class:tasks", self.state.format_tasks_table())]
+            max_task_rows = 6
+            app_obj = app_ref[0]
+            if app_obj is not None:
+                try:
+                    rows = int(app_obj.output.get_size().rows)
+                    chrome = (
+                        1  # status
+                        + (1 if self.state.format_expired_banner() else 0)
+                        + (1 if self.state.notice else 0)
+                        + 1  # divider
+                        + 1  # " Actions" header
+                        + 1  # footer
+                    )
+                    # Leave at least 4 rows for menu when terminal is short (e.g. 15x60)
+                    max_task_rows = max(4, min(6, rows - chrome - 4))
+                except Exception:
+                    max_task_rows = 6
+            return [("class:tasks", self.state.format_tasks_table(max_rows=max_task_rows))]
 
         def _render_menu():
-            frags: List[Tuple[str, str]] = [("class:section", " Actions\n")]
+            frags: List[Tuple[str, str]] = []
             for idx, item in enumerate(MENU_CATEGORIES):
                 prefix = " > " if idx == selected_idx else "   "
                 suffix = " ..." if "submenu" in item else ""
@@ -1961,6 +2163,11 @@ class IkabotTUI:
                         dont_extend_height=True,
                     ),
                     Window(height=1, char="-", style="class:divider"),
+                    Window(
+                        FormattedTextControl(lambda: [("class:section", " Actions")]),
+                        height=1,
+                        dont_extend_height=True,
+                    ),
                     Window(FormattedTextControl(_render_menu), always_hide_cursor=True),
                     Window(FormattedTextControl(_render_footer), height=1, style="class:footer"),
                 ]
@@ -1969,7 +2176,7 @@ class IkabotTUI:
 
         style = Style.from_dict(TUI_STYLE)
 
-        return Application(
+        app = Application(
             layout=layout,
             key_bindings=kb,
             style=style,
@@ -1977,6 +2184,8 @@ class IkabotTUI:
             input=input,
             output=get_tui_output(output),
         )
+        app_ref[0] = app
+        return app
 
     async def _resolve_menu_selection(self, item: Dict[str, Any]) -> Optional[Callable[..., Any]]:
         current = item
@@ -2139,6 +2348,8 @@ class IkabotTUI:
                                 await self.run_configurator(fn)
                     except KeyboardInterrupt:
                         self.state.notice = "Action cancelled."
+                    except RPCError as exc:
+                        self.state.notice = f"Executor error: {exc}"
         finally:
             gui.set_active_session(prev_banner_sess)
             running_count = self.state.running_task_count()

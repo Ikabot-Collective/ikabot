@@ -228,6 +228,15 @@ async def activateShrine(session, event, stdin_fd, predetermined_input):
     """
     wait_time = WAIT_TIME
 
+    shrine_city, _shrine_pos = await findShrine(session)
+    if shrine_city is None:
+        await tui_message(
+            "Activate Shrine of Olympus",
+            "None of your cities has a Shrine of Olympus.",
+            level="warning",
+        )
+        return None
+
     god_choices = [
         (1, "Pan (Wood)"),
         (2, "Dionysus (Wine)"),

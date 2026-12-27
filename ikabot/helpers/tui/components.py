@@ -73,6 +73,7 @@ _CANCEL_SENTINEL = object()
 _UNSET = object()
 _ANSI_ESC_RE = re.compile(r"\x1b\[")
 _active_tui_output: Optional[Any] = None
+_alt_screen_registered: bool = False
 
 
 class _PersistentAltScreenOutput:
@@ -95,11 +96,78 @@ class _PersistentAltScreenOutput:
         return getattr(self._real, name)
 
 
+def _ensure_alt_screen_registered() -> None:
+    """Lazily register ``_PersistentAltScreenOutput`` as a ``prompt_toolkit.output.Output``."""
+    global _alt_screen_registered
+    if _alt_screen_registered:
+        return
+    from prompt_toolkit.output import Output
+
+    Output.register(_PersistentAltScreenOutput)
+    _alt_screen_registered = True
+
+
 def get_tui_output(explicit_output: Any = None) -> Any:
     """Return ``explicit_output`` if provided, else the active persistent TUI output."""
     if explicit_output is not None:
         return explicit_output
     return _active_tui_output
+
+
+@contextmanager
+def suspend_tui_screen() -> Iterator[None]:
+    """Temporarily exit the persistent alternate screen buffer so legacy CLI
+    flows (raw ``print()``, ``input()``, ``os.system("cls")``, subprocesses)
+    can interact with the primary terminal buffer, then restore the alternate
+    screen on exit.
+
+    When ``_active_tui_output is None``, yields ``None`` as a no-op without
+    importing ``prompt_toolkit``. Safe to nest.
+    """
+    global _active_tui_output
+    proxy = _active_tui_output
+    if proxy is None:
+        yield None
+        return
+
+    real_out = getattr(proxy, "_real", proxy)
+    _active_tui_output = None
+    try:
+        real_out.show_cursor()
+    except Exception:
+        pass
+    try:
+        real_out.reset_attributes()
+    except Exception:
+        pass
+    try:
+        real_out.quit_alternate_screen()
+    except Exception:
+        pass
+    try:
+        real_out.flush()
+    except Exception:
+        pass
+    try:
+        yield None
+    finally:
+        try:
+            real_out.enter_alternate_screen()
+        except Exception:
+            pass
+        try:
+            real_out.erase_screen()
+        except Exception:
+            pass
+        try:
+            real_out.cursor_goto(0, 0)
+        except Exception:
+            pass
+        try:
+            real_out.flush()
+        except Exception:
+            pass
+        _active_tui_output = proxy
 
 
 @contextmanager
@@ -118,6 +186,8 @@ def tui_screen_session(output: Any = None) -> Iterator[Optional[Any]]:
     if not owns_session:
         yield _active_tui_output
         return
+
+    _ensure_alt_screen_registered()
 
     if output is not None:
         real_out = output
@@ -166,6 +236,7 @@ def render_tui_loading(title: str, message: str = "Loading...") -> None:
         return
     try:
         from prompt_toolkit.formatted_text import FormattedText
+        from prompt_toolkit.output import Output
         from prompt_toolkit.shortcuts import print_formatted_text
         from prompt_toolkit.styles import Style
 
@@ -173,11 +244,12 @@ def render_tui_loading(title: str, message: str = "Loading...") -> None:
         try:
             size = out.get_size()
             if size and size.columns:
-                width = max(20, int(size.columns))
+                width = max(1, int(size.columns))
         except Exception:
             pass
         header = _format_header_bar(title)
-        padded_header = header.ljust(width)
+        padded_header = header[:width].ljust(width)
+        target_out = out if isinstance(out, Output) else getattr(out, "_real", out)
         out.erase_screen()
         out.cursor_goto(0, 0)
         out.hide_cursor()
@@ -191,12 +263,19 @@ def render_tui_loading(title: str, message: str = "Loading...") -> None:
                 ]
             ),
             style=Style.from_dict(TUI_STYLE),
-            output=out,
+            output=target_out,
             end="",
         )
-        out.flush()
     except Exception:
-        pass
+        try:
+            out.show_cursor()
+        except Exception:
+            pass
+    finally:
+        try:
+            out.flush()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +458,7 @@ def _validate_value(
     is_numeric = digit or min_val is not None or max_val is not None
     if is_numeric:
         stripped = raw.strip()
-        allow_neg = min_val is not None and min_val < 0
+        allow_neg = min_val is None or min_val < 0
         pattern = r"-?\d+" if allow_neg else r"\d+"
         if not re.fullmatch(pattern, stripped):
             return False, None, "Please enter a valid integer."
@@ -713,37 +792,42 @@ async def tui_multi_select(
             mark = "*" if pre else " "
             print(f"  {idx}) [{mark}] {label}")
         cancel_hint = ", 0 to cancel" if allow_cancel else ""
-        raw = await prompt_text_async(
-            f"Select number(s) separated by commas (or 'all'{cancel_hint}): ",
-            allow_empty=True,
-        )
-        if raw is None:
-            return None
-        cleaned = raw.strip().lower()
-        if allow_cancel and cleaned == "0":
-            return None
-        if not cleaned:
-            pre_vals = [val for val, _lbl, pre in normalized if pre]
-            if require_one:
-                if pre_vals:
-                    return pre_vals
-                return None if allow_cancel else [normalized[0][0]]
-            return pre_vals
-        if cleaned == "none" and not require_one:
-            return []
-        if cleaned == "all":
-            return [val for val, _lbl, _pre in normalized]
-        picked: List[Any] = []
-        seen = set()
-        for token in cleaned.replace(" ", ",").split(","):
-            if not token:
+        for _attempt in range(20):
+            raw = await prompt_text_async(
+                f"Select number(s) separated by commas (or 'all'{cancel_hint}): ",
+                allow_empty=True,
+            )
+            if raw is None:
+                return None
+            cleaned = raw.strip().lower()
+            if allow_cancel and cleaned == "0":
+                return None
+            if not cleaned:
+                pre_vals = [val for val, _lbl, pre in normalized if pre]
+                if require_one:
+                    if pre_vals:
+                        return pre_vals
+                    return None if allow_cancel else [normalized[0][0]]
+                return pre_vals
+            if cleaned == "none" and not require_one:
+                return []
+            if cleaned == "all":
+                return [val for val, _lbl, _pre in normalized]
+            picked: List[Any] = []
+            seen = set()
+            for token in cleaned.replace(" ", ",").split(","):
+                if not token:
+                    continue
+                if re.fullmatch(r"\d+", token):
+                    idx = int(token)
+                    if 1 <= idx <= len(normalized) and idx not in seen:
+                        seen.add(idx)
+                        picked.append(normalized[idx - 1][0])
+            if require_one and not picked:
+                print("Select at least one option.")
                 continue
-            if token.isdigit():
-                idx = int(token)
-                if 1 <= idx <= len(normalized) and idx not in seen:
-                    seen.add(idx)
-                    picked.append(normalized[idx - 1][0])
-        return picked
+            return picked
+        return None
 
     from prompt_toolkit.application import Application
     from prompt_toolkit.key_binding import KeyBindings
@@ -1262,6 +1346,9 @@ async def tui_form(
                 )
                 opts = _normalize_choices(raw_opts)
                 if not opts:
+                    if f.required:
+                        print("Selection is required.")
+                        return None
                     empty_sel = None if f.choices_fn is not None else f.default
                     result[f.key] = empty_sel
                     live_vals[f.key] = empty_sel
@@ -2191,24 +2278,87 @@ async def tui_view(
     from prompt_toolkit.layout import HSplit, Layout, Window
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.styles import Style
+    from prompt_toolkit.utils import get_cwidth
 
     formatted = _to_formatted_text(content)
-    lines = list(split_lines(formatted)) if formatted else [[]]
-    total_lines = len(lines)
+    raw_lines = list(split_lines(formatted)) if formatted else [[]]
+    sub_chrome_rows = (
+        min(max(1, len(str(subtitle).replace("\r\n", "\n").splitlines())), 4)
+        if subtitle
+        else 0
+    )
+    chrome_rows = 1 + sub_chrome_rows + 1 + 1  # status + subtitle + divider + footer
     scroll_offset = 0
+    app_ref: List[Any] = [None]
+    wrap_cache: Dict[str, Any] = {"cols": None, "lines": raw_lines}
 
-    def _page_size(app_obj) -> int:
-        try:
-            rows = app_obj.output.get_size().rows
-        except Exception:
-            rows = 24
-        return max(5, rows - 5)
+    def _terminal_size(app_obj=None) -> Tuple[int, int]:
+        target = app_obj if app_obj is not None else app_ref[0]
+        if target is not None:
+            try:
+                sz = target.output.get_size()
+                return max(1, int(sz.rows)), max(1, int(sz.columns))
+            except Exception:
+                pass
+        return 24, 80
 
-    def _max_scroll(app_obj) -> int:
-        return max(0, total_lines - _page_size(app_obj))
+    def _wrap_line_frags(
+        line_frags: List[Tuple[str, str]], max_width: int
+    ) -> List[List[Tuple[str, str]]]:
+        if max_width <= 0:
+            return [list(line_frags)]
+        if not line_frags:
+            return [[]]
+        visual: List[List[Tuple[str, str]]] = []
+        cur_line: List[Tuple[str, str]] = []
+        cur_w = 0
+        for frag in line_frags:
+            style = frag[0]
+            text = frag[1]
+            if not text:
+                continue
+            buf: List[str] = []
+            for ch in text:
+                ch_w = max(0, get_cwidth(ch))
+                if cur_w + ch_w > max_width and (cur_line or buf):
+                    if buf:
+                        cur_line.append((style, "".join(buf)))
+                        buf = []
+                    visual.append(cur_line)
+                    cur_line = []
+                    cur_w = 0
+                buf.append(ch)
+                cur_w += ch_w
+            if buf:
+                cur_line.append((style, "".join(buf)))
+        visual.append(cur_line)
+        return visual
+
+    def _visual_lines(app_obj=None) -> List[List[Tuple[str, str]]]:
+        _rows, cols = _terminal_size(app_obj)
+        content_width = max(1, cols - 1)  # 1 col reserved for leading space
+        if wrap_cache["cols"] != content_width:
+            wrapped: List[List[Tuple[str, str]]] = []
+            for line_frags in raw_lines:
+                wrapped.extend(_wrap_line_frags(line_frags, content_width))
+            wrap_cache["cols"] = content_width
+            wrap_cache["lines"] = wrapped or [[]]
+        return wrap_cache["lines"]
+
+    def _page_size(app_obj=None) -> int:
+        rows, _cols = _terminal_size(app_obj)
+        return max(1, rows - chrome_rows)
+
+    def _max_scroll(app_obj=None) -> int:
+        return max(0, len(_visual_lines(app_obj)) - _page_size(app_obj))
 
     def _render_body():
-        visible = lines[scroll_offset:]
+        nonlocal scroll_offset
+        vlines = _visual_lines()
+        max_sc = max(0, len(vlines) - _page_size())
+        if scroll_offset > max_sc:
+            scroll_offset = max_sc
+        visible = vlines[scroll_offset:]
         out: List[Tuple[str, str]] = []
         for idx, line_frags in enumerate(visible):
             out.append(("", " "))
@@ -2220,6 +2370,7 @@ async def tui_view(
     def _render_footer():
         if footer is not None:
             return [("class:footer", f" {footer} ")]
+        total_lines = len(_visual_lines())
         cur_line = min(total_lines, scroll_offset + 1)
         return [
             (
@@ -2277,7 +2428,7 @@ async def tui_view(
 
     widgets = _build_header_widgets(title, subtitle=subtitle)
     widgets.append(
-        Window(FormattedTextControl(_render_body), wrap_lines=True, always_hide_cursor=True)
+        Window(FormattedTextControl(_render_body), wrap_lines=False, always_hide_cursor=True)
     )
     widgets.append(
         Window(FormattedTextControl(_render_footer), height=1, style="class:footer")
@@ -2291,6 +2442,7 @@ async def tui_view(
         input=input,
         output=get_tui_output(output),
     )
+    app_ref[0] = app
     await app.run_async()
 
 
@@ -2435,6 +2587,7 @@ __all__ = [
     "tui_message",
     "tui_enter",
     "tui_screen_session",
+    "suspend_tui_screen",
     "get_tui_output",
     "render_tui_loading",
 ]

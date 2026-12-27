@@ -10,10 +10,15 @@ import traceback
 from ikabot.config import actionRequest
 from ikabot.executor.context import get_current_task_id
 from ikabot.function.vacationMode import activateVacationMode
-from ikabot.helpers.botComm import checkTelegramData, getUserResponse, sendToBot
+from ikabot.helpers.botComm import (
+    checkTelegramData,
+    discordDataIsValidAsync,
+    getUserResponse,
+    sendToBot,
+)
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.signals import setInfoSignal
-from ikabot.helpers.taskConfig import asInt, requireNotifications
+from ikabot.helpers.taskConfig import asInt, requireNotificationsAsync
 from ikabot.helpers.tui import tui_input, tui_message
 from ikabot.helpers.varios import daysHoursMinutes
 
@@ -83,7 +88,7 @@ async def prepare_alertAttacks(session, minutes=20):
     -------
     config : dict
     """
-    requireNotifications(session)
+    await requireNotificationsAsync(session)
     return {"minutes": asInt(minutes, "minutes", minimum=3)}
 
 
@@ -186,7 +191,7 @@ async def alertAttacks(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : list
     """
-    if await checkTelegramData(session) is False:
+    if not await discordDataIsValidAsync(session) and await checkTelegramData(session) is False:
         return None
 
     default = 20

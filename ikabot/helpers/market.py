@@ -29,6 +29,8 @@ async def getCommercialCities(session):
                 city["pos"] = pos
                 html = await getMarketHtml(session, city)
                 positions = re.findall(r"<option.*?>(\d+)</option>", html)
+                if not positions:
+                    continue
                 city["rango"] = int(positions[-1])
                 commercial_cities.append(city)
                 break

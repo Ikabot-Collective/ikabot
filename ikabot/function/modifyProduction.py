@@ -508,6 +508,15 @@ async def modifyAcademyWorkers(session, event, stdin_fd, predetermined_input):
                 level="info",
                 wait_enter=False,
             )
+    else:
+        kept, _skipped = await _filter_cities_with_building(session, ids, "academy")
+        if not kept:
+            await tui_message(
+                "Modify Academy Workers",
+                "None of your cities has an academy.",
+                level="warning",
+            )
+            return None
     # the task sets the scientists while the menu waits and shows each city
     return {
         "session": session,
@@ -669,6 +678,15 @@ async def modifyTempleWorkers(session, event, stdin_fd, predetermined_input):
                 level="info",
                 wait_enter=False,
             )
+    else:
+        kept, _skipped = await _filter_cities_with_building(session, ids, "temple")
+        if not kept:
+            await tui_message(
+                "Modify Temple Workers",
+                "None of your cities has a temple.",
+                level="warning",
+            )
+            return None
     # the task sets the priests while the menu waits and shows each city
     return {
         "session": session,

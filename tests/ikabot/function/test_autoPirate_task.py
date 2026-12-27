@@ -17,7 +17,7 @@ PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 @patch("ikabot.function.autoPirate.getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY)
 class TestPrepareAutoPirate(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        patcher = patch("ikabot.function.autoPirate.updateProcessList", return_value=[])
+        patcher = patch("ikabot.function.autoPirate.updateProcessListAsync", new_callable=AsyncMock, return_value=[])
         self.mock_processes = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -329,7 +329,7 @@ class TestAutoPirateConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
 
         with (
-            patch.object(autoPirate_mod, "updateProcessList", return_value=[]),
+            patch.object(autoPirate_mod, "updateProcessListAsync", new_callable=AsyncMock, return_value=[]),
             patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
         ):
             prepared = await prepare_autoPirate(
@@ -370,7 +370,7 @@ class TestAutoPirateConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(cfg_all["pirateCount"], 0)
         self.assertEqual(cfg_all["maxRandomWaitingTime"], 0)
         with (
-            patch.object(autoPirate_mod, "updateProcessList", return_value=[]),
+            patch.object(autoPirate_mod, "updateProcessListAsync", new_callable=AsyncMock, return_value=[]),
             patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
         ):
             prepared_all = await prepare_autoPirate(
@@ -424,7 +424,7 @@ class TestAutoPirateConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg["maxRandomWaitingTime"], 5)
 
         with (
-            patch.object(autoPirate_mod, "updateProcessList", return_value=[]),
+            patch.object(autoPirate_mod, "updateProcessListAsync", new_callable=AsyncMock, return_value=[]),
             patch.object(autoPirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=FORTRESS_CITY),
         ):
             prepared = await prepare_autoPirate(

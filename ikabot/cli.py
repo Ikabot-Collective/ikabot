@@ -779,8 +779,23 @@ def _handle_executor(args: argparse.Namespace, data_dir: Optional[str], use_json
             data_dir=data_dir, force=bool(args.force), timeout=float(args.timeout)
         )
         if not stopped:
+            if read_executor_info(data_dir=data_dir) is None:
+                msg = f"Executor is not running (removed stale executor.json for PID {pid})."
+                if use_json:
+                    _print_json(
+                        {
+                            "status": "ok",
+                            "stopped": False,
+                            "running": False,
+                            "message": msg,
+                        }
+                    )
+                else:
+                    print(msg, flush=True)
+                return 0
+            retry_hint = "" if args.force else " Retry with --force."
             raise RuntimeError(
-                f"Executor (PID {pid}) did not stop within {args.timeout}s. Retry with --force."
+                f"Executor (PID {pid}) did not stop within {args.timeout}s.{retry_hint}"
             )
         if use_json:
             _print_json(

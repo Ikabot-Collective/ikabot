@@ -149,10 +149,13 @@ def is_port_in_use(port: int) -> bool:
         return True
 
 
-def _validate_port_value(val):
+def _validate_port_value(val, default_port=None):
     if val is None or val == "" or val == 0:
-        return None
-    port_int = int(val)
+        if default_port is None:
+            return None
+        port_int = int(default_port)
+    else:
+        port_int = int(val)
     if is_port_in_use(port_int):
         return f"Port {port_int} is already in use, try another port."
     return None
@@ -608,7 +611,7 @@ async def webServer(session, event, stdin_fd, predetermined_input, port=None):
             min_val=0,
             max_val=65535,
             allow_empty=True,
-            validator=_validate_port_value,
+            validator=lambda val: _validate_port_value(val, default_port),
             help_text=f"1 - 65535, or blank / 0 to use {default_port} ({port_source})",
         ),
         Field(
@@ -689,9 +692,10 @@ def addSandbox(session, resp, req, task_manager=None):
         # build proxy string html
         proxy_data = session.getSessionData().get("proxy")
         if proxy_data and "conf" in proxy_data and proxy_data["set"] is True:
+            proxy_url = proxy_data["conf"].get("https") or proxy_data["conf"].get("http") or ""
             html = html.replace(
                 "PROXY_DATA",
-                f"""<div style="margin-left:2%;"><b>Proxy:</b> {proxy_data['conf']['https']}</div>""",
+                f"""<div style="margin-left:2%;"><b>Proxy:</b> {proxy_url}</div>""",
             )
         else:
             html = html.replace(

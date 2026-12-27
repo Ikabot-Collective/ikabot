@@ -556,8 +556,10 @@ async def activateMiracle(session, event, stdin_fd, predetermined_input):
         tag = f"[{letter.upper()}] " if letter else ""
         if isl["available"]:
             status = "Ready"
-        else:
+        elif isl.get("available_in") is not None:
             status = f"cooldown: {daysHoursMinutes(isl['available_in'])}"
+        else:
+            status = "Unavailable"
         label = f"{tag}{isl['wonderName']} (level {isl['wonderActivationLevel']}) — {status}"
         island_choices.append((w_key, label))
 
@@ -568,10 +570,12 @@ async def activateMiracle(session, event, stdin_fd, predetermined_input):
         city_name = isl.get("ciudad", {}).get("name", "Unknown")
         if isl["available"]:
             status_line = "Status: READY to activate immediately"
-        else:
+        elif isl.get("available_in") is not None:
             status_line = (
                 f"Status: On cooldown — available in {daysHoursMinutes(isl['available_in'])}"
             )
+        else:
+            status_line = "Status: Unavailable (cooldown unknown)"
         return (
             f"Wonder: {isl['wonderName']} (Level {isl['wonderActivationLevel']})\n"
             f"Temple City: {city_name}\n"
@@ -667,10 +671,15 @@ async def activateMiracle(session, event, stdin_fd, predetermined_input):
     # Not activating immediately (either on cooldown or activate_now=False)
     if island["available"]:
         msg = f"Scheduled {total_iterations} activation(s) for {island['wonderName']}."
-    else:
+    elif island.get("available_in") is not None:
         msg = (
             f"Scheduled {total_iterations} activation(s) for {island['wonderName']} "
             f"(first available in {daysHoursMinutes(island['available_in'])})."
+        )
+    else:
+        msg = (
+            f"Scheduled {total_iterations} activation(s) for {island['wonderName']} "
+            "(availability unknown)."
         )
     await tui_message("Activate Miracle", msg, level="success")
     # the task looks for the island again: the saved config only holds the wonder type

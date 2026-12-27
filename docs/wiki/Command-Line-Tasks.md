@@ -18,10 +18,10 @@ Client commands auto-start the Executor on demand, or you can manage its lifecyc
 
 | Command | Description |
 |---|---|
-| `ikabot executor start` | Start the detached background Executor if it is not already running. |
-| `ikabot executor status [--json]` | Show Executor PID, listening port, uptime, attached sessions, and running task count. Never auto-starts. |
-| `ikabot executor stop [--force]` | Gracefully cancel all running tasks, close all sessions, and shut down the Executor (`--force` terminates if shutdown times out). Never auto-starts. |
-| `ikabot executor run --foreground` | Run the Executor in the foreground (ideal for Docker, `systemd`, or `supervisor`). |
+| `ikabot executor start [--data-dir DIR]` | Start the detached background Executor if it is not already running. |
+| `ikabot executor status [--data-dir DIR] [--json]` | Show Executor PID, listening port, uptime, attached sessions, and running task count. Never auto-starts. |
+| `ikabot executor stop [--force] [--timeout SECONDS] [--data-dir DIR] [--json]` | Gracefully cancel all running tasks, close all sessions, and shut down the Executor (`--force` terminates if shutdown times out; `--timeout` sets wait duration). Never auto-starts. |
+| `ikabot executor run --foreground [--host HOST] [--port PORT] [--data-dir DIR]` | Run the Executor in the foreground (ideal for Docker, `systemd`, or `supervisor`). |
 
 ---
 
@@ -31,10 +31,10 @@ One Executor hosts any number of Ikariam accounts concurrently — across differ
 
 | Command | Description |
 |---|---|
-| `ikabot accounts list [--json]` | List currently attached Executor sessions and saved accounts on disk. (`ikabot sessions list` is an alias.) |
-| `ikabot accounts add --token=<gf-token> [--email=...] [--world=...] [--player=...] [--attach-all] [--json]` | Validate and persist a `gf-token-production` lobby token, list its game accounts, and optionally attach one matching account or `--attach-all` worlds at once. |
-| `ikabot accounts attach [--email=...] [--world=...] [--server=...] [--player=...] [--json]` | Attach a saved account into the running Executor without starting a task yet. |
-| `ikabot accounts detach --world=... --player=... [--email=...] [--server=...] [--stop-tasks] [--json]` | Detach an account from the Executor (optionally stopping only that account's tasks; all other accounts keep running untouched). |
+| `ikabot accounts list [--data-dir DIR] [--json]` | List currently attached Executor sessions and saved accounts on disk. (`ikabot sessions list` is an alias.) |
+| `ikabot accounts add --token=<gf-token> [--email=...] [--world=...] [--server=...] [--player=...] [--attach-all] [--data-dir DIR] [--json]` | Validate and persist a `gf-token-production` lobby token, list its game accounts, and optionally attach one matching account or `--attach-all` worlds at once. |
+| `ikabot accounts attach [--email=...] [--world=...] [--server=...] [--player=...] [--account-id=...] [--data-dir DIR] [--json]` | Attach a saved account into the running Executor without starting a task yet. |
+| `ikabot accounts detach --world=... --player=... [--email=...] [--server=...] [--stop-tasks] [--data-dir DIR] [--json]` | Detach an account from the Executor (optionally stopping only that account's tasks; all other accounts keep running untouched). |
 
 ### Example: Add a lobby token and attach all worlds
 
@@ -68,6 +68,8 @@ ikabot accounts list
 | `--world=WORLD` | The world, e.g. `s301-en`, `s301`, or the world name. |
 | `--player=NAME` | The in-game player name. Needed when a lobby has several accounts on the same world. |
 | `--server=LANG` | The server language (e.g. `en`, `de`), when `--world` is ambiguous. |
+| `--data-dir=DIR` | Custom directory for `executor.json` and Executor state (defaults to `~/.ikabot`). |
+| `--json` | Emit machine-readable JSON output where supported. |
 | `--help` | Shows available subcommands and options. |
 
 The CLI reuses an already-attached Executor session or attaches from saved credentials on disk — it never prompts for a password. If more than one account matches, the command returns an error listing the matching accounts.
@@ -125,7 +127,7 @@ ikabot --world=s301-en --player=PlayerOne --cities
 ```
 
 ```json
-{"status": "ok", "email": "player@example.com", "world": "s301-en", "username": "PlayerOne", "cities": [
+{"status": "ok", "email": "player@example.com", "world": "s301-en", "username": "PlayerOne", "account_key": ["player@example.com", "PlayerOne", "301", "en"], "cities": [
   {"id": "1111", "name": "Alpha", "coords": "50:60", "tradegood": "wine"},
   {"id": "2222", "name": "Beta", "coords": "51:62", "tradegood": "sulfur"}
 ]}
@@ -189,4 +191,4 @@ docker exec ikabot ikabot tasks logs --follow
 
 ## Pre-defined input
 
-Legacy positional [pre-defined input](Getting-Started#pre-defined-input) (e.g., `ikabot email@example.com 1 7 1 20 0`) remains supported: subcommand and flag dispatch only activate when `argv[1]` is a known CLI flag (`--task`, `--batch`, `--cities`, `--email`, `--world`, `--server`, `--player`, `-h`/`--help`) or subcommand (`executor`, `accounts`, `sessions`, `tasks`).
+Legacy positional [pre-defined input](Getting-Started#pre-defined-input) (e.g., `ikabot email@example.com 1 7 1 20 0`) remains supported: CLI dispatch activates when `argv[1:]` starts with a subcommand (`executor`, `accounts`, `sessions`, `tasks`, optionally preceded by `--data-dir` / `--json`) or contains a known CLI flag (`--task`, `--config`, `--batch`, `--cities`, `--email`, `--world`, `--server`, `--player`, `--data-dir`, `--json`, `-h`/`--help`) at any position in `argv[1:]`.

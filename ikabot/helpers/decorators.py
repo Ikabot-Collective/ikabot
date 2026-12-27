@@ -255,13 +255,13 @@ def configurator(_func=None, *, blocking=False):
     def decorator(func):
         if inspect.iscoroutinefunction(func):
             @functools.wraps(func)
-            async def wrapper(session, event=None, stdin_fd=None, predetermined_input=None):
+            async def wrapper(session, event=None, stdin_fd=None, predetermined_input=None, *args, **kwargs):
                 if predetermined_input is None:
                     predetermined_input = []
                 if event is None:
                     config.predetermined_input = predetermined_input
                     try:
-                        return await func(session, _NullEvent(), stdin_fd, predetermined_input)
+                        return await func(session, _NullEvent(), stdin_fd, predetermined_input, *args, **kwargs)
                     except KeyboardInterrupt:
                         return None
 
@@ -273,7 +273,7 @@ def configurator(_func=None, *, blocking=False):
                 config.predetermined_input = predetermined_input
 
                 try:
-                    result = await func(session, event, stdin_fd, predetermined_input)
+                    result = await func(session, event, stdin_fd, predetermined_input, *args, **kwargs)
                 except KeyboardInterrupt:
                     event.set()
                     return
@@ -307,14 +307,14 @@ def configurator(_func=None, *, blocking=False):
                         await res
         else:
             @functools.wraps(func)
-            def wrapper(session, event=None, stdin_fd=None, predetermined_input=None):
+            def wrapper(session, event=None, stdin_fd=None, predetermined_input=None, *args, **kwargs):
                 if predetermined_input is None:
                     predetermined_input = []
                 if event is None:
                     # Direct TUI / Executor invocation: return config dict (or None) directly.
                     config.predetermined_input = predetermined_input
                     try:
-                        return func(session, _NullEvent(), stdin_fd, predetermined_input)
+                        return func(session, _NullEvent(), stdin_fd, predetermined_input, *args, **kwargs)
                     except KeyboardInterrupt:
                         return None
 
@@ -332,7 +332,7 @@ def configurator(_func=None, *, blocking=False):
                 config.predetermined_input = predetermined_input
 
                 try:
-                    result = func(session, event, stdin_fd, predetermined_input)
+                    result = func(session, event, stdin_fd, predetermined_input, *args, **kwargs)
                 except KeyboardInterrupt:
                     event.set()
                     return

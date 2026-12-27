@@ -130,8 +130,8 @@ async def decaptchaConf(session, event, stdin_fd, predetermined_input):
                     indent=2,
                     visible_when=lambda v: v["resolver"] == "custom",
                     validator=lambda v: None
-                    if "http" in str(v)
-                    else "Invalid endpoint (must include http/https).",
+                    if str(v).strip().lower().startswith(("http://", "https://"))
+                    else "Invalid endpoint (must start with http:// or https://).",
                     help_text="Captcha image is sent via POST under `upload_file`",
                 ),
                 Field(
@@ -209,13 +209,16 @@ async def decaptchaConf(session, event, stdin_fd, predetermined_input):
                 endpoint = str(form_data.get("custom_url") or "").strip()
                 send_plaintext = bool(form_data.get("send_plaintext", False))
                 do_test = bool(form_data.get("test_custom", False))
-                session_data["decaptcha"]["name"] = "custom"
-                session_data["decaptcha"]["endpoint"] = endpoint
-                session_data["decaptcha"]["relevant_data"] = {
-                    "send_plaintext": send_plaintext,
+                custom_cfg = {
+                    "name": "custom",
+                    "endpoint": endpoint,
+                    "relevant_data": {
+                        "send_plaintext": send_plaintext,
+                    },
                 }
 
                 if not do_test:
+                    session_data["decaptcha"] = custom_cfg
                     await _set_session_data_async(session, session_data)
                     await tui_message(
                         "Captcha Resolver Updated",
@@ -235,6 +238,7 @@ async def decaptchaConf(session, event, stdin_fd, predetermined_input):
                         passed = True
                         break
                 if passed:
+                    session_data["decaptcha"] = custom_cfg
                     await _set_session_data_async(session, session_data)
                     await tui_message(
                         "Custom Endpoint Verified",
@@ -314,7 +318,11 @@ async def decaptchaConf(session, event, stdin_fd, predetermined_input):
                     )
                     event.set()
                     return None
-                session_data["decaptcha"]["name"] = "telegram"
+                session_data["decaptcha"] = {
+                    "name": "telegram",
+                    "endpoint": "",
+                    "relevant_data": {},
+                }
                 do_test = bool(form_data.get("test_telegram", False))
                 if not do_test:
                     await _set_session_data_async(session, session_data)

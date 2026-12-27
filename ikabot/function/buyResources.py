@@ -693,7 +693,14 @@ async def buyResources(session, event, stdin_fd, predetermined_input):
 
         available = max(0, city["freeSpaceForResources"][resource])
         total_all_amount = sum(o["amountAvailable"] for o in offers)
-        if min(total_all_amount, available) <= 0:
+        if total_all_amount <= 0:
+            await tui_message(
+                "Buy Resources",
+                "There are no offers available.",
+                level="warning",
+            )
+            return None
+        if available <= 0:
             await tui_message(
                 "Buy Resources",
                 "{} has no free warehouse space for {}.".format(
@@ -704,6 +711,13 @@ async def buyResources(session, event, stdin_fd, predetermined_input):
             return None
 
         gold, __ = await getGold(session, city)
+        if gold <= 0:
+            await tui_message(
+                "Buy Resources",
+                "You have no gold to buy {}.".format(materials_names[resource]),
+                level="warning",
+            )
+            return None
         players = list(dict.fromkeys(o["jugadorAComprar"] for o in offers))
         seller_cities = list(dict.fromkeys(o["ciudadDestino"] for o in offers))
 
@@ -805,7 +819,7 @@ async def buyResources(session, event, stdin_fd, predetermined_input):
                         label="Amount to buy",
                         kind="int",
                         default=stage2_defaults["amount"],
-                        min_val=0,
+                        min_val=1,
                         max_val=min(total_all_amount, available),
                         required=True,
                         help_text="Max warehouse space: {}".format(
@@ -824,6 +838,11 @@ async def buyResources(session, event, stdin_fd, predetermined_input):
             filtered_offers, seller_player, seller_city = _filter_offers(stage2)
             amount_to_buy = int(stage2["amount"])
             if amount_to_buy <= 0:
+                await tui_message(
+                    "Buy Resources",
+                    "Purchase cancelled (amount must be at least 1).",
+                    level="warning",
+                )
                 return None
 
             max_buyable = min(
@@ -845,9 +864,28 @@ async def buyResources(session, event, stdin_fd, predetermined_input):
                     level="warning",
                 )
                 continue
+
+            total_cost = calculateCost(filtered_offers, amount_to_buy)
+            if total_cost > gold:
+                stage2_defaults["filter_mode"] = stage2["filter_mode"]
+                if stage2.get("seller_player") is not None:
+                    stage2_defaults["seller_player"] = stage2["seller_player"]
+                if stage2.get("seller_city") is not None:
+                    stage2_defaults["seller_city"] = stage2["seller_city"]
+                stage2_defaults["amount"] = amount_to_buy
+                await tui_message(
+                    "Buy Resources",
+                    "Buying {} {} costs {} gold, but you only have {} gold. Lower the amount or change the filter.".format(
+                        addThousandSeparator(amount_to_buy),
+                        materials_names[resource],
+                        addThousandSeparator(total_cost),
+                        addThousandSeparator(gold),
+                    ),
+                    level="warning",
+                )
+                continue
             break
 
-        total_cost = calculateCost(filtered_offers, amount_to_buy)
         cap = price_cap(filtered_offers, amount_to_buy)
 
         confirm_lines = [

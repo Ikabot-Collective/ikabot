@@ -542,6 +542,18 @@ def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
 
     # testTelegramBot & testDiscordBot & update
     with (
+        patch.object(tt_mod, "checkTelegramData", new_callable=AsyncMock, return_value=False),
+        patch.object(tt_mod, "tui_input", new_callable=AsyncMock) as mock_tg_in,
+        patch.object(tt_mod, "sendToBot", new_callable=AsyncMock) as mock_tg_send,
+        patch.object(tt_mod, "tui_message", new_callable=AsyncMock) as mock_tg_msg,
+    ):
+        assert asyncio.run(tt_mod.testTelegramBot(sess, None, None, [])) is None
+        mock_tg_in.assert_not_awaited()
+        mock_tg_send.assert_not_awaited()
+        mock_tg_msg.assert_not_awaited()
+
+    with (
+        patch.object(tt_mod, "checkTelegramData", new_callable=AsyncMock, return_value=True),
         patch.object(tt_mod, "tui_input", new_callable=AsyncMock, return_value=None),
         patch.object(tt_mod, "sendToBot", new_callable=AsyncMock) as mock_tg_send,
     ):
@@ -549,6 +561,7 @@ def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
         mock_tg_send.assert_not_awaited()
 
     with (
+        patch.object(tt_mod, "checkTelegramData", new_callable=AsyncMock, return_value=True),
         patch.object(tt_mod, "tui_input", new_callable=AsyncMock, return_value="ping"),
         patch.object(tt_mod, "sendToBot", new_callable=AsyncMock) as mock_tg_send,
         patch.object(tt_mod, "tui_message", new_callable=AsyncMock),

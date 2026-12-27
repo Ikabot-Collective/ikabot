@@ -162,7 +162,12 @@ class TestRelaunchFromExportedConfig(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         for mod in ["alertAttacks", "alertLowWine", "searchForIslandSpaces"]:
-            stack.enter_context(patch(f"ikabot.function.{mod}.requireNotifications"))
+            stack.enter_context(
+                patch(
+                    f"ikabot.function.{mod}.requireNotificationsAsync",
+                    new_callable=AsyncMock,
+                )
+            )
         stack.enter_context(patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN))
         # During Wave 3 (before Wave 4 migrates ikabot/function/*.py to async def),
         # bridge sync prepare modules' direct requireOwnCity binding to the real async requireOwnCity,
@@ -194,7 +199,7 @@ class TestRelaunchFromExportedConfig(unittest.TestCase):
         stack.enter_context(_patch_helper("ikabot.function.donationBot.getIdsOfCities", return_value=OWN))
         stack.enter_context(_patch_helper("ikabot.function.activateShrine.findShrine", return_value=("111", 3)))
         stack.enter_context(_patch_helper("ikabot.function.autoPirate.getPiracyCities", return_value=FORTRESS))
-        stack.enter_context(_patch_helper("ikabot.function.autoPirate.updateProcessList", return_value=[]))
+        stack.enter_context(_patch_helper("ikabot.function.autoPirate.updateProcessListAsync", return_value=[]))
         stack.enter_context(_patch_helper("ikabot.function.searchForIslandSpaces.islandIdFromCoords", return_value=50))
         stack.enter_context(_patch_helper("ikabot.function.webServer.is_port_in_use", return_value=False))
         # the CI runs without flask, which only the web server needs to start

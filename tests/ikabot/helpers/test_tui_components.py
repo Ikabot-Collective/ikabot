@@ -83,7 +83,6 @@ def test_lazy_imports_never_load_prompt_toolkit_on_non_tty():
     )
     assert proc.returncode == 0, (proc.stdout or "") + "\n" + (proc.stderr or "")
 
-
 def test_tui_active_and_field_validation_and_header_chrome(monkeypatch):
     from prompt_toolkit.styles import Style
 
@@ -2048,3 +2047,328 @@ def test_dynamic_form_and_format_city_choices_never_import_prompt_toolkit_on_non
         timeout=15,
     )
     assert proc.returncode == 0, (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for QA #105 / #107 #4 / #108 #3
+# ---------------------------------------------------------------------------
+
+
+def _make_vt100(rows: int = 24, cols: int = 80):
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    buf = io.StringIO()
+    vt = Vt100_Output(buf, get_size=lambda: Size(rows=rows, columns=cols))
+    return vt, buf
+
+
+def test_render_tui_loading_registers_output_truncates_header_and_flushes():
+    from prompt_toolkit.output import Output
+    from ikabot.helpers.tui import get_tui_output, render_tui_loading, tui_screen_session
+    from ikabot.helpers.tui import components as comp
+
+    for rows, cols in ((24, 80), (15, 60)):
+        vt, buf = _make_vt100(rows, cols)
+        long_title = "Very Long Screen Title " * 5
+        with tui_screen_session(output=vt) as proxy:
+            assert isinstance(proxy, Output)
+            assert get_tui_output() is proxy
+            buf.truncate(0)
+            buf.seek(0)
+            render_tui_loading(long_title, "Fetching data...")
+            out = buf.getvalue()
+            assert "Fetching data..." in out
+            assert "Ikabot" in out
+            # Header bar must be truncated to terminal width so narrow screens don't wrap
+            plain_lines = comp._ANSI_ESC_RE.sub("", out)
+            assert "-" * cols in out
+            assert long_title[:cols] not in plain_lines  # truncated with " Ikabot | " prefix
+
+    # If rendering raises, show_cursor and flush still run
+    vt2, buf2 = _make_vt100(24, 80)
+    with tui_screen_session(output=vt2) as proxy:
+        with patch("prompt_toolkit.shortcuts.print_formatted_text", side_effect=RuntimeError("boom")):
+            with patch.object(vt2, "show_cursor", wraps=vt2.show_cursor) as mock_show:
+                with patch.object(vt2, "flush", wraps=vt2.flush) as mock_flush:
+                    render_tui_loading("Title", "Msg")
+                    assert mock_show.call_count >= 1
+                    assert mock_flush.call_count >= 1
+
+
+def test_suspend_tui_screen_contract_and_nesting():
+    from ikabot.helpers.tui import get_tui_output, suspend_tui_screen, tui_screen_session
+
+    # 1) No active session -> no-op without importing prompt_toolkit
+    script = (
+        "import sys\n"
+        "from ikabot.helpers.tui import suspend_tui_screen\n"
+        "with suspend_tui_screen():\n"
+        "    pass\n"
+        "assert 'prompt_toolkit' not in sys.modules\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+
+    # 2) Active session -> leaves alt screen, restores on exit, and supports nesting
+    events = []
+
+    class _SpyVT:
+        def enter_alternate_screen(self):
+            events.append("enter_alt")
+
+        def quit_alternate_screen(self):
+            events.append("quit_alt")
+
+        def erase_screen(self):
+            events.append("erase")
+
+        def cursor_goto(self, r, c):
+            events.append(("goto", r, c))
+
+        def show_cursor(self):
+            events.append("show_cursor")
+
+        def reset_attributes(self):
+            events.append("reset_attrs")
+
+        def flush(self):
+            events.append("flush")
+
+    spy = _SpyVT()
+    with tui_screen_session(output=spy) as proxy:
+        events.clear()
+        with suspend_tui_screen():
+            assert get_tui_output() is None
+            assert events == ["show_cursor", "reset_attrs", "quit_alt", "flush"]
+            events.clear()
+            # Nested suspend is a no-op
+            with suspend_tui_screen():
+                assert get_tui_output() is None
+                assert events == []
+            assert get_tui_output() is None
+            assert events == []
+        assert get_tui_output() is proxy
+        assert events == ["enter_alt", "erase", ("goto", 0, 0), "flush"]
+
+
+def test_raw_prompt_passes_active_tui_output(monkeypatch):
+    from ikabot.helpers.tui import prompts, tui_screen_session
+
+    monkeypatch.setattr(prompts, "is_interactive_tty", lambda: True)
+    vt, _buf = _make_vt100(24, 80)
+    captured = {}
+
+    class _FakePromptSession:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        async def prompt_async(self, msg, default="", is_password=False):
+            return "ok"
+
+    with patch("prompt_toolkit.PromptSession", _FakePromptSession):
+        with tui_screen_session(output=vt) as proxy:
+            res = asyncio.run(prompts._raw_prompt("Enter: "))
+            assert res == "ok"
+            assert captured.get("output") is proxy
+
+
+@pytest.mark.parametrize("rows,cols", [(24, 80), (15, 60)])
+def test_tui_view_reaches_bottom_with_wrapped_lines_and_multiline_subtitle(rows, cols):
+    from prompt_toolkit.input.defaults import create_pipe_input
+
+    async def _run():
+        # Case A: 6 long wrapped lines (~290 chars each) with END6 marker
+        long_lines = "\n".join(
+            f"LINE{i}_" + ("x" * 280) + f"_END{i}" for i in range(1, 7)
+        )
+        vt, buf = _make_vt100(rows, cols)
+        with create_pipe_input() as pi:
+            pi.send_text("Gq")
+            await asyncio.wait_for(
+                tui_view("Wrapped", long_lines, input=pi, output=vt),
+                timeout=3.0,
+            )
+        assert "END6" in buf.getvalue()
+
+        # Case B: 30 short lines + 4-line subtitle
+        short_lines = "\n".join(f"Row {i:02d}" for i in range(1, 31))
+        sub = "Sub 1\nSub 2\nSub 3\nSub 4"
+        vt2, buf2 = _make_vt100(rows, cols)
+        with create_pipe_input() as pi:
+            pi.send_text("Gq")
+            await asyncio.wait_for(
+                tui_view("Subtitle Clip", short_lines, subtitle=sub, input=pi, output=vt2),
+                timeout=3.0,
+            )
+        rendered = buf2.getvalue()
+        assert "Row 29" in rendered
+        assert "Row 30" in rendered
+
+    asyncio.run(_run())
+
+
+def test_negative_integer_and_unicode_digit_validation(monkeypatch):
+    from ikabot.helpers.tui.components import _validate_value
+    from ikabot.helpers.tui.prompts import read_async
+
+    # _validate_value allows negatives when min_val is None or < 0
+    assert _validate_value("-5", digit=True) == (True, -5, "")
+    assert _validate_value("-5", max_val=-1) == (True, -5, "")
+    assert _validate_value("-5", min_val=-10, max_val=0) == (True, -5, "")
+    assert _validate_value("-5", min_val=0)[0] is False
+    assert _validate_value("²", digit=True)[0] is False
+
+    _set_non_tty(monkeypatch)
+    # read_async accepts negatives when min is None or < 0, rejects "²"
+    seq = iter(["²", "-2"])
+    monkeypatch.setattr("builtins.input", lambda _msg="": next(seq))
+    assert asyncio.run(read_async(min=-5, max=5)) == -2
+
+    seq2 = iter(["-3", "4"])
+    monkeypatch.setattr("builtins.input", lambda _msg="": next(seq2))
+    assert asyncio.run(read_async(min=0, max=5)) == 4
+
+    # pedirInfo.read accepts negatives when min is None or < 0, rejects "²", returns on EOF immediately
+    seq3 = iter(["²", "-2"])
+    monkeypatch.setattr("builtins.input", lambda _msg="": next(seq3))
+    assert pedirInfo.read(min=-5, max=5) == -2
+
+    calls = {"n": 0}
+
+    def _eof(_msg=""):
+        calls["n"] += 1
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", _eof)
+    assert pedirInfo.read(min=1, max=5) is None
+    assert calls["n"] == 1
+    assert pedirInfo.read(default="def") == "def"
+    assert pedirInfo.read(empty=True) == ""
+
+
+def test_pedirinfo_non_tty_choose_city_foreign_and_ignore_guards(monkeypatch):
+    pedirInfo.clear_city_cache()
+    _set_non_tty(monkeypatch)
+
+    async def _run():
+        # 1) 0 cities -> allow_none returns None, else KeyboardInterrupt
+        sess_empty = MagicMock(mail="a@b.c", username="A", mundo="1", servidor="en", padre=True)
+        with patch.object(pedirInfo, "getIdsOfCities", new_callable=AsyncMock, return_value=([], {})):
+            assert await pedirInfo.chooseCity(sess_empty, allow_none=True) is None
+            with pytest.raises(KeyboardInterrupt):
+                await pedirInfo.chooseCity(sess_empty, allow_none=False)
+
+        # 2) string predetermined_input ["1"] works cleanly
+        city_html_list = _make_city_html(
+            '{\\"city_101\\":{\\"id\\":\\"101\\",\\"name\\":\\"Athens\\",\\"coords\\":\\"[10:10]\\",\\"tradegood\\":\\"1\\",\\"relationship\\":\\"ownCity\\"}'
+        )
+        city_page = '{"id":"101","name":"Athens"}'
+        sess = MagicMock(mail="a2@b.c", username="A2", mundo="1", servidor="en", padre=True)
+        sess.get = AsyncMock(side_effect=[city_html_list, city_page])
+        monkeypatch.setattr(config, "predetermined_input", ["1"])
+        with patch.object(pedirInfo, "getCity", return_value={"id": "101", "name": "Athens"}):
+            chosen = await pedirInfo.chooseCity(sess, allow_none=True)
+        assert chosen["id"] == "101"
+
+        # 3) EOF during chooseCity returns None when allow_none=True
+        monkeypatch.setattr(config, "predetermined_input", [])
+        monkeypatch.setattr("builtins.input", lambda _m="": (_ for _ in ()).throw(EOFError()))
+        assert await pedirInfo.chooseCity(sess, allow_none=True) is None
+
+        # 4) ignoreCities handles string tradegood "1".."4" and EOF
+        monkeypatch.setattr(config, "predetermined_input", ["1", "0"])
+        rem_ids, rem_cities = await pedirInfo.ignoreCities(sess, allow_none=True)
+        assert rem_ids == []
+        assert rem_cities == {}
+
+        # EOF with allow_none=True returns None
+        monkeypatch.setattr(config, "predetermined_input", [])
+        pedirInfo.clear_city_cache()
+        sess2 = MagicMock(mail="a3@b.c", username="A3", mundo="1", servidor="en", padre=True)
+        sess2.get = AsyncMock(return_value=city_html_list)
+        assert await pedirInfo.ignoreCities(sess2, allow_none=True) is None
+
+        # 5) chooseForeignCity handles EOF / string index safely
+        island_map = "jsonData = '{\"data\":{\"10\":{\"10\":[\"50\"]}}}';"
+        island_data = {
+            "id": "50",
+            "cities": [{"type": "city", "state": "", "Name": "Bob", "name": "Troy"}],
+        }
+        sess_f = MagicMock(mail="f@b.c", username="Alice", mundo="1", servidor="en", padre=True)
+        sess_f.get = AsyncMock(return_value=island_map)
+        monkeypatch.setattr(config, "predetermined_input", ["10", "10", "1"])
+        with patch.object(pedirInfo, "getIsland", return_value=island_data):
+            fc = await pedirInfo.chooseForeignCity(sess_f, allow_none=True)
+        assert fc["cityName"] == "Troy"
+
+    try:
+        asyncio.run(_run())
+    finally:
+        pedirInfo.clear_city_cache()
+
+
+def test_botcomm_check_telegram_preserves_predetermined_input(monkeypatch):
+    _set_non_tty(monkeypatch, pred=["y", "123456:FAKE_TOKEN"])
+    sess = MagicMock(padre=True)
+    captured = {}
+
+    async def _fake_update_tg(session, event=None, stdin_fd=None, predetermined_input=None):
+        if predetermined_input is not None:
+            config.predetermined_input = predetermined_input
+        captured["remaining"] = list(config.predetermined_input)
+        return True
+
+    # Test real updateTelegramData preserves config.predetermined_input when called with None
+    with (
+        patch.object(botComm, "_telegram_data_is_valid_async", new_callable=AsyncMock, return_value=False),
+        patch.object(botComm, "banner"),
+        patch("httpx.AsyncClient") as mock_http,
+    ):
+        mock_http.return_value.__aenter__ = AsyncMock(
+            return_value=MagicMock(get=AsyncMock(return_value=MagicMock(status_code=200, json=lambda: {"ok": False})))
+        )
+        mock_http.return_value.__aexit__ = AsyncMock(return_value=False)
+        # checkTelegramData pops "y" and calls updateTelegramData(session) with predetermined_input=None;
+        # updateTelegramData must NOT wipe config.predetermined_input to []!
+        asyncio.run(botComm.checkTelegramData(sess))
+    assert "123456:FAKE_TOKEN" not in config.predetermined_input  # was consumed by updateTelegramData!
+
+    # Same for updateDiscordData
+    _set_non_tty(monkeypatch, pred=["https://discord.example/hook"])
+    with patch.object(botComm, "banner"), patch.object(botComm, "_set_session_data_async", new_callable=AsyncMock) as mock_set:
+        with patch("httpx.AsyncClient") as mock_http:
+            mock_http.return_value.__aenter__ = AsyncMock(
+                return_value=MagicMock(post=AsyncMock(return_value=MagicMock(status_code=204)))
+            )
+            mock_http.return_value.__aexit__ = AsyncMock(return_value=False)
+            ok = asyncio.run(botComm.updateDiscordData(sess, predetermined_input=None))
+            assert ok is True
+            mock_set.assert_awaited_once()
+
+
+def test_non_tty_multi_select_require_one_retries_and_form_required_empty_select(monkeypatch):
+    _set_non_tty(monkeypatch)
+
+    # 1) require_one=True rejects invalid inputs and retries until valid selection
+    seq = iter(["abc", "99", "none", "2"])
+    monkeypatch.setattr("builtins.input", lambda _msg="": next(seq))
+    picked = asyncio.run(
+        tui_multi_select(
+            "Pick",
+            [("a", "A"), ("b", "B")],
+            require_one=True,
+        )
+    )
+    assert picked == ["b"]
+    assert "Select at least one option." in sys.stdout.getvalue()
+
+    # 2) Non-TTY tui_form returns None when required select has empty choices_fn
+    res = asyncio.run(
+        tui_form(
+            "EmptyReq",
+            [Field("s", "Select", kind="select", required=True, choices_fn=lambda _v: [])],
+        )
+    )
+    assert res is None
+    assert "Selection is required." in sys.stdout.getvalue()

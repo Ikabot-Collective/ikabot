@@ -4,12 +4,12 @@
 import re
 
 from ikabot.config import *
-from ikabot.helpers.botComm import checkTelegramData, sendToBot
+from ikabot.helpers.botComm import checkTelegramData, discordDataIsValidAsync, sendToBot
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.getJson import getIsland
 from ikabot.helpers.pedirInfo import getIslandsIds
 from ikabot.helpers.signals import setInfoSignal
-from ikabot.helpers.taskConfig import asBool, asId, asInt, requireNotifications
+from ikabot.helpers.taskConfig import asBool, asId, asInt, requireNotificationsAsync
 from ikabot.helpers.tui import (
     Field,
     tui_form,
@@ -49,7 +49,7 @@ async def islandIdFromCoords(session, coords):
     try:
         island = getIsland(html)
         island_id = island["id"]
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         raise ValueError("no island found at {}:{}".format(x, y))
     if "x" in island and "y" in island:
         if str(island["x"]) != str(x) or str(island["y"]) != str(y):
@@ -72,7 +72,7 @@ async def prepare_searchForIslandSpaces(session, time, islandList=None, fights="
     -------
     config : dict
     """
-    requireNotifications(session)
+    await requireNotificationsAsync(session)
     time = asInt(time, "time", minimum=3)
     fights = "y" if asBool(fights, "fights") else "n"
     if islandList is None:
@@ -226,13 +226,14 @@ async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
     predetermined_input : list
     """
     try:
-        if await checkTelegramData(session) is False:
+        if not await discordDataIsValidAsync(session) and await checkTelegramData(session) is False:
             return None
 
         defaults = {
             "mode": "own",
             "x": "",
             "y": "",
+            "add_another": False,
             "waiting_time": 20,
             "notify_fights": False,
         }
@@ -241,6 +242,11 @@ async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
         added_coords = []
 
         while True:
+            info_text = (
+                "Added islands: " + ", ".join(f"[{c}]" for c in added_coords)
+                if added_coords
+                else None
+            )
             form = await tui_form(
                 "Search for Island Spaces",
                 [
@@ -277,6 +283,15 @@ async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
                         visible_when=lambda v: v["mode"] == "custom",
                     ),
                     Field(
+                        "add_another",
+                        "Add another island",
+                        kind="bool",
+                        default=defaults["add_another"],
+                        indent=2,
+                        visible_when=lambda v: v["mode"] == "custom",
+                        help_text="Add this island and enter another [X:Y] coordinate pair",
+                    ),
+                    Field(
                         "waiting_time",
                         "Search interval (minutes)",
                         kind="int",
@@ -294,6 +309,7 @@ async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
                     ),
                 ],
                 subtitle=subtitle,
+                info=info_text,
                 submit_label="Start Search",
             )
             if form is None:
@@ -303,6 +319,7 @@ async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
                 "mode": form["mode"],
                 "x": form["x"] if form["x"] is not None else "",
                 "y": form["y"] if form["y"] is not None else "",
+                "add_another": bool(form.get("add_another")),
                 "waiting_time": form["waiting_time"],
                 "notify_fights": bool(form["notify_fights"]),
             }
@@ -314,8 +331,15 @@ async def searchForIslandSpaces(session, event, stdin_fd, predetermined_input):
                 except ValueError as err:
                     subtitle = f"Error: {err} — please correct coordinates and try again."
                     continue
-                islandList = [island_id]
-                added_coords = [coord_str]
+                if island_id not in islandList:
+                    islandList.append(island_id)
+                    added_coords.append(coord_str)
+                if form.get("add_another"):
+                    defaults["x"] = ""
+                    defaults["y"] = ""
+                    defaults["add_another"] = False
+                    subtitle = f"Added [{coord_str}]. Enter another island or uncheck 'Add another island' to start."
+                    continue
             else:
                 islandList = []
                 added_coords = []

@@ -49,7 +49,8 @@ async def _load_islands(session):
     for idIsland in idsIslands:
         html = await session.get(island_url + str(idIsland))
         island = getIsland(html)
-        islands.append(island)
+        if isinstance(island.get("barbarians"), dict):
+            islands.append(island)
     islands.sort(key=lambda island: island["id"])
     return islands
 
@@ -84,7 +85,7 @@ def _format_island_choices(islands):
 async def choose_island(session):
     islands = await _load_islands(session)
     if not islands:
-        await tui_message("Attack Barbarians", "No islands found.", level="warning")
+        await tui_message("Attack Barbarians", "No barbarian islands found.", level="warning")
         return None
     if len(islands) == 1:
         return islands[0]
@@ -986,7 +987,7 @@ async def do_it(session, island_id=None, city_id=None, plan=None, island=None, c
 async def attackBarbarians(session, event, stdin_fd, predetermined_input):
     islands = await _load_islands(session)
     if not islands:
-        await tui_message("Attack Barbarians", "No islands found.", level="warning")
+        await tui_message("Attack Barbarians", "No barbarian islands found.", level="warning")
         return None
 
     all_ids, all_cities = await getIdsOfCities(session)

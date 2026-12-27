@@ -862,7 +862,11 @@ async def view_dump(session):
                         sum_cities = sum(1 for city in island["cities"] if city["type"] == "city")
                         wood_lvl = island["resourceLevel"]
                         luxury_lvl = island["tradegoodLevel"]
-                        isl_type = tradegood_dict.get(island["tradegood"], str(island["tradegood"]))
+                        try:
+                            tg_key = int(island["tradegood"])
+                        except (TypeError, ValueError):
+                            tg_key = island["tradegood"]
+                        isl_type = tradegood_dict.get(tg_key, str(island["tradegood"]))
                         isl_id = island["id"]
                         wonder = wonder_dict.get(str(island["wonder"]), str(island["wonder"]))
                         wonder_lvl = island["wonderLevel"]
@@ -968,6 +972,20 @@ def print_map(islands, selected_islands):
     print(format_map(islands, selected_islands))
 
 
+_ALLOWED_FILTER_KEYS = frozenset(
+    {
+        "x",
+        "y",
+        "id",
+        "resource_type",
+        "miracle_type",
+        "wood_lvl",
+        "luxury_lvl",
+        "players",
+    }
+)
+
+
 def filter_on_condition(island, condition):
     """Returns true if island satisfies condition
     Parameters
@@ -982,30 +1000,59 @@ def filter_on_condition(island, condition):
     is_satisfied : bool
         Bool indicating whether or not the island object satisfies the condition
     """
+    tree = ast.parse(condition, mode="eval")
 
-    condition = ast.parse(condition)
-    for node in ast.walk(condition):
+    def _eval_value(node):
+        if isinstance(node, ast.Name):
+            if node.id not in _ALLOWED_FILTER_KEYS:
+                raise ValueError(f"Unknown island property: {node.id}")
+            return int(island[node.id])
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and not isinstance(node.value, bool)
+        ):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return +_eval_value(node.operand)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -_eval_value(node.operand)
+        raise ValueError(f"Unsupported value expression: {ast.dump(node)}")
+
+    def _eval_bool(node):
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                return all(_eval_bool(v) for v in node.values)
+            if isinstance(node.op, ast.Or):
+                return any(_eval_bool(v) for v in node.values)
+            raise ValueError(f"Unsupported boolean operator: {ast.dump(node.op)}")
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not _eval_bool(node.operand)
         if isinstance(node, ast.Compare):
-            left = node.left.id
-            comp = node.comparators[0]
-            right = (
-                comp.value
-                if isinstance(comp, ast.Constant)
-                and isinstance(comp.value, (int, float))
-                and not isinstance(comp.value, bool)
-                else comp.id
-            )
-            op = node.ops[0]
-            if op.__class__ == ast.Lt:
-                if not int(island[left]) < int(right):
+            left = _eval_value(node.left)
+            for op, comp in zip(node.ops, node.comparators):
+                right = _eval_value(comp)
+                if isinstance(op, ast.Eq):
+                    ok = left == right
+                elif isinstance(op, ast.NotEq):
+                    ok = left != right
+                elif isinstance(op, ast.Lt):
+                    ok = left < right
+                elif isinstance(op, ast.LtE):
+                    ok = left <= right
+                elif isinstance(op, ast.Gt):
+                    ok = left > right
+                elif isinstance(op, ast.GtE):
+                    ok = left >= right
+                else:
+                    raise ValueError(f"Unsupported comparison operator: {ast.dump(op)}")
+                if not ok:
                     return False
-            elif op.__class__ == ast.Gt:
-                if not int(island[left]) > int(right):
-                    return False
-            elif op.__class__ == ast.Eq:
-                if not int(island[left]) == int(right):
-                    return False
-    return True
+                left = right
+            return True
+        raise ValueError(f"Unsupported expression: {ast.dump(node)}")
+
+    return bool(_eval_bool(tree.body))
 
 
 def convert_to_shallow(islands):

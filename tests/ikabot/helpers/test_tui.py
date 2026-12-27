@@ -1115,7 +1115,7 @@ def test_tui_connect_launches_non_blocking_update_check_and_surfaces_notice(monk
     asyncio.run(_run())
 
 
-def test_tui_fast_blocking_task_prints_status_and_awaits_enter(capsys):
+def test_tui_fast_blocking_task_prints_status_and_awaits_enter():
     from ikabot.helpers.tui import app as tui_app
 
     fake_client = MagicMock()
@@ -1133,14 +1133,16 @@ def test_tui_fast_blocking_task_prints_status_and_awaits_enter(capsys):
 
     with (
         patch.object(tui_app, "is_interactive_tty", return_value=True),
-        patch.object(tui_app, "enter_async", new_callable=AsyncMock) as mock_enter,
+        patch.object(tui_app, "tui_message", new_callable=AsyncMock) as mock_msg,
     ):
         outcome = asyncio.run(tui.watch_blocking_task(12, "donate"))
 
     assert outcome == "finished"
-    mock_enter.assert_awaited_once()
-    out = capsys.readouterr().out
-    assert "Task #12 (donate) finished: Donated 500 wood" in out
+    mock_msg.assert_awaited_once()
+    args, kwargs = mock_msg.await_args
+    assert "Task #12 (donate) finished" in args[0]
+    assert "Donated 500 wood" in args[1]
+    assert kwargs["wait_enter"] is True
 
 
 def test_tui_dashboard_r_keybind_handles_refresh_error_and_tasks_window_has_max_height():
@@ -1437,8 +1439,9 @@ def test_run_configurator_double_sigint_swallowed_by_decorator_returns_to_dashbo
 
 
 def test_run_configurator_avoids_clear_flicker_for_native_tui_but_clears_for_legacy():
-    """Native async @configurator modules skip clear() to prevent full-screen flicker,
-    while sync/legacy configurators and loadCustomModule still call clear()."""
+    """Native async @configurator modules (including loadCustomModule) skip clear()
+    to prevent full-screen flicker, while sync/legacy configurators suspend the
+    persistent alt-screen and call clear()."""
     from ikabot.helpers.tui import app as tui_app
 
     fake_client = MagicMock()
@@ -1501,10 +1504,10 @@ def test_run_configurator_avoids_clear_flicker_for_native_tui_but_clears_for_leg
             assert clear_calls == []
 
             await tui.run_configurator(loadCustomModule, ak)
-            assert len(clear_calls) == 1
+            assert clear_calls == []
 
             await tui.run_configurator(_legacy_sync_cfg, ak)
-            assert len(clear_calls) == 2
+            assert len(clear_calls) == 1
 
     asyncio.run(_run())
 
@@ -1575,3 +1578,248 @@ def test_account_manager_flow_syncs_and_restores_banner_session_after_detach():
         assert gui.get_active_session() is sentinel_prev
     finally:
         gui.set_active_session(orig)
+
+
+def test_account_manager_startup_exit_returns_false_even_with_multiple_accounts():
+    from ikabot.helpers.tui import app as tui_app
+
+    sessions = [
+        {
+            "account_key": ["a@example.com", "Alice", "1", "en"],
+            "email": "a@example.com",
+            "username": "Alice",
+            "mundo": "1",
+            "servidor": "en",
+            "word": "Alpha",
+            "host": "s1-en.ikariam.gameforge.com",
+            "state": "active",
+            "proxy": {"set": False, "conf": {}},
+            "task_count": 0,
+        },
+        {
+            "account_key": ["b@example.com", "Bob", "2", "de"],
+            "email": "b@example.com",
+            "username": "Bob",
+            "mundo": "2",
+            "servidor": "de",
+            "word": "Beta",
+            "host": "s2-de.ikariam.gameforge.com",
+            "state": "active",
+            "proxy": {"set": False, "conf": {}},
+            "task_count": 0,
+        },
+    ]
+    fake_client = MagicMock()
+    fake_client.list_sessions = AsyncMock(return_value={"sessions": sessions})
+    fake_client.list_tasks = AsyncMock(return_value={"tasks": []})
+    tui = IkabotTUI(client=fake_client, auto_start=False)
+
+    async def _run():
+        with patch.object(tui_app, "prompt_choice_async", new_callable=AsyncMock, return_value=None):
+            assert await tui.account_manager_flow(startup=True) is False
+            assert tui.state.active_account_key is not None
+            assert await tui.account_manager_flow(startup=False) is True
+
+        with patch.object(tui_app, "prompt_choice_async", new_callable=AsyncMock, side_effect=KeyboardInterrupt):
+            assert await tui.account_manager_flow(startup=True) is False
+            assert await tui.account_manager_flow(startup=False) is True
+
+    asyncio.run(_run())
+
+
+def test_watch_blocking_task_and_run_loop_catch_rpc_error():
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from ikabot.executor.protocol import RPCError
+    from ikabot.helpers.tui import app as tui_app
+
+    fake_client = MagicMock()
+    fake_client.get_task = AsyncMock(
+        return_value={
+            "task": {
+                "task_id": 77,
+                "action": "dumpWorld",
+                "state": "running",
+                "status": "scanning",
+            }
+        }
+    )
+    fake_client.stop_task = AsyncMock(side_effect=RPCError("task already gone"))
+    tui = IkabotTUI(client=fake_client, auto_start=False)
+
+    async def _run():
+        with create_pipe_input() as pi:
+            pi.send_text("\x03")
+            outcome = await asyncio.wait_for(
+                tui.watch_blocking_task(77, "dumpWorld", input=pi, output=DummyOutput()),
+                timeout=3.0,
+            )
+        assert outcome == "cancelled"
+        assert "Failed to cancel task #77" in tui.state.notice
+
+        # IkabotTUI.run() catches RPCError from command handlers and stays alive
+        ak = ("a@example.com", "Alice", "1", "en")
+        tui.state.apply_sessions(
+            [
+                {
+                    "account_key": list(ak),
+                    "email": "a@example.com",
+                    "username": "Alice",
+                    "mundo": "1",
+                    "servidor": "en",
+                    "word": "Alpha",
+                    "host": "s1-en.ikariam.gameforge.com",
+                    "state": "active",
+                    "proxy": {"set": False, "conf": {}},
+                    "task_count": 0,
+                }
+            ]
+        )
+        tui.connect = AsyncMock()
+        tui.close = AsyncMock()
+        tui._resolve_menu_selection = AsyncMock(side_effect=RPCError("rpc boom"))
+
+        results = iter([("menu", {"id": 1, "label": "X"}), ("quit", None)])
+
+        class _FakeApp:
+            async def run_async(self):
+                return next(results)
+
+        with (
+            patch.object(tui, "build_dashboard_app", return_value=_FakeApp()),
+            patch.object(tui_app, "tui_screen_session") as mock_sess,
+            patch.object(tui_app, "render_tui_loading"),
+        ):
+            mock_sess.return_value.__enter__ = lambda _s: None
+            mock_sess.return_value.__exit__ = lambda _s, *a: False
+            await tui.run()
+        assert "Executor error: rpc boom" in tui.state.notice
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("rows,cols", [(24, 80), (15, 60)])
+def test_build_dashboard_app_overflow_indicator_and_pinned_actions_header(rows, cols):
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    ak = ["a@example.com", "Alice", "1", "en"]
+    tui = IkabotTUI(client=MagicMock(), auto_start=False)
+    tui.state.executor_pid = 999
+    tui.state.apply_sessions(
+        [
+            {
+                "account_key": ak,
+                "email": "a@example.com",
+                "username": "Alice",
+                "mundo": "1",
+                "servidor": "en",
+                "word": "Alpha",
+                "host": "s1-en.ikariam.gameforge.com",
+                "state": "active",
+                "proxy": {"set": False, "conf": {}},
+                "task_count": 30,
+            }
+        ]
+    )
+    tui.state.apply_tasks(
+        [
+            {
+                "task_id": i,
+                "pid": i,
+                "action": f"task_{i}",
+                "account_key": ak,
+                "state": "running",
+                "status": "ok",
+                "date": time.time(),
+            }
+            for i in range(1, 31)
+        ]
+    )
+
+    async def _run():
+        buf = io.StringIO()
+        vt = Vt100_Output(buf, get_size=lambda: Size(rows=rows, columns=cols))
+        with create_pipe_input() as pi:
+            app = tui.build_dashboard_app(input=pi, output=vt)
+            # Scroll to bottom item 24, then back to item 1, then quit
+            pi.send_text("24")
+            await asyncio.sleep(0.05)
+            pi.send_text("\x1b1")
+            await asyncio.sleep(0.05)
+            pi.send_text("q")
+            await asyncio.wait_for(app.run_async(), timeout=3.0)
+        rendered = buf.getvalue()
+        assert "more)" in rendered
+        assert "Actions" in rendered
+        # Actions header is in its own height=1 Window above the scrollable menu
+        hsplit = app.layout.container
+        assert hsplit.children[5].height == 1
+
+    asyncio.run(_run())
+
+
+def test_sync_configurator_runs_inside_suspend_tui_screen_and_credentials_suspends():
+    from ikabot.helpers.tui import app as tui_app
+    from ikabot.helpers.tui import get_tui_output, tui_screen_session
+
+    ak = ("a@example.com", "Alice", "1", "en")
+    fake_client = MagicMock()
+    fake_client.connected = False
+    fake_client.list_sessions = AsyncMock(return_value={"sessions": []})
+    fake_client.list_tasks = AsyncMock(return_value={"tasks": []})
+    fake_client.login_with_token = AsyncMock(return_value={"email": "a@example.com", "accounts": []})
+    tui = IkabotTUI(client=fake_client, auto_start=False)
+    tui.state.apply_sessions(
+        [
+            {
+                "account_key": list(ak),
+                "email": "a@example.com",
+                "username": "Alice",
+                "mundo": "1",
+                "servidor": "en",
+                "word": "Alpha",
+                "host": "s1-en.ikariam.gameforge.com",
+                "state": "active",
+                "proxy": {"set": False, "conf": {}},
+                "task_count": 0,
+            }
+        ]
+    )
+
+    observed_during_sync = []
+    observed_during_login = []
+
+    @configurator
+    def _sync_cfg(session, event, stdin_fd, pred):
+        observed_during_sync.append(get_tui_output())
+        return None
+
+    async def _fake_login(**_kw):
+        observed_during_login.append(get_tui_output())
+        return {"gf_token": "tok", "email": "a@example.com"}
+
+    fake_sync_client = MagicMock()
+    fake_sync_proxy = SimpleNamespace(
+        account_key=ak, servidor="en", mundo="1", username="Alice", word="Alpha"
+    )
+    spy_out = MagicMock()
+
+    async def _run():
+        with tui_screen_session(output=spy_out) as active_proxy:
+            with (
+                patch.object(tui_app, "is_interactive_tty", return_value=True),
+                patch.object(tui_app, "clear"),
+                patch.object(tui_app, "tui_message", new_callable=AsyncMock),
+                patch.object(tui, "make_sync_proxy_session", return_value=(fake_sync_client, fake_sync_proxy)),
+                patch.object(tui_app, "interactive_email_password_login", side_effect=_fake_login),
+            ):
+                await tui.run_configurator(_sync_cfg, ak)
+                assert get_tui_output() is active_proxy
+                await tui.add_account_with_credentials()
+                assert get_tui_output() is active_proxy
+
+    asyncio.run(_run())
+    assert observed_during_sync == [None]
+    assert observed_during_login == [None]

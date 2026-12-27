@@ -169,7 +169,8 @@ async def _load_islands(session):
     for idIsland in idsIslands:
         html = await session.get(island_url + str(idIsland))
         island = getIsland(html)
-        islands.append(island)
+        if isinstance(island.get("barbarians"), dict):
+            islands.append(island)
     islands.sort(key=lambda island: island["id"])
     return islands
 
@@ -226,7 +227,7 @@ def _build_auto_breadcrumb(island, city, *, send_notifications=None, float_city=
 async def choose_island(session):
     islands = await _load_islands(session)
     if not islands:
-        await tui_message("Auto Barbarians", "No islands found.", level="warning")
+        await tui_message("Auto Barbarians", "No barbarian islands found.", level="warning")
         return None
     if len(islands) == 1:
         return islands[0]
@@ -1152,7 +1153,7 @@ async def autoBarbarians(session, event, stdin_fd, predetermined_input):
     ship_capacity, _freighter_capacity = await getShipCapacity(session)
     islands = await _load_islands(session)
     if not islands:
-        await tui_message("Auto Barbarians", "No islands found.", level="warning")
+        await tui_message("Auto Barbarians", "No barbarian islands found.", level="warning")
         return None
 
     all_ids, all_cities = await getIdsOfCities(session)
@@ -1216,9 +1217,6 @@ async def autoBarbarians(session, event, stdin_fd, predetermined_input):
                 "Agree to requirements",
                 kind="bool",
                 default=False,
-                validator=lambda v: None
-                if v
-                else "You must agree to the barbarian grind requirements to continue.",
                 help_text="Acknowledge the merchant ship & battering ram rules above",
             ),
         ],
@@ -1267,6 +1265,20 @@ async def autoBarbarians(session, event, stdin_fd, predetermined_input):
         elif schematic_option == 2:
             # TODO custom structure builder
             pass
+
+    level = (island.get("barbarians") or {}).get("level")
+    if get_barbarians_attack_plan({"level": level}, schematic) is None:
+        await tui_message(
+            "Auto Barbarians",
+            "The barbarians of {}:{} are level {}, which is outside the schematic levels ({}).".format(
+                island.get("x", "?"),
+                island.get("y", "?"),
+                level,
+                schematic_levels(schematic),
+            ),
+            level="warning",
+        )
+        return None
 
     success, schematic_informations = await get_schematic_information(
         session,

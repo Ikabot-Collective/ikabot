@@ -129,7 +129,11 @@ def read(
     try:
         read_input = input(msg)
     except EOFError:
-        return _invalid()
+        if default is not None:
+            return default
+        if empty is True:
+            return ""
+        return None
     
     if additionalValues is not None and read_input in additionalValues:
         return read_input
@@ -139,7 +143,9 @@ def read(
         return read_input
     
     if digit is True or min is not None or max is not None:
-        if not read_input.isdigit():
+        allow_neg = min is None or min < 0
+        pattern = r"-?\d+" if allow_neg else r"\d+"
+        if not re.fullmatch(pattern, read_input):
             return _invalid()
         else:
             try:
@@ -288,13 +294,32 @@ async def chooseCity(session, foreign=False, *, title=None, allow_none=False):
         print("")
     print(cached_menu)
 
+    if not ids:
+        if allow_none:
+            return None
+        raise KeyboardInterrupt
+
     if foreign:
         selected_city_index = read(min=0, max=len(ids))
     else:
         selected_city_index = read(min=1, max=len(ids))
+    if selected_city_index is None:
+        if allow_none:
+            return None
+        raise KeyboardInterrupt
+    try:
+        selected_city_index = int(selected_city_index)
+    except (TypeError, ValueError):
+        if allow_none:
+            return None
+        raise KeyboardInterrupt
     if selected_city_index == 0:
         return await chooseForeignCity(session, title=title, allow_none=allow_none)
     else:
+        if not (1 <= selected_city_index <= len(ids)):
+            if allow_none:
+                return None
+            raise KeyboardInterrupt
         html = await session.get(city_url + ids[selected_city_index - 1])
         return getCity(html)
 
@@ -436,6 +461,20 @@ async def chooseForeignCity(session, *, title=None, allow_none=False):
         enter()
         return await chooseCity(session, foreign=True, title=title, allow_none=allow_none)
     selected_city_index = read(min=1, max=i)
+    if selected_city_index is None:
+        if allow_none:
+            return None
+        raise KeyboardInterrupt
+    try:
+        selected_city_index = int(selected_city_index)
+    except (TypeError, ValueError):
+        if allow_none:
+            return None
+        raise KeyboardInterrupt
+    if not (1 <= selected_city_index <= len(city_options)):
+        if allow_none:
+            return None
+        raise KeyboardInterrupt
     city = city_options[selected_city_index - 1]
     city["islandId"] = island["id"]
     city["cityName"] = decodeUnicodeEscape(city["name"])
@@ -658,10 +697,26 @@ async def ignoreCities(session, msg=None, *, title=None, allow_none=False):
         choice_to_cityid_map = []
         for i, city in enumerate(cities.values()):
             choice_to_cityid_map.append(city["id"])
-            print(f'{i + 1}) {city["name"]} - {materials_names[city["tradegood"]]}')
+            tg_key = int(city["tradegood"])
+            tg_name = materials_names[tg_key] if 0 <= tg_key < len(materials_names) else str(city["tradegood"])
+            print(f'{i + 1}) {city["name"]} - {tg_name}')
+        if not cities_ids:
+            break
         choice = read(min=0, max=len(cities_ids))
+        if choice is None:
+            if allow_none:
+                return None
+            break
+        try:
+            choice = int(choice)
+        except (TypeError, ValueError):
+            if allow_none:
+                return None
+            break
         if choice == 0:
             break
+        if not (1 <= choice <= len(choice_to_cityid_map)):
+            continue
         city_id = choice_to_cityid_map[choice - 1]
         cities_ids = list(filter(lambda x: x != str(city_id), cities_ids))
         ignored_cities.append(cities[str(city_id)]["name"])

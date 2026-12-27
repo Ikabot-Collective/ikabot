@@ -3,6 +3,7 @@
 
 import locale
 import os
+import tempfile
 
 # Version is changed automatically by the release pipeline
 IKABOT_VERSION = "7.8.0"
@@ -69,7 +70,11 @@ def build_accept_language(locale_value=IKABOT_LOCALE, gf_lang=IKABOT_GF_LANG):
     return ",".join(parts)
 
 
-LOGS_DIRECTORY_FILE = os.getenv("temp") + "/ikabot.log" if isWindows else "/tmp/ikabot.log"
+LOGS_DIRECTORY_FILE = (
+    os.path.join(os.getenv("temp") or tempfile.gettempdir(), "ikabot.log")
+    if isWindows
+    else "/tmp/ikabot.log"
+)
 DEFAULT_LOG_LEVEL = 30 # Warning
 
 publicAPIServerDomain = "ikagod.twilightparadox.com"

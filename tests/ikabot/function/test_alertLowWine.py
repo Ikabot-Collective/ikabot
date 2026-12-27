@@ -15,7 +15,7 @@ from ikabot.function.alertLowWine import (
 )
 
 
-@patch("ikabot.function.alertLowWine.requireNotifications")
+@patch("ikabot.function.alertLowWine.requireNotificationsAsync", new_callable=AsyncMock)
 class TestPrepareAlertLowWine(unittest.IsolatedAsyncioTestCase):
     async def test_alert_only(self, _mock_bot):
         self.assertEqual(
@@ -143,10 +143,17 @@ class TestAlertLowWineAsync(unittest.IsolatedAsyncioTestCase):
 class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
     async def test_configurator_checks_telegram(self):
         session = MagicMock()
-        with patch(
-            "ikabot.function.alertLowWine.checkTelegramData",
-            new_callable=AsyncMock,
-            return_value=False,
+        with (
+            patch(
+                "ikabot.function.alertLowWine.discordDataIsValidAsync",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            patch(
+                "ikabot.function.alertLowWine.checkTelegramData",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
         ):
             self.assertIsNone(await alertLowWine(session, None, None, []))
 
@@ -159,6 +166,11 @@ class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
             return None
 
         with (
+            patch(
+                "ikabot.function.alertLowWine.discordDataIsValidAsync",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
             patch(
                 "ikabot.function.alertLowWine.checkTelegramData",
                 new_callable=AsyncMock,
@@ -180,6 +192,7 @@ class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
     async def test_configurator_alert_only_and_prepare_round_trip(self):
         session = MagicMock()
         with (
+            patch("ikabot.function.alertLowWine.discordDataIsValidAsync", new_callable=AsyncMock, return_value=False),
             patch("ikabot.function.alertLowWine.checkTelegramData", new_callable=AsyncMock, return_value=True),
             patch(
                 "ikabot.function.alertLowWine.tui_form",
@@ -195,7 +208,7 @@ class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
             {"session": session, "hours": 6, "auto_transfer": False, "transfer_amount": 0},
         )
         mock_msg.assert_awaited_once()
-        with patch("ikabot.function.alertLowWine.requireNotifications"):
+        with patch("ikabot.function.alertLowWine.requireNotificationsAsync", new_callable=AsyncMock):
             prepared = await prepare_alertLowWine(
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )
@@ -204,6 +217,7 @@ class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
     async def test_configurator_auto_transfer_and_prepare_round_trip(self):
         session = MagicMock()
         with (
+            patch("ikabot.function.alertLowWine.discordDataIsValidAsync", new_callable=AsyncMock, return_value=False),
             patch("ikabot.function.alertLowWine.checkTelegramData", new_callable=AsyncMock, return_value=True),
             patch(
                 "ikabot.function.alertLowWine.tui_form",
@@ -219,7 +233,7 @@ class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
             {"session": session, "hours": 8, "auto_transfer": True, "transfer_amount": 2500},
         )
         mock_msg.assert_awaited_once()
-        with patch("ikabot.function.alertLowWine.requireNotifications"):
+        with patch("ikabot.function.alertLowWine.requireNotificationsAsync", new_callable=AsyncMock):
             prepared = await prepare_alertLowWine(
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )

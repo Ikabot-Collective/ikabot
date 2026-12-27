@@ -17,6 +17,7 @@ Handles two custom-module styles:
 
 import argparse
 import asyncio
+import contextlib
 from contextvars import ContextVar
 import ctypes
 import functools
@@ -168,6 +169,7 @@ _LEGACY_ASYNC_HELPER_TARGETS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
             "ignoreCities",
         ),
     ),
+    ("ikabot.web.session", ("normal_get",)),
 )
 
 
@@ -377,6 +379,34 @@ def run_modern_custom_module(
     }
 
 
+@contextlib.contextmanager
+def _suspend_tui_screen_ctx():
+    """Lazily enter ``suspend_tui_screen()`` when running under an active TUI."""
+    try:
+        from ikabot.helpers.tui.components import suspend_tui_screen
+    except ImportError:
+        yield
+        return
+    with suspend_tui_screen():
+        yield
+
+
+def _terminate_legacy_proc(proc: Optional[subprocess.Popen]) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
 def spawn_legacy_custom_module(
     session: Any,
     filepath: str,
@@ -385,6 +415,7 @@ def spawn_legacy_custom_module(
     predetermined_input: Optional[List[Any]] = None,
     event_timeout: Optional[float] = None,
     startup_timeout: float = 15.0,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Spawn an isolated subprocess for a legacy raw custom module and wait until
     it signals ``event.set()`` (or exits).
@@ -466,6 +497,9 @@ def spawn_legacy_custom_module(
         conn = None
         start_deadline = time.monotonic() + startup_timeout
         while time.monotonic() < start_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_legacy_proc(sub_proc)
+                raise KeyboardInterrupt("Legacy custom module cancelled")
             try:
                 conn, _ = srv_sock.accept()
                 break
@@ -486,6 +520,9 @@ def spawn_legacy_custom_module(
             conn.settimeout(5.0)
             rfile = conn.makefile("rb")
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_legacy_proc(sub_proc)
+                    raise KeyboardInterrupt("Legacy custom module cancelled")
                 hello = sync_read_message(rfile)
                 if not isinstance(hello, dict) or not secrets.compare_digest(
                     str(hello.get("token", "")), token
@@ -499,6 +536,9 @@ def spawn_legacy_custom_module(
                     time.monotonic() + event_timeout if event_timeout is not None else None
                 )
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _terminate_legacy_proc(sub_proc)
+                        raise KeyboardInterrupt("Legacy custom module cancelled")
                     if ev_deadline is not None and time.monotonic() >= ev_deadline:
                         raise TimeoutError(
                             f"Timed out waiting for legacy custom module '{mod_name}' to call event.set()."
@@ -580,6 +620,38 @@ def run_custom_module(
     )
 
 
+async def _run_legacy_custom_module_cancellable(
+    session: Any,
+    filepath: str,
+    *,
+    name: Optional[str] = None,
+    predetermined_input: Optional[List[Any]] = None,
+    event_timeout: Optional[float] = None,
+) -> Dict[str, Any]:
+    cancel_event = threading.Event()
+    with _suspend_tui_screen_ctx():
+        fut = asyncio.ensure_future(
+            asyncio.to_thread(
+                spawn_legacy_custom_module,
+                session,
+                filepath,
+                name=name,
+                predetermined_input=predetermined_input,
+                event_timeout=event_timeout,
+                cancel_event=cancel_event,
+            )
+        )
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            cancel_event.set()
+            try:
+                await asyncio.wait_for(asyncio.shield(fut), timeout=2.0)
+            except BaseException:
+                pass
+            raise
+
+
 async def run_modern_custom_module_async(
     session: Any,
     filepath: str,
@@ -601,8 +673,7 @@ async def run_modern_custom_module_async(
     if fn is None:
         kind, mod_name, fn, resolved_task = inspect_custom_module(abs_path, name)
         if kind == "legacy_raw":
-            return await asyncio.to_thread(
-                spawn_legacy_custom_module,
+            return await _run_legacy_custom_module_cancellable(
                 session,
                 abs_path,
                 name=mod_name,
@@ -640,15 +711,27 @@ async def run_modern_custom_module_async(
                     )
                     return fn(sync_proxy, None, stdin_fd, predetermined_input)
 
-            result = await asyncio.to_thread(_run_sync_cfg)
-        else:
-            result = await asyncio.to_thread(
-                fn,
-                session,
-                None,
-                stdin_fd,
-                predetermined_input,
+            cm = (
+                contextlib.nullcontext()
+                if getattr(fn, "_tui_native", False)
+                else _suspend_tui_screen_ctx()
             )
+            with cm:
+                result = await asyncio.to_thread(_run_sync_cfg)
+        else:
+            cm = (
+                contextlib.nullcontext()
+                if getattr(fn, "_tui_native", False)
+                else _suspend_tui_screen_ctx()
+            )
+            with cm:
+                result = await asyncio.to_thread(
+                    fn,
+                    session,
+                    None,
+                    stdin_fd,
+                    predetermined_input,
+                )
         if result is None or not task_name:
             return {"mode": "modern_config_only", "task_id": None, "action": action_label}
         if not isinstance(result, dict):
@@ -700,8 +783,7 @@ async def run_custom_module_async(
             stdin_fd=stdin_fd,
             predetermined_input=predetermined_input,
         )
-    return await asyncio.to_thread(
-        spawn_legacy_custom_module,
+    return await _run_legacy_custom_module_cancellable(
         session,
         filepath,
         name=mod_name,

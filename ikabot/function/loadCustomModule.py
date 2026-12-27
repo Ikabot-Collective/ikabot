@@ -225,9 +225,20 @@ async def loadCustomModule(session, event, stdin_fd, predetermined_input):
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
 
-                res = getattr(module, name)(session, event, stdin_fd, predetermined_input)
-                if inspect.isawaitable(res):
-                    await res
+                fn = getattr(module, name)
+                if not getattr(fn, "_tui_native", False):
+                    try:
+                        from ikabot.helpers.tui.components import suspend_tui_screen
+                    except ImportError:
+                        from contextlib import nullcontext as suspend_tui_screen
+                    with suspend_tui_screen():
+                        res = fn(session, event, stdin_fd, predetermined_input)
+                        if inspect.isawaitable(res):
+                            await res
+                else:
+                    res = fn(session, event, stdin_fd, predetermined_input)
+                    if inspect.isawaitable(res):
+                        await res
 
                 return None
 

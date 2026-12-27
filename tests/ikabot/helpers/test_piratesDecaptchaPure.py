@@ -117,7 +117,7 @@ def test_idle_release_frees_weights_without_another_solve(monkeypatch):
 
     monkeypatch.setattr(P, "_IDLE_TIMEOUT", 0.2)
     P._WEIGHTS_CACHE = {"sentinel": True}
-    P._LAST_SOLVE = time.time()
+    P._LAST_SOLVE = time.monotonic()
     P._SOLVING = False
     P._schedule_idle_release()
 
@@ -219,3 +219,164 @@ def test_windows_spawn_context_adds_create_no_window_and_restores_winapi(monkeyp
     assert captured_flags[0] & subprocess.CREATE_NO_WINDOW
     # Must have restored the exact object that was present before the call
     assert psw._winapi is fake_winapi
+
+
+def test_init_mp_sets_ctx_and_cores_before_initialized_flag(monkeypatch):
+    """_MP_INITIALIZED must only become True after _MP_CTX and _MP_CORES are assigned."""
+    seen = {}
+
+    def spy_select():
+        seen["init_at_select"] = P._MP_INITIALIZED
+        return object(), False
+
+    monkeypatch.setattr(P, "USE_MULTIPROCESSING", True)
+    monkeypatch.setattr(P, "_MP_INITIALIZED", False)
+    monkeypatch.setattr(P, "_MP_CTX", None)
+    monkeypatch.setattr(P, "_MP_CORES", 1)
+    monkeypatch.setattr(P, "_select_mp_context", spy_select)
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+
+    P._init_mp()
+    assert seen["init_at_select"] is False
+    assert P._MP_INITIALIZED is True
+    assert P._MP_CTX is not None
+    assert P._MP_CORES >= 2
+
+
+def test_ensure_pool_registers_atexit_only_once(monkeypatch):
+    """Repeated pool rebuilds after idle drops must not accumulate duplicate atexit handlers."""
+    import atexit
+
+    registered = []
+
+    class _FakePool:
+        def terminate(self):
+            pass
+
+        def join(self):
+            pass
+
+    class _FakeCtx:
+        def Pool(self, *_args, **_kwargs):
+            return _FakePool()
+
+    monkeypatch.setattr(P, "USE_MULTIPROCESSING", True)
+    monkeypatch.setattr(P, "_MP_INITIALIZED", True)
+    monkeypatch.setattr(P, "_MP_CTX", _FakeCtx())
+    monkeypatch.setattr(P, "_MP_FORK", False)
+    monkeypatch.setattr(P, "_SPAWN_POOL", None)
+    monkeypatch.setattr(P, "_ATEXIT_REGISTERED", False)
+    monkeypatch.setattr(P, "_plan_workers", lambda: 2)
+    monkeypatch.setattr(P, "_pack_wino", lambda _w: {})
+    monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
+
+    for _ in range(5):
+        assert P._ensure_pool({}) == 2
+        P._drop_pool()
+
+    assert len(registered) == 1
+    assert registered[0] is P._drop_pool
+
+
+def test_concurrent_get_captcha_string_serializes_pool_and_seats(monkeypatch):
+    """Concurrent multi-account solves must serialize via _SOLVE_LOCK: no duplicate
+    pool spawns, no mid-solve pool termination on stale _LAST_SOLVE, and no premature
+    seat release while another solve is active."""
+    import threading
+    import time
+
+    pool_creations = 0
+    active_predicts = 0
+    max_active_predicts = 0
+    killed_during_predict = []
+    seat_releases_during_predict = []
+    in_predict = False
+    state_lock = threading.Lock()
+    entered_first = threading.Event()
+    release_first = threading.Event()
+
+    class _FakePool:
+        def __init__(self):
+            self.alive = True
+
+        def terminate(self):
+            self.alive = False
+            if in_predict:
+                killed_during_predict.append(True)
+
+        def join(self):
+            pass
+
+    class _FakeCtx:
+        def Pool(self, *_args, **_kwargs):
+            nonlocal pool_creations
+            time.sleep(0.03)
+            pool_creations += 1
+            return _FakePool()
+
+    def _fake_predict(_x, _w):
+        nonlocal active_predicts, max_active_predicts, in_predict
+        with state_lock:
+            active_predicts += 1
+            max_active_predicts = max(max_active_predicts, active_predicts)
+            in_predict = True
+            first = not entered_first.is_set()
+        if first:
+            entered_first.set()
+            release_first.wait(timeout=2.0)
+        else:
+            time.sleep(0.02)
+        with state_lock:
+            active_predicts -= 1
+            if active_predicts == 0:
+                in_predict = False
+        return "abc"
+
+    def _fake_release_seats():
+        if in_predict:
+            seat_releases_during_predict.append(True)
+
+    monkeypatch.setattr(P, "USE_MULTIPROCESSING", True)
+    monkeypatch.setattr(P, "_MP_INITIALIZED", True)
+    monkeypatch.setattr(P, "_MP_CTX", _FakeCtx())
+    monkeypatch.setattr(P, "_MP_FORK", False)
+    monkeypatch.setattr(P, "_MP_CORES", 8)
+    monkeypatch.setattr(P, "_SPAWN_POOL", None)
+    monkeypatch.setattr(P, "_IDLE_TIMEOUT", 0.05)
+    # Simulate stale _LAST_SOLVE well past _IDLE_TIMEOUT before Thread 1 enters
+    monkeypatch.setattr(P, "_LAST_SOLVE", time.monotonic() - 10.0)
+    monkeypatch.setattr(P, "_SOLVING", False)
+    monkeypatch.setattr(P, "_ATEXIT_REGISTERED", True)
+    monkeypatch.setattr(P, "_plan_workers", lambda: 2)
+    monkeypatch.setattr(P, "_pack_wino", lambda _w: {})
+    monkeypatch.setattr(P, "get_cached_weights", lambda: {"ok": True})
+    monkeypatch.setattr(P, "preprocess_image", lambda _b: [0.0])
+    monkeypatch.setattr(P, "predict", _fake_predict)
+    monkeypatch.setattr(P, "_release_seats", _fake_release_seats)
+    monkeypatch.setattr(P, "_schedule_idle_release", lambda: None)
+
+    results = []
+    errors = []
+
+    def _worker():
+        try:
+            results.append(P.get_captcha_string(b"img"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    assert entered_first.wait(timeout=2.0)
+    t2.start()
+    time.sleep(0.05)
+    release_first.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert not errors
+    assert results == ["ABC", "ABC"]
+    assert pool_creations == 1
+    assert max_active_predicts == 1
+    assert killed_during_predict == []
+    assert seat_releases_during_predict == []

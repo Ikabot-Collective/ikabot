@@ -233,8 +233,8 @@ class TestAutoBarbariansConfigurator(unittest.IsolatedAsyncioTestCase):
                 list(by_key.keys()),
                 ["island", "city", "send_notifications", "agree_requirements"],
             )
-            self.assertIsNotNone(by_key["agree_requirements"].validator(False))
-            self.assertIsNone(by_key["agree_requirements"].validator(True))
+            # agree_requirements has no blocking validator so False / "n" cleanly returns None
+            self.assertIsNone(by_key["agree_requirements"].validator)
             self.assertIn("BarbIsle", captured_stage1["kwargs"]["info_fn"]({"island": "4415", "city": "111"}))
             confirm_info = mock_confirm.await_args.kwargs["info"]
             self.assertIn("Island: [50:60] BarbIsle", confirm_info)

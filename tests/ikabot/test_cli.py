@@ -1118,3 +1118,73 @@ def test_tasks_logs_filters_email_player_task_id_and_friendly_world(tmp_path, mo
             assert not any(r["raw_message"] == "follow-bob-skip" for r in live_recs)
     finally:
         _TASK_REGISTRY.pop("_test_cli_log_filter", None)
+
+
+def test_executor_stop_force_recycled_unrelated_pid_reports_cleaned_stale(tmp_path, monkeypatch):
+    """When stop_executor(force=True) refuses to kill a recycled unrelated PID and
+    removes stale executor.json, CLI must exit 0 reporting stale cleanup rather than
+    telling the user to 'Retry with --force.'"""
+    from unittest.mock import MagicMock
+    from ikabot.executor.protocol import PROTOCOL_VERSION, read_executor_info, write_executor_info
+
+    data_dir = tmp_path / "stale_recycled"
+    data_dir.mkdir()
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 88881,
+            "host": "127.0.0.1",
+            "port": 59993,
+            "authkey": "c" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=data_dir,
+    )
+    unrelated_proc = MagicMock()
+    unrelated_proc.status.return_value = "running"
+    unrelated_proc.is_running.return_value = True
+    unrelated_proc.cmdline.return_value = ["/usr/bin/firefox", "--profile", "default"]
+    unrelated_proc.create_time.return_value = 2000.0
+
+    with (
+        patch("ikabot.executor.protocol.psutil.Process", return_value=unrelated_proc),
+        patch("ikabot.executor.daemon.psutil.Process", return_value=unrelated_proc),
+        patch("ikabot.executor.daemon._send_oneshot", return_value=None),
+    ):
+        code, out, err = _invoke_cli(
+            ["executor", "stop", "--force", "--timeout", "0.1", "--data-dir", str(data_dir), "--json"]
+        )
+
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["status"] == "ok"
+    assert payload["running"] is False
+    assert payload["stopped"] is False
+    assert "stale executor.json" in payload["message"]
+    assert read_executor_info(data_dir=data_dir) is None
+    unrelated_proc.terminate.assert_not_called()
+    unrelated_proc.kill.assert_not_called()
+
+    # If executor.json is still present when --force is passed, omit 'Retry with --force.'
+    write_executor_info(
+        {
+            "version": PROTOCOL_VERSION,
+            "pid": 88882,
+            "host": "127.0.0.1",
+            "port": 59994,
+            "authkey": "d" * 64,
+            "started_at": 1000.0,
+        },
+        data_dir=data_dir,
+    )
+    with (
+        patch("ikabot.cli.is_executor_running", return_value={"pid": 88882}),
+        patch("ikabot.cli.is_pid_alive", return_value=True),
+        patch("ikabot.cli.stop_executor", return_value=False),
+    ):
+        code, out, err = _invoke_cli(
+            ["executor", "stop", "--force", "--timeout", "0.1", "--data-dir", str(data_dir), "--json"]
+        )
+
+    assert code == 1
+    assert "Retry with --force" not in (out + err)
