@@ -24,7 +24,6 @@ from ikabot.helpers.getJson import getCity
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.pedirInfo import chooseCity, format_city_choices, getIdsOfCities
 from ikabot.helpers.planRoutes import *
-from ikabot.helpers.resources import getAvailableResources
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.tui import (
     Field,
@@ -33,7 +32,6 @@ from ikabot.helpers.tui import (
     tui_construction_planner,
     tui_form,
     tui_message,
-    tui_multi_select,
     tui_select,
 )
 from ikabot.helpers.varios import *
@@ -615,54 +613,6 @@ def raise_reducer(reducers, building_type):
         reducers[i] = min(50, reducers[i] + 1)
 
 
-async def getResourcesNeeded(session, city, building, current_level, final_level, simulated_reducers=None, time_reduction=0.0):
-    """
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    city : dict
-    building : dict
-    current_level : int
-    final_level : int
-    simulated_reducers : list[int]
-        updated with the levels of the building, if it is a cost reducer
-    time_reduction : float
-        fraction of the construction time removed by the Chronoforge
-
-    Returns
-    -------
-    costs_per_material : list[int]
-    """
-    levels = await level_table(session, city, building["building"])
-    factor = await research_cost_factor(session, city)
-    reducers = getCostsReducers(city) if simulated_reducers is None else simulated_reducers
-
-    final_costs = [0] * len(materials_names)
-    construction_times = []
-    levels_to_upgrade = 0
-    for lv in sorted(levels):
-        if lv <= current_level:
-            continue
-        if lv > final_level:
-            break
-        levels_to_upgrade += 1
-        level_time = levels[lv]["time"]
-        if level_time is not None:
-            # The help table shows base times, apply the Chronoforge of the city.
-            # Keep full durations otherwise: optional speedups may be unavailable or rejected.
-            construction_times.append(int(round(level_time * (1 - time_reduction))))
-        costs = level_cost(levels[lv]["costs"], factor, reducers)
-        final_costs = [total + cost for total, cost in zip(final_costs, costs)]
-        raise_reducer(reducers, building["building"])
-
-    # the help table ends at the building's last level: the caller decides what to do when
-    # fewer levels than asked are left
-    building["levelsAvailable"] = levels_to_upgrade
-    building["constructionTime"] = sum(construction_times)
-    building["constructionTimes"] = construction_times
-    return final_costs
-
-
 def _round_up_resources(amount):
     if amount < 1000:
         return math.ceil(amount / 100) * 100
@@ -729,155 +679,6 @@ async def sendResourcesNeeded(session, destination_city_id, city_origins, missin
         msg = "Error in:\n{}\nCause:\n{}".format(info, traceback.format_exc())
         await sendToBot(session, msg)
         # no s.logout() because this is a child task
-
-
-async def chooseResourceProviders(session, cities_ids, cities, city_id, resource, missing):
-    """
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    cities_ids : list[str]
-    cities : dict[str, dict]
-    city_id : str
-    resource : int
-    missing : int
-
-    Returns
-    -------
-    (origin_cities, send_resources_flag, expand_flag) : tuple
-        origin_cities is None if the user cancelled.
-    """
-    send_resources_flag = True
-    expand_flag = True
-    res_name = materials_names[resource]
-    tradegood_initials = [material_name[0] for material_name in materials_names]
-
-    candidates = []
-    for cid in cities_ids:
-        if str(cid) == str(city_id):
-            continue
-        html = await session.get(city_url + str(cid))
-        city_data = getCity(html)
-        available = city_data["availableResources"][resource]
-        if available <= 0:
-            continue
-        candidates.append((cid, city_data, available))
-
-    origin_cities = []
-    total_available = 0
-    if candidates:
-        max_name = max(len(cities[cid]["name"]) for cid, _, _ in candidates)
-        choices = []
-        for cid, city_data, available in candidates:
-            tradegood_initial = tradegood_initials[int(cities[cid]["tradegood"])]
-            pad = " " * (max_name - len(cities[cid]["name"]) + 2)
-            is_producer = int(cities[cid]["tradegood"]) == int(resource)
-            label = (
-                f"{cities[cid]['name']}{pad}({tradegood_initial})  "
-                f"{addThousandSeparator(available)} available"
-            )
-            choices.append((city_data, label, is_producer))
-
-        selected = await tui_multi_select(
-            f"Select {res_name} Provider Cities",
-            choices,
-            subtitle=(
-                f"Need {addThousandSeparator(missing)} {res_name.lower()} — "
-                "toggle provider cities with [Space]"
-            ),
-            allow_cancel=True,
-            require_one=False,
-            confirm_label="Use Selected",
-        )
-        if selected is None:
-            return None, False, False
-
-        origin_cities = list(selected)
-        total_available = sum(c["availableResources"][resource] for c in origin_cities)
-        if total_available >= missing:
-            return origin_cities, send_resources_flag, expand_flag
-
-    # Not enough resources selected (or no candidate cities had any)
-    shortfall_info = (
-        f"Missing: {addThousandSeparator(missing)} {res_name.lower()} | "
-        f"Selected available: {addThousandSeparator(total_available)}"
-    )
-    if len(origin_cities) > 0:
-        send_anyway = await tui_confirm(
-            f"Insufficient {res_name}",
-            "There are not enough resources across the selected cities.\n"
-            "Send the selected resources anyway?",
-            default=True,
-            info=shortfall_info,
-        )
-        if send_anyway is None:
-            return None, False, False
-        if not send_anyway:
-            send_resources_flag = False
-
-    expand_anyway = await tui_confirm(
-        f"Insufficient {res_name}",
-        "There are not enough resources.\nTry to expand the building anyway?",
-        default=False,
-        info=shortfall_info,
-    )
-    if expand_anyway is None:
-        return None, False, False
-    if not expand_anyway:
-        expand_flag = False
-
-    return origin_cities, send_resources_flag, expand_flag
-
-
-async def sendResourcesMenu(session, city_id, missing):
-    """
-    Parameters
-    ----------
-    session : ikabot.web.session.Session
-    city_id : str
-    missing : list[int]
-
-    Returns
-    -------
-    (origins, expand_flag) : tuple
-        expand_flag is None if the user cancelled.
-    """
-    cities_ids, cities = await getIdsOfCities(session)
-    origins = {}
-
-    send_resources_flag = True
-    expand_flag = True
-
-    # for each missing resource, choose providers
-    for resource in range(len(missing)):
-        if missing[resource] <= 0:
-            continue
-
-        origin_cities, current_send_resources, current_expand = await chooseResourceProviders(
-            session, cities_ids, cities, city_id, resource, missing[resource]
-        )
-        if origin_cities is None:
-            return None, None
-        send_resources_flag = current_send_resources
-        expand_flag = current_expand
-        if send_resources_flag is False and expand_flag:
-            await tui_message(
-                "Construction List",
-                "The building will be expanded if possible (without sending resources).",
-                level="info",
-            )
-            return None, expand_flag
-        elif send_resources_flag is False:
-            return None, expand_flag
-        origins[resource] = origin_cities
-
-    if expand_flag:
-        summary = "The resources will be sent and the building will be expanded if possible."
-    else:
-        summary = "The resources will be sent (building will not be expanded)."
-    await tui_message("Resource Transport Configured", summary, level="success")
-
-    return origins, expand_flag
 
 
 _hash_cache = {}
@@ -1619,30 +1420,6 @@ async def do_it(session, city_id=None, buildings=None, transport=None, expand=Tr
                 t.cancel()
         if shipment_tasks:
             await asyncio.gather(*shipment_tasks, return_exceptions=True)
-
-
-def _formatUpgradeSummary(target, final_level, resourcesNeeded, times, missing=None, chronos_note=""):
-    lines = [
-        "Materials needed for {} ({}lv {:d} -> {:d}):".format(
-            target["name"], "new, " if target["new"] else "", target["level"], final_level
-        )
-    ]
-    for i, name in enumerate(materials_names):
-        amount = resourcesNeeded[i]
-        if amount == 0:
-            continue
-        lines.append("- {}: {}".format(name, addThousandSeparator(max(0, amount))))
-    if times:
-        lines.append("Construction time: {}".format(daysHoursMinutes(sum(times))))
-    if chronos_note:
-        lines.append(chronos_note)
-    if missing and sum(missing) > 0:
-        lines.append("")
-        lines.append("Missing:")
-        for r, name in enumerate(materials_names):
-            if missing[r] > 0:
-                lines.append("- {} of {}".format(addThousandSeparator(missing[r]), name.lower()))
-    return "\n".join(lines)
 
 
 def _city_label(city):
