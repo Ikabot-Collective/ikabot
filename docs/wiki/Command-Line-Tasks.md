@@ -118,6 +118,13 @@ Set-Content -Encoding utf8 alert.json '{"minutes": 20}'
 ikabot --task=alertAttacks --config=@alert.json
 ```
 
+### When the config is checked
+
+The config is checked before the task starts: its values, and also the game, for example that the cities are yours. If something is wrong, the task does not start and the error says why.
+
+- **From the command line**, the check always reads the game at that moment. The list of your cities is read once per launch, however many cities the config has.
+- **From the menu**, the same check runs on what you chose. For `autoPirate` it uses the cities the menu has just read, so the same pages are not requested twice. If the form was open for more than two minutes, they are read again.
+
 ---
 
 ## Finding your city ids

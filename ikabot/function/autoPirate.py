@@ -98,6 +98,14 @@ def extract_captcha_image(html):
             return None
     return None
 
+async def running_autoPirate(session):
+    """Returns the autoPirate task this account has running, or None"""
+    for process in await updateProcessListAsync(session):
+        if process["action"] == "autoPirate":
+            return process
+    return None
+
+
 async def prepare_autoPirate(
     session,
     pirateCount,
@@ -169,11 +177,9 @@ async def prepare_autoPirate(
 
     # missions are shared by the whole account: a second task would wait for the first one's
     # missions and then race it for the fortress (scoped strictly to session's account_key)
-    running = [
-        p for p in await updateProcessListAsync(session) if p["action"] == "autoPirate"
-    ]
+    running = await running_autoPirate(session)
     if running:
-        raise ValueError("autoPirate is already running for this account (pid {})".format(running[0]["pid"]))
+        raise ValueError("autoPirate is already running for this account (pid {})".format(running["pid"]))
 
     # the hardest mission needs the highest fortress level
     piracy_cities = await getPiracyCities(session, max(missions))
@@ -191,7 +197,7 @@ async def prepare_autoPirate(
     return config
 
 
-@task("autoPirate", prepare=prepare_autoPirate)
+@task("autoPirate", prepare=prepare_autoPirate, prepare_in_menu=True)
 async def do_pirate_missions(
     session,
     pirateCount,
@@ -388,6 +394,15 @@ async def autoPirate(session, event, stdin_fd, predetermined_input):
         )
     else:
         decaptcha_info = f"{bcolors.GREEN}[SUCCESS]{bcolors.ENDC} You are using local decaptcha!"
+
+    running = await running_autoPirate(session)
+    if running:
+        await tui_message(
+            "Auto Pirate",
+            "autoPirate is already running for this account (Task ID: {}).".format(running["pid"]),
+            level="warning",
+        )
+        return None
 
     initial_fortresses = await getPiracyCities(session, 1)
     if not initial_fortresses:

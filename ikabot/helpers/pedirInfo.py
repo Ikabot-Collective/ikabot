@@ -11,6 +11,7 @@ from typing import Any, List, Mapping, Sequence, Tuple
 
 from ikabot import config
 from ikabot.config import *
+from ikabot.executor.context import preparing_config
 from ikabot.helpers.getJson import *
 from ikabot.helpers.gui import *
 from ikabot.helpers.varios import decodeUnicodeEscape
@@ -524,7 +525,8 @@ async def getIdsOfCities(session, all=False):
     """
     global cities_cache, ids_cache, menu_cities
     ak = _account_cache_key(session)
-    force_refresh = getattr(session, "padre", True) is False
+    # running tasks always read it again, so they notice new cities
+    force_refresh = getattr(session, "padre", True) is False and not preparing_config.get()
 
     with _cache_lock:
         # Preserve backwards compatibility with callers that clear pedirInfo.ids_cache = None

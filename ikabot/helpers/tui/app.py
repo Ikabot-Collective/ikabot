@@ -32,8 +32,10 @@ from ikabot.executor.protocol import (
     account_key_to_list,
     normalize_account_key,
 )
+from ikabot.executor.tasks import validate_task_config
 from ikabot.function.checkForUpdate import checkForUpdate
 from ikabot.helpers import gui
+from ikabot.helpers.decorators import _TASK_REGISTRY
 from ikabot.helpers.gui import bcolors, clear
 from ikabot.helpers.logging import getLogger
 from ikabot.helpers.tui.components import (
@@ -1570,8 +1572,13 @@ class IkabotTUI:
 
         is_async_fn = inspect.iscoroutinefunction(fn)
         sync_client: Optional[ExecutorClient] = None
+        task_name = getattr(fn, "_task_name", None) or getattr(fn, "__name__", "")
+        task_func = _TASK_REGISTRY.get(task_name)
+        prepare_in_menu = is_async_fn and getattr(task_func, "prepare_in_menu", False)
         if is_async_fn:
             proxy: Any = self.make_async_proxy_session(ak)
+            if prepare_in_menu:
+                proxy.rememberCityPages()
         else:
             sync_client, proxy = await asyncio.to_thread(self.make_sync_proxy_session, ak)
 
@@ -1705,7 +1712,6 @@ class IkabotTUI:
                 await self.refresh()
             return None
 
-        task_name = getattr(fn, "_task_name", None) or getattr(fn, "__name__", "")
         if get_tui_output() is not None:
             loading_msg = (
                 f"Starting {len(configs)} {task_name} tasks..."
@@ -1718,15 +1724,26 @@ class IkabotTUI:
         errors: List[str] = []
         for cfg in configs:
             clean_config = {k: v for k, v in cfg.items() if k != "session"}
+            start_options: Dict[str, Any] = {}
             try:
+                if prepare_in_menu:
+                    clean_config = validate_task_config(task_name, task_func, clean_config)
+                    new_config = await task_func.prepare(proxy, **clean_config)
+                    if new_config is not None:
+                        clean_config = new_config
+                    start_options["prepared"] = True
                 started_item = await self.client.start_task(
                     task=task_name,
                     config=clean_config,
                     account_key=ak,
+                    **start_options,
                 )
                 started_list.append(started_item)
-            except RPCError as exc:
+            except (RPCError, ValueError) as exc:
                 errors.append(str(exc))
+            except Exception as exc:
+                logger.error("Failed to prepare %s", task_name, exc_info=True)
+                errors.append("{}: {}".format(type(exc).__name__, exc))
 
         if not started_list:
             err_text = "; ".join(errors)

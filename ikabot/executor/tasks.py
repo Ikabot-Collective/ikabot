@@ -24,6 +24,7 @@ from ikabot.executor.context import (
     current_player,
     current_task_id,
     current_task_manager,
+    preparing_config,
 )
 from ikabot.executor.protocol import (
     is_pid_alive,
@@ -528,36 +529,42 @@ class TaskManager:
         *,
         custom_path: Optional[str] = None,
         action_label: Optional[str] = None,
+        prepared: bool = False,
     ) -> TaskRecord:
-        """Resolve, validate, optionally prepare, and start a registered @task."""
+        """Resolve, validate, optionally prepare, and start a registered @task.
+
+        ``prepared``: the menu already ran the task's ``prepare`` on this config."""
         canonical_name, task_func = resolve_task(task_name, custom_path=custom_path)
         clean_config = validate_task_config(canonical_name, task_func, config or {})
 
         prepare = getattr(task_func, "prepare", None)
-        if prepare is not None:
+        if prepare is not None and not prepared:
             ak = session_account_key(session)
             tok_player = current_player.set(getattr(session, "username", None))
             tok_ak = current_account_key.set(ak)
             tok_tm = current_task_manager.set(self)
+            tok_preparing = preparing_config.set(True)
             try:
                 try:
+                    # the city list is read once per launch
                     from ikabot.helpers import pedirInfo
 
                     pedirInfo.clear_city_cache(session)
                 except Exception:
                     pass
                 if inspect.iscoroutinefunction(prepare):
-                    prepared = await prepare(session, **clean_config)
+                    new_config = await prepare(session, **clean_config)
                 else:
                     loop = asyncio.get_running_loop()
                     sync_session = self._wrap_sync_session(session, loop)
-                    prepared = await asyncio.to_thread(prepare, sync_session, **clean_config)
+                    new_config = await asyncio.to_thread(prepare, sync_session, **clean_config)
             finally:
+                preparing_config.reset(tok_preparing)
                 current_task_manager.reset(tok_tm)
                 current_account_key.reset(tok_ak)
                 current_player.reset(tok_player)
-            if prepared is not None:
-                clean_config = validate_task_config(canonical_name, task_func, prepared)
+            if new_config is not None:
+                clean_config = validate_task_config(canonical_name, task_func, new_config)
 
         return await self.start_task(
             session,

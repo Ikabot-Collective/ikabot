@@ -17,6 +17,7 @@ import base64
 from collections import deque
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -558,8 +559,11 @@ class AsyncExecutorClient:
         account_key: Optional[Any] = None,
         custom_path: Optional[str] = None,
         action_label: Optional[str] = None,
+        prepared: bool = False,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"task": task, "config": config or {}}
+        if prepared:
+            params["prepared"] = True
         if email is not None:
             params["email"] = email
         if world is not None:
@@ -1057,8 +1061,11 @@ class ExecutorClient:
         account_key: Optional[Any] = None,
         custom_path: Optional[str] = None,
         action_label: Optional[str] = None,
+        prepared: bool = False,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"task": task, "config": config or {}}
+        if prepared:
+            params["prepared"] = True
         if email is not None:
             params["email"] = email
         if world is not None:
@@ -1181,8 +1188,17 @@ class ExecutorClient:
 # AsyncProxySession & SyncProxySession
 # ---------------------------------------------------------------------------
 
+def _is_action(url: str, *params: Optional[Dict[str, Any]]) -> bool:
+    return re.search(r"(^|[?&])action=", url) is not None or any(
+        "action" in p for p in params if p
+    )
+
+
 class AsyncProxySession:
     """Async Session-compatible proxy delegating operations over AsyncExecutorClient."""
+
+    # how long a city page read by a menu can be used again, in seconds
+    CITY_PAGES_MAX_AGE = 120
 
     def __init__(
         self,
@@ -1216,7 +1232,27 @@ class AsyncProxySession:
         self._task_id = task_id
         self._last_status: str = ""
         self._bg_tasks: Set[asyncio.Task] = set()
+        self._city_pages: Optional[Dict[str, Tuple[float, str]]] = None
+        self._city_to_open: Optional[str] = None
         self.logger = getLogger(__name__)
+
+    def rememberCityPages(self) -> None:
+        """Keep the city pages read from now on and return them again instead of asking the
+        game for them, until they are ``CITY_PAGES_MAX_AGE`` seconds old or this session
+        does an action in the game."""
+        self._city_pages = {}
+        self._city_to_open = None
+
+    def _forget_city_pages(self) -> None:
+        if self._city_pages is not None:
+            self._city_pages = {}
+
+    async def _open_pending_city(self) -> None:
+        """Reading a city also selects it in the game, and other pages show the selected
+        city: when its page was not asked for again, select it before the next request."""
+        url, self._city_to_open = self._city_to_open, None
+        if url is not None:
+            await self._executor_client.session_http(self.account_key, "GET", url)
 
     def _schedule_async_task_update(
         self,
@@ -1254,6 +1290,19 @@ class AsyncProxySession:
         noQuery: bool = False,
         **_kwargs: Any,
     ) -> Union[str, ProxyResponse]:
+        remember = (
+            self._city_pages is not None
+            and re.fullmatch(re.escape(config.city_url) + r"\d+", url) is not None
+            and not (params or ignoreExpire or noIndex or fullResponse or noQuery or _kwargs)
+        )
+        if remember:
+            read_at, page = self._city_pages.get(url, (0.0, None))
+            if page is not None and time.monotonic() - read_at < self.CITY_PAGES_MAX_AGE:
+                self._city_to_open = url
+                return page
+            self._city_to_open = None
+        else:
+            await self._open_pending_city()
         res = await self._executor_client.session_http(
             self.account_key,
             "GET",
@@ -1265,6 +1314,10 @@ class AsyncProxySession:
             no_query=noQuery,
             allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
+        if remember:
+            self._city_pages[url] = (time.monotonic(), res.get("text", ""))
+        elif _is_action(url, params):
+            self._forget_city_pages()
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
     async def post(
@@ -1278,6 +1331,7 @@ class AsyncProxySession:
         noQuery: bool = False,
         **_kwargs: Any,
     ) -> Union[str, ProxyResponse]:
+        await self._open_pending_city()
         res = await self._executor_client.session_http(
             self.account_key,
             "POST",
@@ -1290,6 +1344,8 @@ class AsyncProxySession:
             no_query=noQuery,
             allow_redirects=_extract_allow_redirects(_kwargs, default=True),
         )
+        if _is_action(url, params, payloadPost):
+            self._forget_city_pages()
         return ProxyResponse(res) if fullResponse else res.get("text", "")
 
     async def raw_request(
@@ -1308,6 +1364,8 @@ class AsyncProxySession:
             if "follow_redirects" in _kwargs and _kwargs["follow_redirects"] is not None
             else bool(allow_redirects)
         )
+        await self._open_pending_city()
+        self._forget_city_pages()
         res = await self._executor_client.session_http(
             self.account_key,
             method,
