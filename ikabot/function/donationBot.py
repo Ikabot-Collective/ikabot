@@ -60,12 +60,13 @@ async def _get_donation_config(cities, donate_method, cityId, *, all_cities=Fals
     target = await tui_select(
         "Donation Bot — Target",
         [
-            ("resource", "Forest (Saw mill)"),
-            ("tradegood", "Luxury mine (Tradegood)"),
-            ("both", "Both (split 50/50)"),
-            ("none", "None (disable donation)"),
+            ("resource", "(f) Forest (Saw mill)"),
+            ("tradegood", "(t) Luxury mine (Tradegood)"),
+            ("both", "(b) Both (split 50/50)"),
+            ("none", "(n) None (disable donation)"),
         ],
         subtitle=subtitle,
+        shortcuts=["f", "t", "b", "n"],
     )
     if target is None:
         return None

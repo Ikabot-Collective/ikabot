@@ -304,6 +304,7 @@ async def chooseIsland(islands):
         subtitle="Which miracle do you want to activate?",
         allow_cancel=True,
         cancel_label="Back",
+        shortcuts=letters,
     )
 
 
