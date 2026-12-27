@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.constructionList import (
     do_it,
+    estimate_first_levels,
     plan_steps,
     prepare_constructionList,
     resolve_targets,
@@ -87,6 +88,24 @@ class TestPlan(CostsTestCase):
     async def test_a_new_building_is_planned_from_level_one(self):
         _, plan = await self.plan([{"building": "museum", "upgradeTo": 3}])
         self.assertEqual([(s["target"], s["level"]) for s in plan["steps"]], [(0, 1), (0, 2), (0, 3)])
+
+
+class TestSecondBuilding(CostsTestCase):
+    """with a warehouse at level 43, the help table of the game goes from level 40 to 89"""
+    def test_the_levels_the_game_does_not_show_are_estimated(self):
+        def real(lv):
+            return {"costs": [round(1000 * 1.2 ** lv) - 1000, 0, round(600 * 1.2 ** lv) - 600, 0, 0], "time": round(500 * 1.15 ** lv)}
+        levels = {lv: real(lv) for lv in range(40, 90)}
+        estimate_first_levels(levels)
+        self.assertEqual(sorted(levels), list(range(1, 90)))
+        self.assertEqual((levels[40], levels[39]["estimated"]), (real(40), True))
+        for i in (0, 2):
+            total, expected = (sum(table[lv]["costs"][i] for lv in range(1, 40)) for table in (levels, {lv: real(lv) for lv in range(1, 40)}))
+            # never short: the shipments are worked out with this
+            self.assertTrue(expected <= total <= expected * 1.1, (total, expected))
+        whole = table(last=50)
+        estimate_first_levels(whole)
+        self.assertEqual(whole, table(last=50))
 
 
 class TestCostReducers(CostsTestCase):
@@ -201,8 +220,8 @@ class TestPrepareConstructionList(CostsTestCase):
 
 
 class TaskTestCase(CostsTestCase):
-    async def run_task(self, task, **config):
-        state = city()
+    async def run_task(self, task, state=None, **config):
+        state = state or city()
         sent, done = [], []
         session = MagicMock()
         session.get = AsyncMock(return_value="<html></html>")
@@ -211,6 +230,11 @@ class TaskTestCase(CostsTestCase):
             state["position"][target["position"]] = building(target["position"], target["building"], target["name"], 0, busy=True)
             done.append(("build", target["position"], waiting))
             return True
+
+        async def finish(session, city_id, *a):
+            for b in state["position"]:
+                if b["isBusy"]:
+                    b.update(level=b["level"] + 1, isBusy=False)
 
         async def expand(session, city_id, b, waiting, queue, delay):
             done.append(("expand", b["position"], b["upgradeTo"], waiting))
@@ -225,6 +249,7 @@ class TaskTestCase(CostsTestCase):
                 patch("ikabot.function.constructionList.setInfoSignal"), \
                 patch("ikabot.function.constructionList.sendToBot", new_callable=AsyncMock), \
                 patch("ikabot.function.constructionList.sendResourcesNeeded", new_callable=AsyncMock, side_effect=record_send), \
+                patch("ikabot.function.constructionList.waitForConstruction", new_callable=AsyncMock, side_effect=finish), \
                 patch("ikabot.function.constructionList.build_new", new_callable=AsyncMock, side_effect=build), \
                 patch("ikabot.function.constructionList.expandBuilding", new_callable=AsyncMock, side_effect=expand):
             await task.__wrapped__(session, city_id="111", **config)
@@ -247,6 +272,24 @@ class TestConstructionTask(TaskTestCase):
         _, done = await self.run_task(do_it, order="time", buildings=[{"position": 3, "upgradeTo": 8},
                                                                       {"position": 2, "building": "museum", "upgradeTo": 2}])
         self.assertEqual(done, [("build", 2, False), ("expand", 2, 2, False), ("expand", 3, 8, False)])
+
+    async def test_a_second_building_is_built_before_its_costs_are_read(self):
+        state = city()
+        state["position"][3]["level"] = 43
+        hidden = {lv: dict(row, costs=[900, 0, 0, 0, 0], estimated=True) if lv < 40 else row
+                  for lv, row in table([300, 0, 0, 0, 0], last=89).items()}
+
+        def shown(session, c, kind):
+            # the table goes from level 1 once the city has a warehouse at level 1
+            lowest = min(b["level"] for b in state["position"] if b["building"] == "warehouse")
+            return hidden if lowest > 4 else table([300, 0, 0, 0, 0], last=50)
+
+        with patch("ikabot.function.constructionList.level_table", new_callable=AsyncMock, side_effect=shown):
+            sent, done = await self.run_task(do_it, state=state, transport={"origins": {"wood": ["222"]}},
+                                             buildings=[{"position": 2, "building": "warehouse", "upgradeTo": 6}])
+        self.assertEqual(done, [("build", 2, False), ("expand", 2, 6, True)])
+        # levels 2 to 6 at their real cost, with the 1000 of the city
+        self.assertEqual(sent, [({0: ["222"]}, [500, 0, 0, 0, 0])])
 
     async def test_cancels_shipment_tasks_cleanly_on_cancellation(self):
         state = city()
