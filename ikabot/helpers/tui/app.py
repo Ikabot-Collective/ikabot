@@ -38,6 +38,7 @@ from ikabot.helpers import gui
 from ikabot.helpers.decorators import _TASK_REGISTRY
 from ikabot.helpers.gui import bcolors, clear
 from ikabot.helpers.logging import getLogger
+from ikabot.helpers.pedirInfo import clear_city_cache
 from ikabot.helpers.tui.components import (
     TUI_STYLE,
     _format_header_bar,
@@ -1579,6 +1580,7 @@ class IkabotTUI:
             proxy: Any = self.make_async_proxy_session(ak)
             if prepare_in_menu:
                 proxy.rememberCityPages()
+                clear_city_cache(ak)  # the menu may have been open since before a city changed
         else:
             sync_client, proxy = await asyncio.to_thread(self.make_sync_proxy_session, ak)
 

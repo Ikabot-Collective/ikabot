@@ -6,12 +6,17 @@ import pytest
 
 from ikabot.client import AsyncProxySession
 from ikabot.helpers.decorators import _TASK_REGISTRY, configurator, task
+from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.tui.app import IkabotTUI
 
 ACCOUNT = ("a@example.com", "Alice", "1", "en")
 CITY_1 = "view=city&cityId=1"
 CITY_2 = "view=city&cityId=2"
 MARKET = "view=branchOffice&actionRequest=REQUESTID"
+MAIN_PAGE = (
+    r"relatedCityData: JSON.parse('{\"city_1\":{\"id\":1,\"name\":\"A\",\"relationship\":\"ownCity\"},"
+    r"\"additionalInfo\":1}')"
+)
 
 
 class FakeGame:
@@ -22,6 +27,8 @@ class FakeGame:
 
     async def session_http(self, account_key, method, url="", **kwargs):
         self.asked.append(url)
+        if url == "":
+            return {"text": MAIN_PAGE}
         return {"text": "{} #{}".format(url, len(self.asked))}
 
 
@@ -113,6 +120,7 @@ def _launch(count):
     tui = IkabotTUI(client=client, auto_start=False)
 
     async def prepare(session, count):
+        await getIdsOfCities(session)
         await session.get(CITY_1)
         if count < 1:
             raise ValueError("count must be at least 1")
@@ -124,6 +132,7 @@ def _launch(count):
 
     @configurator
     async def _menu_prepare(session, event, stdin_fd, predetermined_input):
+        await getIdsOfCities(session)
         await session.get(CITY_1)
         return {"session": session, "count": count}
 
@@ -135,10 +144,11 @@ def _launch(count):
 
 
 def test_the_menu_prepares_the_config_without_repeating_requests():
-    asked, start_task = _launch(3)
-    assert asked == [CITY_1]
-    assert start_task.await_args.kwargs["config"] == {"count": 6}
-    assert start_task.await_args.kwargs["prepared"] is True
+    for _ in range(2):  # the second time, the city list is not the one of the first
+        asked, start_task = _launch(3)
+        assert asked == ["", CITY_1]
+        assert start_task.await_args.kwargs["config"] == {"count": 6}
+        assert start_task.await_args.kwargs["prepared"] is True
 
 
 def test_the_menu_does_not_start_a_task_with_a_wrong_config(monkeypatch):

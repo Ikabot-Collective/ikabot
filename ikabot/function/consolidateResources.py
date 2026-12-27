@@ -71,7 +71,7 @@ async def prepare_consolidateResources(session, limits, sourceCityIds, destinati
     }
 
 
-@task("consolidateResources", prepare=prepare_consolidateResources)
+@task("consolidateResources", prepare=prepare_consolidateResources, prepare_in_menu=True)
 async def do_it(session, limits, sourceCityIds, destinationCityId, intervalInHours=1, shipType=SHIP_TYPE_TRADE_SHIPS):
     """
     Parameters

@@ -466,7 +466,7 @@ async def prepare_tavernManager(session, run_hours, cities_ids=None, cities=None
     }
 
 
-@task("tavernManager", prepare=prepare_tavernManager)
+@task("tavernManager", prepare=prepare_tavernManager, prepare_in_menu=True)
 async def do_tavernManager(session, run_hours, cities_ids=None, cities=None, notification_mode=2, check_now=True):
     """
     Parameters

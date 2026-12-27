@@ -142,7 +142,7 @@ async def prepare_activateShrine(session, godids, mode, times=0, selected_gods=N
     }
 
 
-@task("activateShrine", prepare=prepare_activateShrine)
+@task("activateShrine", prepare=prepare_activateShrine, prepare_in_menu=True)
 async def do_it(session, godids, mode, times=0, selected_gods=None, wait_time=WAIT_TIME):
     """
     Parameters
