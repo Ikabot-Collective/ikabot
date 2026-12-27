@@ -247,6 +247,8 @@ Status: `Buying 3.000 marble for Alpha: waiting for free ships` while no ship is
 
 Builds and expands the buildings of a city, one level after another, and can send the resources they lack from your other cities. An empty place gets a new building, which is then expanded up to the level asked. When it starts, the task works out what every level costs (with your research and the cost reducers of the city, also the ones it is going to expand), in the order the levels will be built, and what the city lacks for each, with the resources it has at that moment.
 
+The game does not show the costs of the first levels of a building when the city already has another one of the same kind at a high level, e.g. a second warehouse next to one at level 43. The menu shows an estimate then (up to about 10% more than the real costs), and the task builds level 1 before anything else in the list, reads the real costs and only then sends the resources. If the city cannot pay for level 1, the resources are sent first, worked out with the estimate.
+
 ### Settings
 
 | Setting | Type | Default | Values |

@@ -548,7 +548,8 @@ async def level_table(session, city, building_type):
     Returns
     -------
     levels : dict[int, dict]
-        level -> {"costs": list[int], "time": seconds or None}
+        level -> {"costs": list[int], "time": seconds or None}, with "estimated" in the levels
+        the game does not show (see estimate_first_levels)
     """
     html_costs = await _getBuildingHelpTable(session, city, building_type)
 
@@ -577,7 +578,37 @@ async def level_table(session, city, building_type):
             cost = costs[i].replace(",", "").replace(".", "")
             level_costs[resource_index] += 0 if cost == "" else int(cost)
         levels[lv] = {"costs": level_costs, "time": _parseConstructionTime(match, time_units)}
+    estimate_first_levels(levels)
     return levels
+
+
+def estimate_first_levels(levels):
+    """Adds the levels before the first one of the help table. The table has 50 levels and starts a
+    few below the lowest building of that kind in the city: with a warehouse at level 43 it starts
+    at 40, and the costs of a second warehouse from level 1 are not there. Going down from the
+    first ones at their own rate gives between 3% less and 8% more than the real costs, so the
+    costs get 3% more: the shipments should not fall short
+    Parameters
+    ----------
+    levels : dict[int, dict]
+        from level_table, changed in place
+    """
+    first = min(levels, default=1)
+    if first == 1 or first + 1 not in levels:
+        return
+
+    def back(value, following, count, margin=1.0):
+        if not value or not following:
+            return value
+        return math.ceil(value * (value / following) ** count * margin)
+
+    start, following = levels[first], levels[first + 1]
+    for lv in range(1, first):
+        levels[lv] = {
+            "costs": [back(a, b, first - lv, 1.03) for a, b in zip(start["costs"], following["costs"])],
+            "time": back(start["time"], following["time"], first - lv),
+            "estimated": True,
+        }
 
 
 def level_cost(costs, research_factor, reducers):
@@ -1130,7 +1161,8 @@ async def plan_steps(session, city, targets, order="priority", time_reduction=0.
     plan : dict
         {"steps": [{"target" (index), "level", "time", "costs", "missing"}] in the order they
         will be built, "targets": [{"requested", "upgradeTo" (capped at the last level),
-        "costs", "missing", "times"}] in the order of targets}
+        "costs", "missing", "times", "estimated" (the game does not show the costs of all its
+        levels)}] in the order of targets}
     """
     cache = {} if cache is None else cache
     tables = cache.setdefault("tables", {})
@@ -1149,6 +1181,7 @@ async def plan_steps(session, city, targets, order="priority", time_reduction=0.
             "costs": [0] * len(materials_names),
             "missing": [0] * len(materials_names),
             "times": [],
+            "estimated": any(levels[lv].get("estimated") for lv in wanted),
         })
         for lv in wanted:
             level_time = levels[lv]["time"]
@@ -1303,6 +1336,41 @@ async def prepare_constructionList(session, city_id=None, buildings=None, transp
     return config
 
 
+async def build_first_levels(session, city_id, targets, plan):
+    """Builds level 1 of the new buildings whose costs the game does not show yet, because the city
+    has another one at a high level: with one at level 1, the help table starts at level 1
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+    city_id : str
+    targets : list[dict]
+        from resolve_targets
+    plan : dict
+        from plan_steps
+
+    Returns
+    -------
+    items : list[dict] or None
+        what is left to build, for resolve_targets, without the ones that could not be built;
+        None if there was nothing to build first
+    """
+    # without the resources for level 1, it waits for its shipment like the others
+    first = [target["position"] for target, summary in zip(targets, plan["targets"])
+             if target["new"] and summary["estimated"] and target["canAfford"]]
+    if not first:
+        return None
+    # the times of the levels, for the status, in the order they are built: these ones go first
+    times = sorted(plan["steps"], key=lambda step: step["level"] > 1 or targets[step["target"]]["position"] not in first)
+    construction_queue = [step["time"] or 0 for step in times]
+    failed = []
+    for target in targets:
+        if target["position"] in first and not await build_new(session, city_id, target, False, construction_queue, False):
+            failed.append(target["position"])
+    await waitForConstruction(session, city_id, 1, construction_queue)
+    return [{key: target[key] for key in ("position", "building", "upgradeTo", "transport")}
+            for target in targets if target["position"] not in failed]
+
+
 @task("constructionList", prepare=prepare_constructionList)
 async def do_it(session, city_id=None, buildings=None, transport=None, expand=True, order="priority", city_name=None,
                 shipments=None, expand_overall=None, wait_resources=None, construction_queue=None, total_time=None):
@@ -1336,6 +1404,14 @@ async def do_it(session, city_id=None, buildings=None, transport=None, expand=Tr
         return
     chronos_level, time_reduction = await getChronosForgeReduction(session, city)
     plan = await plan_steps(session, city, targets, order, time_reduction or 0.0)
+    left = await build_first_levels(session, str(city_id), targets, plan) if expand else None
+    if left is not None:
+        city = await getCityById(session, city_id)
+        targets = (await resolve_targets(session, city, left))[0] if left else []
+        if not targets:
+            session.setStatus("{}: nothing left to build".format(city["name"]))
+            return
+        plan = await plan_steps(session, city, targets, order, time_reduction or 0.0)
 
     construction_queue = [step["time"] or 0 for step in plan["steps"]]
     total_time = sum(construction_queue) + max(0, int(city.get("endUpgradeTime", 0)) - int(time.time()))
@@ -1479,7 +1555,7 @@ def _construction_breadcrumb(city, *, building=None, targets=None, order=None, i
     return "\n".join(sections)
 
 
-def _format_compact_upgrade_lines(resourcesNeeded, times, missing=None, chronos_note=""):
+def _format_compact_upgrade_lines(resourcesNeeded, times, missing=None, chronos_note="", estimated=False):
     lines = []
     cost_parts = [
         f"{name} {addThousandSeparator(max(0, amount))}"
@@ -1488,7 +1564,7 @@ def _format_compact_upgrade_lines(resourcesNeeded, times, missing=None, chronos_
     ]
     summary_parts = []
     if cost_parts:
-        summary_parts.append("Costs: " + ", ".join(cost_parts))
+        summary_parts.append(("Costs (ESTIMATED): " if estimated else "Costs: ") + ", ".join(cost_parts))
     if times:
         summary_parts.append("Time: " + daysHoursMinutes(sum(times)))
     if summary_parts:
@@ -1502,6 +1578,8 @@ def _format_compact_upgrade_lines(resourcesNeeded, times, missing=None, chronos_
             if missing[r] > 0
         ]
         lines.append("Missing: " + ", ".join(miss_parts))
+    if estimated:
+        lines.append("Estimated: the game hides the costs of the first levels of a second building.")
     return "\n".join(lines)
 
 
@@ -2047,6 +2125,7 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
                 summary["times"],
                 missing=missing,
                 chronos_note=chronos_note,
+                estimated=summary.get("estimated", False),
             )
 
             if cid not in origin_cities_by_dest:
@@ -2246,6 +2325,7 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
         total_time = sum(step["time"] or 0 for step in plan["steps"])
         active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
         total_time += max(0, active_time)
+        estimated = any(summary.get("estimated") for summary in plan["targets"])
 
         queued_lines = [
             f"  - {t['name']} (pos {t['position']}): {'new, ' if t.get('new') else ''}lv {t['level']} -> {t['upgradeTo']}"
@@ -2255,7 +2335,7 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
             f"City: {_city_label(city)}\n"
             f"Order: {order}\n"
             f"Expand buildings: {'Yes' if expand_overall else 'No (transport only)'}\n"
-            f"Total construction time: {daysHoursMinutes(total_time)}\n"
+            f"Total construction time: {daysHoursMinutes(total_time)}{' (estimated)' if estimated else ''}\n"
             + "\n".join(queued_lines)
         )
 
