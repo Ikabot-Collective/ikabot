@@ -37,6 +37,8 @@ current_cancel_event: ContextVar[Optional[threading.Event]] = ContextVar(
 current_task_manager: ContextVar[Optional[Any]] = ContextVar(
     "ikabot_task_manager", default=None
 )
+# True only while the config of a task is being checked, before the task starts
+preparing_config: ContextVar[bool] = ContextVar("ikabot_preparing_config", default=False)
 
 
 def get_current_task_id() -> int:

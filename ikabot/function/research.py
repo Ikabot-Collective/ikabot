@@ -312,7 +312,7 @@ async def prepare_research(session, cities_ids=None, qty=None, mode=None, experi
     return {"cities_ids": cities_ids, "qty": qty}
 
 
-@task("research", prepare=prepare_research)
+@task("research", prepare=prepare_research, prepare_in_menu=True)
 async def do_it(session, cities_ids=None, qty=None, mode=None, experiments=None, automatic=None, cities=None, info=""):
     """
     Parameters

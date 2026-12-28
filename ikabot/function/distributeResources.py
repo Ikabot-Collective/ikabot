@@ -113,7 +113,7 @@ async def prepare_distributeResources(session, resource, mode="even", cities_ids
     }
 
 
-@task("distributeResources", prepare=prepare_distributeResources)
+@task("distributeResources", prepare=prepare_distributeResources, prepare_in_menu=True)
 async def do_it(session, resource, mode="even", cities_ids=None, useFreighters=False, routes=None):
     """
     Parameters

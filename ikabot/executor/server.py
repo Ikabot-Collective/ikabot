@@ -582,6 +582,7 @@ class ExecutorServer:
                 config=params.get("config") or {},
                 custom_path=params.get("custom_path"),
                 action_label=params.get("action_label"),
+                prepared=bool(params.get("prepared", False)),
             )
             return {
                 "task_id": rec.task_id,

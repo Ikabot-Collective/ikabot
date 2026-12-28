@@ -118,7 +118,7 @@ async def prepare_modifyProduction(session, cities_ids=None, resources="both", p
     return {"cities_ids": await cities_config(session, cities_ids), "resources": text, "percentage": percentage, "overcharge": overcharge}
 
 
-@task("modifyProduction", prepare=prepare_modifyProduction)
+@task("modifyProduction", prepare=prepare_modifyProduction, prepare_in_menu=True)
 async def do_modifyProduction(session, cities_ids=None, resources="both", percentage=100, overcharge=False, show_results=False):
     """Sets the workers of the saw mill and/or the luxury good mine of each city
     Parameters
@@ -378,7 +378,7 @@ async def prepare_modifyAcademyWorkers(session, cities_ids=None, percentage=100,
     return {"cities_ids": cities_ids, "percentage": percentage}
 
 
-@task("modifyAcademyWorkers", prepare=prepare_modifyAcademyWorkers)
+@task("modifyAcademyWorkers", prepare=prepare_modifyAcademyWorkers, prepare_in_menu=True)
 async def do_modifyAcademyWorkers(session, cities_ids=None, percentage=100, show_results=False):
     """Sets the scientists of the academy of each city
     Parameters
@@ -548,7 +548,7 @@ async def prepare_modifyTempleWorkers(session, cities_ids=None, percentage=100, 
     return {"cities_ids": cities_ids, "percentage": percentage}
 
 
-@task("modifyTempleWorkers", prepare=prepare_modifyTempleWorkers)
+@task("modifyTempleWorkers", prepare=prepare_modifyTempleWorkers, prepare_in_menu=True)
 async def do_modifyTempleWorkers(session, cities_ids=None, percentage=100, show_results=False):
     """Sets the priests of the temple of each city
     Parameters
