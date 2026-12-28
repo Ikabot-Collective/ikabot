@@ -6,6 +6,7 @@ import json
 import math
 import os
 import struct
+import threading
 import zlib
 from pathlib import Path
 from operator import mul
@@ -50,6 +51,8 @@ _POOL_WORKERS = 0
 _LAST_SOLVE = 0.0
 _SOLVING = False
 _IDLE_TIMER = None
+_SOLVE_LOCK = threading.RLock()
+_ATEXIT_REGISTERED = False
 
 # Drop the pool, the seats and the weights after this many idle seconds. An
 # account that solved a captcha ten minutes ago should not still be holding
@@ -251,8 +254,9 @@ def _drop_pool():
 def _release_all():
     """Idle cleanup: workers, seats and weights."""
     global _WEIGHTS_CACHE
-    _drop_pool()
-    _WEIGHTS_CACHE = None
+    with _SOLVE_LOCK:
+        _drop_pool()
+        _WEIGHTS_CACHE = None
 
 
 def _idle_release():
@@ -263,13 +267,14 @@ def _idle_release():
     ~200 MB of weights for the lifetime of the task. With a hundred accounts
     that is the whole problem again."""
     import time
-    if _SOLVING or not _LAST_SOLVE:
-        _schedule_idle_release()      # busy or never used; look again later
-        return
-    if time.time() - _LAST_SOLVE >= _IDLE_TIMEOUT:
-        _release_all()
-    else:
-        _schedule_idle_release()
+    with _SOLVE_LOCK:
+        if _SOLVING or not _LAST_SOLVE:
+            _schedule_idle_release()      # busy or never used; look again later
+            return
+        if time.monotonic() - _LAST_SOLVE >= _IDLE_TIMEOUT:
+            _release_all()
+        else:
+            _schedule_idle_release()
 
 
 def _schedule_idle_release():
@@ -317,30 +322,36 @@ def _plan_workers():
 def _ensure_pool(weights):
     """Create a worker pool if the machine can afford one. Returns the number
     of workers, 0 when solving serially."""
-    global _SPAWN_POOL, _SPAWN_HAS_WINO, _POOL_WORKERS
-    if not USE_MULTIPROCESSING:
-        return 0
-    if _SPAWN_POOL is not None:
-        return _POOL_WORKERS
-    _init_mp()
-    if _MP_CTX is None:
-        return 0
-    try:
-        workers = _plan_workers()
-        if workers < 2:
+    global _SPAWN_POOL, _SPAWN_HAS_WINO, _POOL_WORKERS, _ATEXIT_REGISTERED
+    with _SOLVE_LOCK:
+        if not USE_MULTIPROCESSING:
             return 0
-        _SPAWN_POOL = _MP_CTX.Pool(workers, initializer=_init_spawn_wino,
-                                   initargs=(_pack_wino(weights),))
-        _SPAWN_HAS_WINO = True
-        _POOL_WORKERS = workers
-        import atexit
-        atexit.register(_drop_pool)
-        return workers
-    except Exception:
-        # Out of memory, out of handles, sandboxed multiprocessing -- solving
-        # in this process is always still possible.
-        _drop_pool()
-        return 0
+        if _SPAWN_POOL is not None:
+            return _POOL_WORKERS
+        _init_mp()
+        if _MP_CTX is None:
+            return 0
+        if _MP_FORK:
+            if threading.active_count() > 1:
+                _refresh_mp_context()
+        try:
+            workers = _plan_workers()
+            if workers < 2:
+                return 0
+            _SPAWN_POOL = _MP_CTX.Pool(workers, initializer=_init_spawn_wino,
+                                       initargs=(_pack_wino(weights),))
+            _SPAWN_HAS_WINO = True
+            _POOL_WORKERS = workers
+            if not _ATEXIT_REGISTERED:
+                import atexit
+                atexit.register(_drop_pool)
+                _ATEXIT_REGISTERED = True
+            return workers
+        except Exception:
+            # Out of memory, out of handles, sandboxed multiprocessing -- solving
+            # in this process is always still possible.
+            _drop_pool()
+            return 0
 
 
 def _physical_cores(logical):
@@ -374,22 +385,119 @@ def _physical_cores(logical):
     return max(1, logical // 2) if logical >= 8 else logical
 
 
+_WIN_SPAWN_LOCK = None
+_CREATE_NO_WINDOW = 0x08000000
+
+
+if os.name == "nt":
+    import multiprocessing.context as _mp_ctx_mod
+    import multiprocessing.popen_spawn_win32 as _mp_psw_mod
+    import subprocess as _subprocess_mod
+    import threading as _threading_mod
+
+    _WIN_SPAWN_LOCK = _threading_mod.Lock()
+    _CREATE_NO_WINDOW = getattr(_subprocess_mod, "CREATE_NO_WINDOW", 0x08000000)
+
+    class _NoWindowWinApiProxy:
+        def __init__(self, real_winapi):
+            self._real = real_winapi
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def CreateProcess(
+            self,
+            app_name,
+            cmd_line,
+            proc_attrs,
+            thread_attrs,
+            inherit_handles,
+            creation_flags,
+            env,
+            cur_dir,
+            startup_info,
+        ):
+            return self._real.CreateProcess(
+                app_name,
+                cmd_line,
+                proc_attrs,
+                thread_attrs,
+                inherit_handles,
+                int(creation_flags) | _CREATE_NO_WINDOW,
+                env,
+                cur_dir,
+                startup_info,
+            )
+
+    class _NoWindowPopen(_mp_psw_mod.Popen):
+        def __init__(self, process_obj):
+            with _WIN_SPAWN_LOCK:
+                real_winapi = _mp_psw_mod._winapi
+                _mp_psw_mod._winapi = _NoWindowWinApiProxy(real_winapi)
+                try:
+                    super().__init__(process_obj)
+                finally:
+                    _mp_psw_mod._winapi = real_winapi
+
+    class _NoWindowSpawnProcess(_mp_ctx_mod.SpawnProcess):
+        @staticmethod
+        def _Popen(process_obj):
+            return _NoWindowPopen(process_obj)
+
+    class _NoWindowSpawnContext(_mp_ctx_mod.SpawnContext):
+        Process = _NoWindowSpawnProcess
+
+
+def _make_windows_no_window_spawn_context():
+    """Return a Windows multiprocessing spawn context whose workers launch with
+    ``CREATE_NO_WINDOW`` so pool workers never open visible console / Windows
+    Terminal tabs."""
+    return _NoWindowSpawnContext()
+
+
+def _select_mp_context():
+    """Choose a deadlock-safe multiprocessing start method.
+
+    ``fork`` is unsafe (and emits DeprecationWarning on Python 3.12+) whenever
+    more than one thread is active; prefer ``forkserver`` on POSIX or fall back
+    to ``spawn``. On Windows, wrap ``spawn`` with ``CREATE_NO_WINDOW`` so pool
+    workers never open visible Windows Terminal tabs.
+    """
+    import multiprocessing as mp
+    import threading
+
+    if os.name == "nt":
+        return _make_windows_no_window_spawn_context(), False
+
+    if threading.active_count() > 1:
+        for method in ("forkserver", "spawn"):
+            try:
+                return mp.get_context(method), False
+            except ValueError:
+                continue
+        return mp.get_context(), False
+
+    try:
+        return mp.get_context("fork"), True
+    except ValueError:
+        return mp.get_context(), False
+
+
+def _refresh_mp_context():
+    global _MP_CTX, _MP_FORK
+    _MP_CTX, _MP_FORK = _select_mp_context()
+
+
 def _init_mp():
     global _MP_CTX, _MP_CORES, _MP_FORK, _MP_INITIALIZED
-    if not USE_MULTIPROCESSING or _MP_INITIALIZED:
-        return
-    _MP_INITIALIZED = True
-    cores = os.cpu_count() or 1
-    if cores <= 1:
-        return
-    import multiprocessing as mp
-    try:
-        _MP_CTX = mp.get_context("fork")
-        _MP_FORK = True
-    except ValueError:
-        _MP_CTX = mp.get_context()
-        _MP_FORK = False
-    _MP_CORES = max(2, _physical_cores(cores))
+    with _SOLVE_LOCK:
+        if not USE_MULTIPROCESSING or _MP_INITIALIZED:
+            return
+        cores = os.cpu_count() or 1
+        if cores > 1:
+            _MP_CTX, _MP_FORK = _select_mp_context()
+            _MP_CORES = max(2, _physical_cores(cores))
+        _MP_INITIALIZED = True
 
 
 def _wino_transform_weights(w, C_out, C_in):
@@ -1229,7 +1337,7 @@ def _timing_context(workers):
         ("workers", workers),
         ("cores", _MP_CORES),
         ("logical", os.cpu_count() or 0),
-        ("start", "fork" if _MP_FORK else "spawn"),
+        ("start", _MP_CTX.get_start_method() if _MP_CTX is not None else ("fork" if _MP_FORK else "spawn")),
         ("avail_mb", "%.0f" % _available_mb()),
         ("py", "%d.%d.%d" % sys.version_info[:3]),
         ("os", platform.system()),
@@ -1242,41 +1350,43 @@ def get_captcha_string(image_bytes):
     global _LAST_SOLVE, _SOLVING
     import time
 
-    now = time.time()
-    if _LAST_SOLVE and now - _LAST_SOLVE > _IDLE_TIMEOUT:
-        _release_all()
+    with _SOLVE_LOCK:
+        now = time.monotonic()
+        if _LAST_SOLVE and now - _LAST_SOLVE > _IDLE_TIMEOUT:
+            _release_all()
 
-    _SOLVING = True
-    t0 = time.perf_counter()
-    weights = get_cached_weights()
-    t_load = time.perf_counter() - t0
+        _LAST_SOLVE = now
+        _SOLVING = True
+        t0 = time.perf_counter()
+        weights = get_cached_weights()
+        t_load = time.perf_counter() - t0
 
-    t0 = time.perf_counter()
-    x_flat = preprocess_image(image_bytes)
-    t_pre = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        x_flat = preprocess_image(image_bytes)
+        t_pre = time.perf_counter() - t0
 
-    t0 = time.perf_counter()
-    workers = _ensure_pool(weights)
-    t_pool = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        workers = _ensure_pool(weights)
+        t_pool = time.perf_counter() - t0
 
-    t0 = time.perf_counter()
-    try:
-        result = predict(x_flat, weights).upper()
-    finally:
-        if workers == 0:
-            # Nothing to protect until the next solve; let someone else use
-            # the core. A pool keeps its seats until the idle timeout.
-            _release_seats()
-        _LAST_SOLVE = time.time()
-        _SOLVING = False
-        _schedule_idle_release()
-    t_solve = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        try:
+            result = predict(x_flat, weights).upper()
+        finally:
+            if workers == 0:
+                # Nothing to protect until the next solve; let someone else use
+                # the core. A pool keeps its seats until the idle timeout.
+                _release_seats()
+            _LAST_SOLVE = time.monotonic()
+            _SOLVING = False
+            _schedule_idle_release()
+        t_solve = time.perf_counter() - t0
 
-    if TIMING_LOG:
-        _log_timing([("solve_s", "%.2f" % t_solve),
-                     ("pool_s", "%.2f" % t_pool),
-                     ("load_s", "%.2f" % t_load),
-                     ("preprocess_s", "%.2f" % t_pre),
-                     ("total_s", "%.2f" % (t_solve + t_pool + t_load + t_pre)),
-                     ("chars", len(result))] + _timing_context(workers))
-    return result
+        if TIMING_LOG:
+            _log_timing([("solve_s", "%.2f" % t_solve),
+                         ("pool_s", "%.2f" % t_pool),
+                         ("load_s", "%.2f" % t_load),
+                         ("preprocess_s", "%.2f" % t_pre),
+                         ("total_s", "%.2f" % (t_solve + t_pool + t_load + t_pre)),
+                         ("chars", len(result))] + _timing_context(workers))
+        return result

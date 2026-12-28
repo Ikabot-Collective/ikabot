@@ -487,13 +487,13 @@ def getTransportLoadingAndTravelTime(html: str, totalResources = 0, useFreighter
 
     return  travelTime + loadingTime + queueTime, loadingTime, travelTime, queueTime
 
-def getInventory(session):
+async def getInventory(session):
 
     """
     This function retrieves the inventory of the player.
     Parameters
     ----------
-    session : Session
+    session : AsyncSession
         the session object used to make requests to the game.
 
     Returns
@@ -502,7 +502,7 @@ def getInventory(session):
         a list of dictionaries representing the items in the inventory.
     """
     
-    html = session.get(params = {"view": "inventory"})
+    html = await session.get(params={"view": "inventory"})
 
     # extract inventory json from html
     match = re.search(r'"inventory":\s*(\[\{.*?\}\])', html, re.DOTALL)
@@ -514,11 +514,11 @@ def getInventory(session):
     return inventory
 
 
-def getInventoryItem(session, itemId):
+async def getInventoryItem(session, itemId):
     """
     This function retrieves the inventory of the player and returns the item with the given itemId. If the item is not found, it returns None.
     Parameters    ----------
-    session : Session
+    session : AsyncSession
         the session object used to make requests to the game.
     itemId : int
         the id of the item to be retrieved from the inventory.
@@ -526,6 +526,8 @@ def getInventoryItem(session, itemId):
     Returns    -------
     item : json or None
     """
-    inventory = getInventory(session)
+    inventory = await getInventory(session)
+    if not inventory:
+        return None
     item = next((i for i in inventory if i.get("itemId") == itemId), None)
     return item

@@ -4,11 +4,11 @@
 import re
 
 
-def getAvailableShips(session):
+async def getAvailableShips(session):
     """Function that returns the total number of free (available) ships
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -16,15 +16,15 @@ def getAvailableShips(session):
     ships : int
         number of currently available ships
     """
-    html = session.get()
+    html = await session.get()
     return int(re.search(r'GlobalMenu_freeTransporters">(\d+)<', html).group(1))
 
 
-def getTotalShips(session):
+async def getTotalShips(session):
     """Function that returns the total number of ships, regardless of if they're available or not
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -32,15 +32,15 @@ def getTotalShips(session):
     ships : int
         total number of ships the player has
     """
-    html = session.get()
+    html = await session.get()
     return int(re.search(r'maxTransporters">(\d+)<', html).group(1))
 
 
-def getAvailableFreighters(session):
+async def getAvailableFreighters(session):
     """Function that returns the total number of free (available) ships
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -48,15 +48,15 @@ def getAvailableFreighters(session):
     ships : int
         number of currently available ships
     """
-    html = session.get()
+    html = await session.get()
     return int(re.search(r'GlobalMenu_freeFreighters">(\d+)<', html).group(1))
 
 
-def getTotalFreighters(session):
+async def getTotalFreighters(session):
     """Function that returns the total number of ships, regardless of if they're available or not
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
         Session object
 
     Returns
@@ -64,5 +64,5 @@ def getTotalFreighters(session):
     ships : int
         total number of ships the player has
     """
-    html = session.get()
+    html = await session.get()
     return int(re.search(r'maxFreighters">(\d+)<', html).group(1))

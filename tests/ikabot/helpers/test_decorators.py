@@ -1,10 +1,11 @@
+import asyncio
 import logging
 import multiprocessing
 import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.helpers.decorators import (
     _TASK_REGISTRY,
@@ -162,3 +163,57 @@ class TestDecorators(unittest.TestCase):
                     stored["config"],
                     {"minutes": 20, "coords": [12, 34]},
                 )
+
+    @patch("ikabot.helpers.decorators.set_child_mode")
+    def test_sync_configurator_runs_async_task_both_modes(self, _mock_set_child_mode):
+        ran = []
+
+        @task("sync_cfg_async_task_nb")
+        async def async_nb_task(session, val):
+            await asyncio.sleep(0)
+            ran.append(("nb", val))
+
+        @configurator
+        def sync_cfg_async_task_nb(session, event, stdin_fd, predetermined_input):
+            return {"session": session, "val": 7}
+
+        @task("sync_cfg_async_task_blk")
+        async def async_blk_task(session, val):
+            await asyncio.sleep(0)
+            ran.append(("blk", val))
+
+        @configurator(blocking=True)
+        def sync_cfg_async_task_blk(session, event, stdin_fd, predetermined_input):
+            return {"session": session, "val": 9}
+
+        ev1 = multiprocessing.Event()
+        sync_cfg_async_task_nb(self.session, ev1, None, [])
+        self.assertTrue(ev1.is_set())
+
+        ev2 = multiprocessing.Event()
+        sync_cfg_async_task_blk(self.session, ev2, None, [])
+        self.assertTrue(ev2.is_set())
+
+        self.assertEqual(ran, [("nb", 7), ("blk", 9)])
+
+
+class TestSyncTaskErrorInRunningLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_sync_task_exception_in_running_loop_schedules_send_error(self):
+        sent = []
+        done = asyncio.Event()
+
+        async def fake_send_to_bot(session, msg):
+            sent.append(msg)
+            done.set()
+
+        @task("sync_fail_in_loop")
+        def sync_failing(session):
+            raise RuntimeError("boom-sync")
+
+        with patch("ikabot.helpers.botComm.sendToBot", side_effect=fake_send_to_bot):
+            with self.assertRaisesRegex(RuntimeError, "boom-sync"):
+                sync_failing(MagicMock())
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("boom-sync", sent[0])

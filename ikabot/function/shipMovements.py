@@ -1,20 +1,21 @@
-from ikabot.helpers.decorators import configurator
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
 import json
 import math
-import re
-import sys
-from decimal import *
+from decimal import Decimal
 
-from ikabot import config
-from ikabot.config import *
-from ikabot.helpers.gui import *
-from ikabot.helpers.naval import *
-from ikabot.helpers.pedirInfo import read
-from ikabot.helpers.varios import *
+from ikabot.config import actionRequest, materials_names, materials_names_tec
+from ikabot.helpers.decorators import configurator
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.naval import getAvailableShips, getTotalShips
 from ikabot.helpers.pedirInfo import getShipCapacity
+from ikabot.helpers.tui import tui_message, tui_view
+from ikabot.helpers.varios import (
+    addThousandSeparator,
+    daysHoursMinutes,
+    getCurrentCityId,
+)
 
 
 def isHostile(movement):
@@ -36,7 +37,7 @@ def isHostile(movement):
 
 
 @configurator
-def shipMovements(session, event, stdin_fd, predetermined_input):
+async def shipMovements(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -46,31 +47,32 @@ def shipMovements(session, event, stdin_fd, predetermined_input):
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
     try:
-        banner()
+        available_ships = await getAvailableShips(session)
+        total_ships = await getTotalShips(session)
+        ships_summary = "Ships {:d}/{:d}".format(available_ships, total_ships)
 
-        print(
-            "Ships {:d}/{:d}\n".format(
-                getAvailableShips(session), getTotalShips(session)
-            )
-        )
-
-        cityId = getCurrentCityId(session)
+        cityId = await getCurrentCityId(session)
         url = "view=militaryAdvisor&oldView=city&oldBackgroundView=city&backgroundView=city&currentCityId={}&actionRequest={}&ajax=1".format(
             cityId, actionRequest
         )
-        resp = session.post(url)
+        resp = await session.post(url)
         resp = json.loads(resp, strict=False)
         movements = resp[1][1][2]["viewScriptParams"]["militaryAndFleetMovements"]
         time_now = int(resp[0][1]["time"])
 
         if len(movements) == 0:
-            print("There are no movements")
-            enter()
+            await tui_message(
+                "Ship Movements",
+                "{}\n\nThere are no movements.".format(ships_summary),
+                level="info",
+            )
             event.set()
-            return
+            return None
+
+        lines = [ships_summary, ""]
+        ship_capacity = None
 
         for movement in movements:
-
             color = ""
             if movement["isHostile"]:
                 color = bcolors.RED + bcolors.BOLD
@@ -87,8 +89,8 @@ def shipMovements(session, event, stdin_fd, predetermined_input):
             )
             arrow = "<-" if movement["event"]["isFleetReturning"] else "->"
             time_left = int(movement["eventTime"]) - time_now
-            print(
-                "{}{} {} {}: {} ({}) {}".format(
+            lines.append(
+                "{}{} {} {}: {} ({}){}".format(
                     color,
                     origin,
                     arrow,
@@ -102,8 +104,8 @@ def shipMovements(session, event, stdin_fd, predetermined_input):
             if movement["isHostile"]:
                 troops = movement["army"]["amount"]
                 fleets = movement["fleet"]["amount"]
-                print(
-                    "Troops:{}\nFleets:{}".format(
+                lines.append(
+                    "  Troops: {}\n  Fleets: {}".format(
                         addThousandSeparator(troops), addThousandSeparator(fleets)
                     )
                 )
@@ -116,8 +118,8 @@ def shipMovements(session, event, stdin_fd, predetermined_input):
                         ships += int(mov["amount"])
                     else:
                         fleets += int(mov["amount"])
-                print(
-                    "Troops:{}\nFleets:{}\n Ships:{}".format(
+                lines.append(
+                    "  Troops: {}\n  Fleets: {}\n  Ships: {}".format(
                         addThousandSeparator(troops),
                         addThousandSeparator(fleets),
                         addThousandSeparator(ships),
@@ -133,13 +135,26 @@ def shipMovements(session, event, stdin_fd, predetermined_input):
                     if tradegood != "gold":
                         index = materials_names_tec.index(tradegood)
                         tradegood = materials_names[index]
-                    total_load += int(amount.replace(",", "").replace(".", "").replace(" ", "").replace("\xa0", ""))
-                    print("{} of {}".format(amount, tradegood))
-                ship_capacity, freighter_capacity = getShipCapacity(session)
+                    total_load += int(
+                        amount.replace(",", "")
+                        .replace(".", "")
+                        .replace(" ", "")
+                        .replace("\xa0", "")
+                    )
+                    lines.append("  {} of {}".format(amount, tradegood))
+                if ship_capacity is None:
+                    ship_capacity, _freighter_capacity = await getShipCapacity(session)
                 ships = int(math.ceil((Decimal(total_load) / Decimal(ship_capacity))))
-                print("{:d} Ships".format(ships))
-        enter()
+                lines.append("  {:d} Ships".format(ships))
+            lines.append("")
+
+        await tui_view(
+            "Ship Movements",
+            "\n".join(lines).rstrip(),
+            subtitle="{} | {} movement(s)".format(ships_summary, len(movements)),
+        )
         event.set()
+        return None
     except KeyboardInterrupt:
         event.set()
-        return
+        return None

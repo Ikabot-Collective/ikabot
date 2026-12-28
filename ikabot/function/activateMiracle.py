@@ -3,18 +3,19 @@
 
 import json
 import re
+import time
 import traceback
 import unicodedata
 
 from ikabot.config import *
-from ikabot.helpers.botComm import *
-from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
+from ikabot.helpers.botComm import sendToBot, sendToBotDebug
+from ikabot.helpers.getJson import getCity, getIsland
+from ikabot.helpers.pedirInfo import getIdsOfCities
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.signals import setInfoSignal
 from ikabot.helpers.taskConfig import asInt
-from ikabot.helpers.varios import *
+from ikabot.helpers.tui import Field, tui_form, tui_message, tui_select
+from ikabot.helpers.varios import daysHoursMinutes, getDateTime, wait
 
 MAX_WONDER_ACTIVATION_LEVEL = 5
 
@@ -103,7 +104,7 @@ def find_temple_position(city):
     return None
 
 
-def get_temple_info(session, city):
+async def get_temple_info(session, city):
     """
     Parameters
     ----------
@@ -124,7 +125,7 @@ def get_temple_info(session, city):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    data = session.post(params=params)
+    data = await session.post(params=params)
     data = json.loads(data, strict=False)
     html = data[1][1][1]
     match = re.search(r'<div id="wonderLevelDisplay"[^>]*>\s*(\d+)\s*</div>', html)
@@ -155,7 +156,7 @@ _CITY_TEMPLE_CACHE = {}
 _ISLAND_CACHE = {}
 
 
-def obtainMiraclesAvailable(session):
+async def obtainMiraclesAvailable(session):
     """
     Parameters
     ----------
@@ -165,9 +166,10 @@ def obtainMiraclesAvailable(session):
     -------
     islands: list[dict]
     """
-    ids, cities = getIdsOfCities(session)
+    ids, cities = await getIdsOfCities(session)
     islands = {}
     world_key = (
+        getattr(session, "mail", None),
         getattr(session, "mundo", None),
         getattr(session, "servidor", None),
         getattr(session, "username", None),
@@ -179,7 +181,7 @@ def obtainMiraclesAvailable(session):
         temple_city = _CITY_TEMPLE_CACHE.get(city_cache_key)
 
         if temple_city is None:
-            html = session.get(city_url + str(city_info["id"]))
+            html = await session.get(city_url + str(city_info["id"]))
             city = getCity(html)
             pos = find_temple_position(city)
             if pos is None:
@@ -191,7 +193,7 @@ def obtainMiraclesAvailable(session):
         island_cache_key = (world_key, island_id)
         cached_island = _ISLAND_CACHE.get(island_cache_key)
         if cached_island is None:
-            html = session.get(island_url + island_id)
+            html = await session.get(island_url + island_id)
             cached_island = getIsland(html)
             _ISLAND_CACHE[island_cache_key] = cached_island
 
@@ -201,7 +203,7 @@ def obtainMiraclesAvailable(session):
             target_island["activable"] = False
             islands[island_id] = target_island
 
-        temple_info = get_temple_info(session, temple_city)
+        temple_info = await get_temple_info(session, temple_city)
 
         # wonder level belongs to the island, not the temple; keep the highest
         # instance of this wonder type across all islands (preferring a ready one on ties)
@@ -240,7 +242,7 @@ def obtainMiraclesAvailable(session):
     return [island for island in islands.values() if island["activable"]]
 
 
-def activateMiracleHttpCall(session, island):
+async def activateMiracleHttpCall(session, island):
     """
     Parameters
     ----------
@@ -262,11 +264,11 @@ def activateMiracleHttpCall(session, island):
         "actionRequest": actionRequest,
         "ajax": "1",
     }
-    response = session.post(params=params)
+    response = await session.post(params=params)
     return json.loads(response, strict=False)
 
 
-def chooseIsland(islands):
+async def chooseIsland(islands):
     """
     Parameters
     ----------
@@ -274,39 +276,39 @@ def chooseIsland(islands):
 
     Returns
     -------
-    island : dict
+    island : dict | None
     """
-    print("Which miracle do you want to activate?")
     # Sort islands by level descending, then by name
     sorted_islands = sorted(islands, key=lambda x: (-x["wonderActivationLevel"], x["wonderName"]))
     letters = assign_shortcut_letters(sorted_islands)
-    by_letter = {letter: island for letter, island in zip(letters, sorted_islands) if letter is not None}
 
-    i = 0
-    print("(0) Exit")
+    choices = []
     for island, letter in zip(sorted_islands, letters):
-        i += 1
-        prefix = "({:d}/{})".format(i, letter) if letter else "({:d})".format(i)
+        tag = "[{}] ".format(letter.upper()) if letter else ""
         if island["available"]:
-            print("{} {} (level {})".format(prefix, island["wonderName"], island["wonderActivationLevel"]))
-        else:
-            print(
-                "{} {} (level {}) (available in: {})".format(
-                    prefix, island["wonderName"], island["wonderActivationLevel"], daysHoursMinutes(island["available_in"])
-                )
+            label = "{}{} (level {}) — Ready".format(
+                tag, island["wonderName"], island["wonderActivationLevel"]
             )
+        else:
+            label = "{}{} (level {}) — available in: {}".format(
+                tag,
+                island["wonderName"],
+                island["wonderActivationLevel"],
+                daysHoursMinutes(island["available_in"]),
+            )
+        choices.append((island, label))
 
-    additional_values = [v for letter in by_letter for v in (letter, letter.upper())]
-    index = read(min=0, max=i, additionalValues=additional_values)
+    return await tui_select(
+        "Activate Miracle",
+        choices,
+        subtitle="Which miracle do you want to activate?",
+        allow_cancel=True,
+        cancel_label="Back",
+        shortcuts=letters,
+    )
 
-    if isinstance(index, str):
-        return by_letter[index.lower()]
-    if index == 0:
-        return None
-    return sorted_islands[index - 1]
 
-
-def wait_for_miracle(session, island):
+async def wait_for_miracle(session, island):
     """
     Parameters
     ----------
@@ -323,7 +325,7 @@ def wait_for_miracle(session, island):
             "actionRequest": actionRequest,
             "ajax": "1",
         }
-        temple_response = session.post(params=params)
+        temple_response = await session.post(params=params)
         temple_response = json.loads(temple_response, strict=False)
         temple_response = temple_response[2][1]
 
@@ -349,11 +351,11 @@ def wait_for_miracle(session, island):
         msg = "I wait {:d} seconds to activate the miracle {}".format(
             wait_time, island["wonderName"]
         )
-        sendToBotDebug(session, msg, debugON_activateMiracle)
-        wait(wait_time + 5)
+        await sendToBotDebug(session, msg, debugON_activateMiracle)
+        await wait(wait_time + 5)
 
 
-def refresh_best_city(session, island):
+async def refresh_best_city(session, island):
     """
     Re-reads the live level of the selected wonder (it can drop after the
     task started) and switches `island` to the highest-level instance of its
@@ -364,12 +366,12 @@ def refresh_best_city(session, island):
     session : ikabot.web.session.Session
     island : dict
     """
-    current = get_temple_info(session, island["ciudad"])
+    current = await get_temple_info(session, island["ciudad"])
     island["wonderActivationLevel"] = current["level"]
     if current["level"] >= MAX_WONDER_ACTIVATION_LEVEL:
         return
 
-    candidates = obtainMiraclesAvailable(session)
+    candidates = await obtainMiraclesAvailable(session)
     best = next((isl for isl in candidates if isl["wonder"] == island["wonder"]), None)
 
     if best is None or best["ciudad"]["id"] == island["ciudad"]["id"]:
@@ -382,7 +384,7 @@ def refresh_best_city(session, island):
         best["ciudad"]["name"],
         best["wonderActivationLevel"],
     )
-    sendToBotDebug(session, msg, debugON_activateMiracle)
+    await sendToBotDebug(session, msg, debugON_activateMiracle)
 
     island["ciudad"] = best["ciudad"]
     island["wonderActivationLevel"] = best["wonderActivationLevel"]
@@ -414,7 +416,7 @@ def wonder_type(value):
     )
 
 
-def find_wonder(session, wonder):
+async def find_wonder(session, wonder):
     """The best island (highest wonder level) of this wonder type among the islands
     where the user has a temple, as returned by obtainMiraclesAvailable
     Parameters
@@ -427,7 +429,7 @@ def find_wonder(session, wonder):
     -------
     island : dict
     """
-    islands = obtainMiraclesAvailable(session)
+    islands = await obtainMiraclesAvailable(session)
     island = next((isl for isl in islands if str(isl["wonder"]) == wonder), None)
     if island is None:
         yours = ", ".join(
@@ -444,7 +446,7 @@ def find_wonder(session, wonder):
     return island
 
 
-def prepare_activateMiracle(session, wonder=None, iterations=1, island=None):
+async def prepare_activateMiracle(session, wonder=None, iterations=1, island=None):
     """Checks the config of an activateMiracle task started from the CLI
     Parameters
     ----------
@@ -468,12 +470,12 @@ def prepare_activateMiracle(session, wonder=None, iterations=1, island=None):
         )
     wonder = wonder_type(wonder)
     iterations = asInt(iterations, "iterations", minimum=1)
-    find_wonder(session, wonder)
+    await find_wonder(session, wonder)
     return {"wonder": wonder, "iterations": iterations}
 
 
 @task("activateMiracle", prepare=prepare_activateMiracle)
-def do_it(session, wonder=None, iterations=1, island=None):
+async def do_it(session, wonder=None, iterations=1, island=None):
     """
     Parameters
     ----------
@@ -487,11 +489,11 @@ def do_it(session, wonder=None, iterations=1, island=None):
     if wonder is None:
         wonder = island["wonder"]
     try:
-        island = find_wonder(session, wonder_type(wonder))
+        island = await find_wonder(session, wonder_type(wonder))
     except ValueError as e:
         msg = "The miracle was not activated: {}".format(e)
         session.setStatus(msg)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
         return
 
     info ="\nI activate the miracle {} {:d} times\n".format(
@@ -502,17 +504,17 @@ def do_it(session, wonder=None, iterations=1, island=None):
     session.setStatus(f"Waiting to activate {island['wonderName']}...")
     for i in range(iterations):
 
-        wait_for_miracle(session, island)
-        refresh_best_city(session, island)
-        wait_for_miracle(session, island)
+        await wait_for_miracle(session, island)
+        await refresh_best_city(session, island)
+        await wait_for_miracle(session, island)
 
-        response = activateMiracleHttpCall(session, island)
+        response = await activateMiracleHttpCall(session, island)
 
         if response[1][1][0] == "error":
             msg = "The miracle {} could not be activated.".format(
                 island["wonderName"]
             )
-            sendToBot(session, msg)
+            await sendToBot(session, msg)
             return
         iterations_left -= 1
         session.setStatus(
@@ -521,11 +523,11 @@ def do_it(session, wonder=None, iterations=1, island=None):
         msg = "Miracle {} (level {}, {}) successfully activated".format(
             island["wonderName"], island["wonderActivationLevel"], island["ciudad"]["name"]
         )
-        sendToBotDebug(session, msg, debugON_activateMiracle)
+        await sendToBotDebug(session, msg, debugON_activateMiracle)
 
 
 @configurator
-def activateMiracle(session, event, stdin_fd, predetermined_input):
+async def activateMiracle(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -534,34 +536,113 @@ def activateMiracle(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-
-    islands = obtainMiraclesAvailable(session)
-    if islands == []:
-        print("There are no miracles available.")
-        enter()
+    islands = await obtainMiraclesAvailable(session)
+    if not islands:
+        await tui_message(
+            "Activate Miracle",
+            "There are no miracles available.",
+            level="warning",
+        )
         return None
 
-    island = chooseIsland(islands)
-    if island is None:
+    sorted_islands = sorted(
+        islands, key=lambda x: (-x["wonderActivationLevel"], x["wonderName"])
+    )
+    letters = assign_shortcut_letters(sorted_islands)
+    islands_by_wonder = {}
+    island_choices = []
+    for isl, letter in zip(sorted_islands, letters):
+        w_key = str(isl["wonder"])
+        islands_by_wonder[w_key] = isl
+        tag = f"[{letter.upper()}] " if letter else ""
+        if isl["available"]:
+            status = "Ready"
+        elif isl.get("available_in") is not None:
+            status = f"cooldown: {daysHoursMinutes(isl['available_in'])}"
+        else:
+            status = "Unavailable"
+        label = f"{tag}{isl['wonderName']} (level {isl['wonderActivationLevel']}) — {status}"
+        island_choices.append((w_key, label))
+
+    def _miracle_info(vals):
+        isl = islands_by_wonder.get(vals.get("island"))
+        if isl is None:
+            return None
+        city_name = isl.get("ciudad", {}).get("name", "Unknown")
+        if isl["available"]:
+            status_line = "Status: READY to activate immediately"
+        elif isl.get("available_in") is not None:
+            status_line = (
+                f"Status: On cooldown — available in {daysHoursMinutes(isl['available_in'])}"
+            )
+        else:
+            status_line = "Status: Unavailable (cooldown unknown)"
+        return (
+            f"Wonder: {isl['wonderName']} (Level {isl['wonderActivationLevel']})\n"
+            f"Temple City: {city_name}\n"
+            f"{status_line}"
+        )
+
+    default_wonder = "1" if "1" in islands_by_wonder else island_choices[0][0]
+
+    form = await tui_form(
+        "Activate Miracle",
+        [
+            Field(
+                "island",
+                "Miracle",
+                kind="select",
+                default=default_wonder,
+                choices=island_choices,
+            ),
+            Field(
+                "activate_now",
+                "Activate immediately",
+                kind="bool",
+                default=True,
+                visible_when=lambda v: bool(
+                    islands_by_wonder.get(v["island"], {}).get("available")
+                ),
+                help_text="Trigger the first activation immediately (ready miracles only)",
+            ),
+            Field(
+                "iterations",
+                "Total activations",
+                kind="int",
+                default=1,
+                required=True,
+                min_val=1,
+                help_text="Total activations to perform (remaining activations run in background)",
+            ),
+        ],
+        subtitle="Select a miracle and configure activation count.",
+        info_fn=_miracle_info,
+        submit_label="Activate",
+    )
+    if form is None:
         return None
 
-    if island["available"]:
-        print("\nThe miracle {} (level {}) will be activated".format(island["wonderName"], island["wonderActivationLevel"]))
-        print("Proceed? [Y/n]")
-        activate_miracle_input = read(values=["y", "Y", "n", "N", ""])
-        if activate_miracle_input.lower() == "n":
+    island = islands_by_wonder[form["island"]]
+    total_iterations = int(form["iterations"])
+    activate_now = bool(form["activate_now"]) and bool(island["available"])
+
+    if activate_now:
+        miracle_activation_result = await activateMiracleHttpCall(session, island)
+        if miracle_activation_result[1][1][0] == "error":
+            await tui_message(
+                "Activate Miracle",
+                "The miracle {} could not be activated.".format(island["wonderName"]),
+                level="error",
+            )
             return None
 
-        miracle_activation_result = activateMiracleHttpCall(session, island)
-
-        if miracle_activation_result[1][1][0] == "error":
-            print(
-                "The miracle {} could not be activated.".format(
-                    island["wonderName"]
-                )
+        remaining = total_iterations - 1
+        if remaining <= 0:
+            await tui_message(
+                "Activate Miracle",
+                "The miracle {} was activated.".format(island["wonderName"]),
+                level="success",
             )
-            enter()
             return None
 
         data = miracle_activation_result[2][1]
@@ -573,81 +654,41 @@ def activateMiracle(session, event, stdin_fd, predetermined_input):
                 wait_time = int(float(enddate)) - int(float(currentdate))
                 break
 
-        print("The miracle {} was activated.".format(island["wonderName"]))
-        enter()
-        banner()
-
-        while True:
-            print("Do you wish to activate it again when it is finished? [y/N]")
-
-            reactivate_again_input = read(values=["y", "Y", "n", "N", ""])
-            if reactivate_again_input.lower() != "y":
-                return None
-
-            iterations = read(msg="How many times?: ", digit=True, min=0)
-
-            if iterations == 0:
-                return None
-
-            duration = wait_time * iterations
-
-            print("It will finish in:{}".format(daysHoursMinutes(duration)))
-
-            print("Proceed? [Y/n]")
-            reactivate_again_input = read(values=["y", "Y", "n", "N", ""])
-            if reactivate_again_input.lower() == "n":
-                banner()
-                continue
-            break
-    else:
-        print(
-            "\nThe miracle {} will be activated in {}".format(
-                island["wonderName"], daysHoursMinutes(island["available_in"])
-            )
+        est_line = (
+            f"\nEstimated completion: {daysHoursMinutes(wait_time * remaining)}"
+            if wait_time > 0
+            else ""
         )
-        print("Proceed? [Y/n]")
-        user_confirm = read(values=["y", "Y", "n", "N", ""])
-        if user_confirm.lower() == "n":
-            return None
-        wait_time = island["available_in"]
-        iterations = 1
+        await tui_message(
+            "Activate Miracle",
+            f"The miracle {island['wonderName']} was activated now.\n"
+            f"Scheduled {remaining} additional reactivation(s).{est_line}",
+            level="success",
+        )
+        return {
+            "session": session,
+            "wonder": str(island["wonder"]),
+            "iterations": remaining,
+        }
 
-        print("\nThe mirable will be activated.")
-        enter()
-        banner()
-
-        while True:
-            print("Do you wish to activate it again when it is finished? [y/N]")
-
-            reactivate_again_input = read(values=["y", "Y", "n", "N", ""])
-            again = reactivate_again_input.lower() == "y"
-            if again is True:
-                try:
-                    iterations = read(msg="How many times?: ", digit=True, min=0)
-                except KeyboardInterrupt:
-                    iterations = 1
-                    break
-
-                if iterations == 0:
-                    iterations = 1
-                    break
-
-                iterations += 1
-                duration = wait_time * iterations
-                print("It is not possible to calculate the time of finalization. (at least: {})".format(daysHoursMinutes(duration)))
-                print("Proceed? [Y/n]")
-
-                try:
-                    activate_input = read(values=["y", "Y", "n", "N", ""])
-                except KeyboardInterrupt:
-                    iterations = 1
-                    break
-
-                if activate_input.lower() == "n":
-                    iterations = 1
-                    banner()
-                    continue
-            break
+    # Not activating immediately (either on cooldown or activate_now=False)
+    if island["available"]:
+        msg = f"Scheduled {total_iterations} activation(s) for {island['wonderName']}."
+    elif island.get("available_in") is not None:
+        msg = (
+            f"Scheduled {total_iterations} activation(s) for {island['wonderName']} "
+            f"(first available in {daysHoursMinutes(island['available_in'])})."
+        )
+    else:
+        msg = (
+            f"Scheduled {total_iterations} activation(s) for {island['wonderName']} "
+            "(availability unknown)."
+        )
+    await tui_message("Activate Miracle", msg, level="success")
     # the task looks for the island again: the saved config only holds the wonder type
-    return {"session": session, "wonder": str(island["wonder"]), "iterations": iterations}
+    return {
+        "session": session,
+        "wonder": str(island["wonder"]),
+        "iterations": total_iterations,
+    }
 

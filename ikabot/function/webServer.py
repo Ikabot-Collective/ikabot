@@ -1,38 +1,119 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import logging
 from ikabot.helpers.logging import getLogger
 import base64
 import importlib.util
+import inspect
 import json
 import pickle
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
-import signal
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from urllib.parse import unquote_plus, parse_qs
 
-import requests
-
 from ikabot.config import *
+from ikabot.executor.context import current_task_manager
+from ikabot.executor.protocol import session_account_key
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import *
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import *
-from ikabot.helpers.process import run, set_child_mode, updateProcessList
-from ikabot.helpers.varios import wait
+from ikabot.helpers.gui import bcolors
+from ikabot.helpers.process import run, updateProcessList
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
+from ikabot.web.session import SyncSessionBridge
 
 
 if isWindows:
-    web_cache_file = os.getenv("temp") + "/ikabot.webcache"
+    web_cache_file = os.path.join(os.getenv("temp") or tempfile.gettempdir(), "ikabot.webcache")
 else:
     web_cache_file = "/tmp/ikabot.webcache"
+
+_web_cache_lock = threading.RLock()
+
+
+def _load_web_cache(cache_path=None):
+    """Thread-safely load the shared web image cache from disk."""
+    path = cache_path or web_cache_file
+    with _web_cache_lock:
+        if os.path.isfile(path):
+            try:
+                with open(path, "rb") as f:
+                    loaded = pickle.load(f)
+                if isinstance(loaded, dict):
+                    # Drop error pages that older versions may have stored as images
+                    return {
+                        key: data
+                        for key, data in loaded.items()
+                        if isinstance(data, bytes) and not data.startswith(b"<")
+                    }
+            except Exception:
+                getLogger(__name__).warning("Failed to load web cache file %s", path)
+                return {}
+        return {}
+
+
+def _save_web_cache(cache_dict, cache_path=None):
+    """Thread-safely merge and atomically persist the shared web image cache."""
+    path = cache_path or web_cache_file
+    with _web_cache_lock:
+        merged = {}
+        if os.path.isfile(path):
+            try:
+                with open(path, "rb") as f:
+                    existing = pickle.load(f)
+                if isinstance(existing, dict):
+                    merged.update(
+                        {
+                            key: data
+                            for key, data in existing.items()
+                            if isinstance(data, bytes) and not data.startswith(b"<")
+                        }
+                    )
+            except Exception:
+                pass
+        merged.update(
+            {
+                key: data
+                for key, data in dict(cache_dict).items()
+                if isinstance(data, bytes) and not data.startswith(b"<")
+            }
+        )
+
+        parent = os.path.dirname(os.path.abspath(path)) or tempfile.gettempdir()
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".ikabot.webcache.", suffix=".tmp", dir=parent
+            )
+            with os.fdopen(fd, "wb") as tmp_f:
+                pickle.dump(merged, tmp_f)
+                tmp_f.flush()
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.02)
+        except Exception:
+            getLogger(__name__).warning("Failed to persist web cache file %s", path)
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 def get_local_network_ip():
@@ -68,23 +149,16 @@ def is_port_in_use(port: int) -> bool:
         return True
 
 
-def ask_for_port():
-    """Asks the user for the web server port until a free one is given
-    Returns
-    -------
-    port : str or None
-        None when the answer is empty or 0
-    """
-    while True:
-        print(
-            "Please enter a port number (1 - 65535) to run the web server on (leave empty or 0 for random): "
-        )
-        port = read(min=0, max=65535, digit=True, empty=True)
-        if port == "" or port == 0:
+def _validate_port_value(val, default_port=None):
+    if val is None or val == "" or val == 0:
+        if default_port is None:
             return None
-        if not is_port_in_use(int(port)):
-            return str(int(port))
-        print(f"Port {port} is already in use, try another port.")
+        port_int = int(default_port)
+    else:
+        port_int = int(val)
+    if is_port_in_use(port_int):
+        return f"Port {port_int} is already in use, try another port."
+    return None
 
 
 def get_env_port():
@@ -178,13 +252,13 @@ def resolve_task_port(session, port):
     return str(int(port))
 
 
-def _not_started(session, reason):
+async def _not_started(session, reason):
     msg = "Web server not started: {}".format(reason)
     getLogger(__name__).error(msg)
-    sendToBot(session, msg)
+    await sendToBot(session, msg)
 
 
-def prepare_webServer(session, port=None, local_network_ip=None):
+async def prepare_webServer(session, port=None, local_network_ip=None):
     """Checks the config of a web server started without the configurator (CLI / --batch)
     and fills in the port and the local network ip
     Parameters
@@ -211,52 +285,52 @@ def prepare_webServer(session, port=None, local_network_ip=None):
 
 
 @task("webServer", prepare=prepare_webServer)
-def do_webServer(session, port=None, local_network_ip=None):
+async def do_webServer(session, port=None, local_network_ip=None):
     try:
         import flask
         from flask import Flask, Response, request
+        from werkzeug.serving import make_server
     except Exception:
-        _not_started(session, "flask is not installed")
+        await _not_started(session, "flask is not installed")
         return
 
     # checked again here: the port may have been taken since the CLI checked it
     try:
-        prepared = prepare_webServer(session, port, local_network_ip)
+        prepared = await prepare_webServer(session, port, local_network_ip)
     except ValueError as e:
-        _not_started(session, str(e))
+        await _not_started(session, str(e))
         return
     port, local_network_ip = prepared["port"], prepared["local_network_ip"]
 
     sys.flask = flask
-    session.warmConnections()
+    if hasattr(session, "warmConnections"):
+        session.warmConnections()
 
-    web_cache = dict()
-    # check if webcache already exists and load it if it does
-    try:
-        if os.path.isfile(web_cache_file):
-            with open(web_cache_file, "rb") as f:
-                web_cache = pickle.load(f)
-            # error pages that older versions stored as images
-            web_cache = {key: data for key, data in web_cache.items() if not data.startswith(b"<")}
-        else:
-            with open(web_cache_file, "wb") as f:
-                pickle.dump(web_cache, f)
-    except: pass # TODO add warning about failing to open webcache file
+    loop = asyncio.get_running_loop()
+    bridge_session = (
+        SyncSessionBridge(session, loop)
+        if inspect.iscoroutinefunction(getattr(session, "get", None))
+        else session
+    )
+    task_manager = current_task_manager.get()
 
-    def dump_cache():
-        while True:
-            time.sleep(300)
-            try:
-                with open(web_cache_file, "wb") as f:
-                    pickle.dump(web_cache, f)
-            except: pass
+    web_cache = _load_web_cache()
 
-    # dump cache in a separate thread every 5 minutes
-    threading.Thread(target=dump_cache, daemon=True).start()
+    async def _periodic_dump_cache():
+        try:
+            while True:
+                await asyncio.sleep(300)
+                await asyncio.to_thread(_save_web_cache, web_cache)
+        except asyncio.CancelledError:
+            pass
+
+    dump_task = asyncio.create_task(_periodic_dump_cache())
 
     import flask.cli
     flask.cli.show_server_banner = lambda *args: None
 
+    server = None
+    serve_task = None
     try:
         app = Flask("Ikabot web server")
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
@@ -283,7 +357,7 @@ def do_webServer(session, port=None, local_network_ip=None):
                 # Convert the bytes data to a BytesIO object that Flask can send
                 image_io = BytesIO(image_data)
                 image_io.seek(0)
-                expires = datetime.utcnow() + timedelta(days=1)
+                expires = datetime.now(timezone.utc) + timedelta(days=1)
                 headers = dict()
                 headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
                 headers["Cache-Control"] = "public, max-age=86400"
@@ -303,13 +377,15 @@ def do_webServer(session, port=None, local_network_ip=None):
             
             if is_image:
                 # add caching for images
-                expires = datetime.utcnow() + timedelta(days=1)
+                expires = datetime.now(timezone.utc) + timedelta(days=1)
                 headers = dict()
                 headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
                 headers["Cache-Control"] = "public, max-age=86400"
                 name = cache_key 
                 
-                if name in web_cache:
+                with _web_cache_lock:
+                    cached_bytes = web_cache.get(name)
+                if cached_bytes is not None:
                     # Determine and enforce Content-Type when using the cache
                     content_type = 'image/png'
                     if '.jpg' in name:
@@ -319,7 +395,7 @@ def do_webServer(session, port=None, local_network_ip=None):
                     elif '.cur' in name:
                         content_type = 'image/x-icon' 
                     
-                    response = Response(BytesIO(web_cache[name]), 200, headers)
+                    response = Response(BytesIO(cached_bytes), 200, headers)
                     response.headers['Content-Type'] = content_type
                     return response
 
@@ -334,7 +410,7 @@ def do_webServer(session, port=None, local_network_ip=None):
                 if arg == "activeTab" and new_data[arg] == "tab_ikabotSandbox":
                     new_data[arg] = "tab_version"
             if request.method in ["POST"]:
-                resp = session.post(
+                resp = bridge_session.post(
                     dest_url,
                     params=new_data,
                     noIndex=True,
@@ -343,7 +419,7 @@ def do_webServer(session, port=None, local_network_ip=None):
                     allow_redirects=False,
                 )
             else:
-                resp = session.get(
+                resp = bridge_session.get(
                     dest_url,
                     params=new_data,
                     noIndex=True,
@@ -362,10 +438,11 @@ def do_webServer(session, port=None, local_network_ip=None):
                 
                 # only images: an error page would be served from the cache as the image from then on
                 if resp.status_code == 200 and not original_content_type.startswith("text/"):
-                    expires = datetime.utcnow() + timedelta(days=1)
+                    expires = datetime.now(timezone.utc) + timedelta(days=1)
                     response.headers["Expires"] = expires.strftime("%a, %d %b %Y %H:%M:%S GMT")
                     response.headers["Cache-Control"] = "public, max-age=86400"
-                    web_cache[cache_key] = resp.content
+                    with _web_cache_lock:
+                        web_cache[cache_key] = resp.content
                 return response
 
             modified_content = resp.text
@@ -387,7 +464,7 @@ def do_webServer(session, port=None, local_network_ip=None):
                 or "view=normalServerStatus" in request.url
                 or "view=ikabotSandbox" in request.url
             ):
-                return addSandbox(session, resp, request)
+                return addSandbox(bridge_session, resp, request, task_manager=task_manager)
 
             # Create a new response with the modified content
             proxied_response = Response(modified_content, status=resp.status_code) if modified_content[1:4] != "PNG" else Response(resp.content, status=resp.status_code, content_type="image/png")
@@ -405,22 +482,53 @@ def do_webServer(session, port=None, local_network_ip=None):
 
             return proxied_response
 
+        server = make_server("0.0.0.0", int(port), app, threaded=True)
         session.setStatus(
             f"""running on http://127.0.0.1:{port} {'and '+'http://' + str(local_network_ip) + ':' + port if local_network_ip else ''}"""
         )
-        
-        try:
-            # use_reloader=False avoid ghost process
-            app.run(host="0.0.0.0", port=int(port), threaded=True, use_reloader=False)
-        except (KeyboardInterrupt, SystemExit):
-            pass
 
+        serve_task = asyncio.create_task(
+            asyncio.to_thread(server.serve_forever, poll_interval=0.1)
+        )
+        await serve_task
+    except asyncio.CancelledError:
+        raise
     except Exception:
         getLogger(__name__).error("Web server stopped with an error", exc_info=True)
+    finally:
+        dump_task.cancel()
+        try:
+            await dump_task
+        except BaseException:
+            pass
+        if server is not None:
+            try:
+                await asyncio.to_thread(server.shutdown)
+            except BaseException:
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+            if serve_task is not None:
+                try:
+                    await serve_task
+                except BaseException:
+                    pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        try:
+            await asyncio.to_thread(_save_web_cache, web_cache)
+        except BaseException:
+            try:
+                _save_web_cache(web_cache)
+            except Exception:
+                pass
 
 
 @configurator
-def webServer(session, event, stdin_fd, predetermined_input, port=None):
+async def webServer(session, event, stdin_fd, predetermined_input, port=None):
     """
     Parameters
     ----------
@@ -430,91 +538,109 @@ def webServer(session, event, stdin_fd, predetermined_input, port=None):
     predetermined_input : multiprocessing.managers.SyncManager.list
     port : int (optional)
     """
-    banner()
     try:
-        import flask
-        from flask import Flask, Response, request
+        import flask  # noqa: F401
     except Exception:
-        print(
-            "You must have flask installed for this feature to work. Do you want to install it now?[Y/N]"
+        install = await tui_confirm(
+            "Flask Required",
+            "You must have flask installed for the Ikabot Web Server to work.\n"
+            "Do you want to install it now (python3 -m pip install flask)?",
+            default=True,
+            yes_label="Install Flask",
+            no_label="Cancel",
         )
-        choice = read(values=["y", "Y", "n", "N"])
-        if choice in ["y", "Y"]:
-            print(
-                f"Attempting to install flask... -> {bcolors.GREEN}python3 -m pip install flask{bcolors.ENDC}"
+        if not install:
+            await tui_message(
+                "Web Server",
+                "Please install flask manually (`python3 -m pip install flask`) and try again.",
+                level="warning",
             )
-            command_output = run("python3 -m pip install flask")
-            print(command_output)
-        else:
-            print("Please install flask manually and try to run this module again...")
-            enter()
             return None
+        command_output = await asyncio.to_thread(run, "python3 -m pip install flask")
         try:
-            import flask
-            from flask import Flask, Response, request
+            import flask  # noqa: F401
         except Exception:
-            print(
-                "Failed to install flask. Please install it manually and try to run this module again..."
+            await tui_message(
+                "Flask Installation Failed",
+                f"Failed to install flask. Please install it manually and try again.\n\n{command_output}",
+                level="error",
             )
-            enter()
             return None
 
-    # IKABOT_WEB_PORT=ask prompts for the port, a number fixes it, unset derives it from the account
-    port_setting = config.IKABOT_WEB_PORT.lower()
-    if port is None and port_setting == "ask":
-        port = ask_for_port()
-    elif port is None and port_setting:
-        port = get_env_port()
-    elif port is None and config.enable_CustomPort is True:
-        print(
-            "enable_CustomPort is deprecated and will be removed, use IKABOT_WEB_PORT=ask instead."
-        )
-        port = ask_for_port()
-    if port is None:
-        port = derived_port(session)
+    # Determine default port (explicit arg > IKABOT_WEB_PORT env > account-derived port)
+    port_setting = (config.IKABOT_WEB_PORT or "").strip()
+    if port is not None:
+        default_port = str(int(port))
+        port_source = "provided"
+    elif port_setting and port_setting.lower() != "ask":
+        env_port = get_env_port()
+        if env_port:
+            default_port = env_port
+            port_source = f"IKABOT_WEB_PORT={port_setting}"
+        else:
+            default_port = derived_port(session)
+            port_source = "derived from account (IKABOT_WEB_PORT unavailable)"
+    else:
+        default_port = derived_port(session)
+        port_source = "derived from account"
 
     # try to get local network ip if possible
     local_network_ip = get_local_network_ip()
-    print(
-        f"""Ikabot web server is about to be run on {bcolors.BLUE}http://127.0.0.1:{port}{bcolors.ENDC} {'and ' + bcolors.BLUE + 'http://' + str(local_network_ip) + ':' + port + bcolors.ENDC if local_network_ip else ''}"""
-    )
-    print(
-        "You can use this link in your browser to play ikariam without logging ikabot out."
-    )
-    print(
-        "If you wish to access this ikabot web server from another device that is not on this local network"
-    )
-    print(
-        "you can try to run one of the following commands in a separate terminal and use the link that it provides to connect:"
-    )
-    print(
-        f"{bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} serveo.net{bcolors.ENDC}"
-    )
-    print("Or you can try:")
-    print(
-        f"{bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{port} nokey@localhost.run{bcolors.ENDC}"
-    )
 
-    print(
-        f"\n        {bcolors.WARNING}[WARNING]{bcolors.ENDC} Make sure you don't share this link with anyone you don't trust!"
-    )
+    def _info_fn(vals):
+        raw_p = vals.get("port")
+        eff_port = default_port if (raw_p in (None, "", 0)) else str(raw_p)
+        lan_part = (
+            f" and {bcolors.BLUE}http://{local_network_ip}:{eff_port}{bcolors.ENDC}"
+            if local_network_ip
+            else ""
+        )
+        return (
+            f"Default port: {default_port} ({port_source})\n"
+            f"Server URL: {bcolors.BLUE}http://127.0.0.1:{eff_port}{bcolors.ENDC}{lan_part}\n"
+            f"Remote SSH: {bcolors.DARK_GREEN}ssh -o StrictHostKeyChecking=no -R 80:127.0.0.1:{eff_port} serveo.net{bcolors.ENDC}\n"
+            f"{bcolors.WARNING}[WARNING]{bcolors.ENDC} Make sure you don't share this link with anyone you don't trust!"
+        )
 
-    print(
-        "\nPress [ENTER] if you want to run the web server now, or CTRL+C to go back to the main menu"
+    fields = [
+        Field(
+            "port",
+            "Port number",
+            kind="int",
+            default=int(default_port),
+            min_val=0,
+            max_val=65535,
+            allow_empty=True,
+            validator=lambda val: _validate_port_value(val, default_port),
+            help_text=f"1 - 65535, or blank / 0 to use {default_port} ({port_source})",
+        ),
+    ]
+
+    form_data = await tui_form(
+        "Ikabot Web Server",
+        fields,
+        subtitle="Choose the port and play Ikariam in the browser without logging ikabot out",
+        info_fn=_info_fn,
+        submit_label="Start Web Server",
     )
-    try:
-        enter()
-    except KeyboardInterrupt:
+    if form_data is None:
         return None
-        
+
+    chosen_raw = form_data.get("port")
+    chosen_port = (
+        default_port
+        if chosen_raw in (None, "", 0)
+        else str(int(chosen_raw))
+    )
+
     return {
         "session": session,
-        "port": port,
-        "local_network_ip": local_network_ip
+        "port": chosen_port,
+        "local_network_ip": local_network_ip,
     }
 
 
-def addSandbox(session, resp, req):
+def addSandbox(session, resp, req, task_manager=None):
 
     json_result = resp.json()
 
@@ -543,15 +669,26 @@ def addSandbox(session, resp, req):
 
     if "view=ikabotSandbox" in req.url:
         # build process table html
-        process_list = updateProcessList(session)
+        if (
+            task_manager is not None
+            and getattr(session, "_executor_client", None) is None
+            and getattr(session, "_task_manager", None) is None
+            and current_task_manager.get() is None
+        ):
+            process_list = task_manager.list_tasks(
+                account_key=session_account_key(session), include_finished=False
+            )
+        else:
+            process_list = updateProcessList(session)
         table_html = generateTableHTML(process_list)
         html = sandbox_html.replace("TABLE_HTML", table_html)
         # build proxy string html
         proxy_data = session.getSessionData().get("proxy")
         if proxy_data and "conf" in proxy_data and proxy_data["set"] is True:
+            proxy_url = proxy_data["conf"].get("https") or proxy_data["conf"].get("http") or ""
             html = html.replace(
                 "PROXY_DATA",
-                f"""<div style="margin-left:2%;"><b>Proxy:</b> {proxy_data['conf']['https']}</div>""",
+                f"""<div style="margin-left:2%;"><b>Proxy:</b> {proxy_url}</div>""",
             )
         else:
             html = html.replace(
@@ -570,7 +707,7 @@ def generateTableHTML(process_list):
     table_html = """
         <table class="table01">
             <tr>
-                <th>Pid</th>
+                <th>ID</th>
                 <th>Task</th>
                 <th>Date</th>
                 <th>Status</th>
@@ -581,11 +718,18 @@ def generateTableHTML(process_list):
         tr_string = "<tr>"
         if i % 2 == 0:
             tr_string = '<tr class="alt">'
+        tid = process.get("task_id", process.get("pid", ""))
+        date_val = process.get("date")
+        date_str = (
+            datetime.fromtimestamp(date_val).strftime('%Y-%m-%d %H:%M:%S')
+            if date_val is not None
+            else ""
+        )
         table_html += f"{tr_string}\
-            <td>{process['pid']}</td>\
-            <td>{process['action']}</td>\
-            <td>{datetime.fromtimestamp(process['date']).strftime('%Y-%m-%d %H:%M:%S')}</td>\
-            <td style=\"font-size:0.8em\">{process['status']}</td>\
+            <td>{tid}</td>\
+            <td>{process.get('action', '')}</td>\
+            <td>{date_str}</td>\
+            <td style=\"font-size:0.8em\">{process.get('status', '')}</td>\
             </tr>"
         i += 1
 

@@ -1,3 +1,4 @@
+import asyncio
 from collections import namedtuple
 
 import pytest
@@ -15,8 +16,10 @@ def test_distribute_evenly(monkeypatch, session, cities):
     )
 
     # test
-    routes = distribute_evenly(
-        session, materials_names_tec.index("wine"), cities_ids, cities
+    routes = asyncio.run(
+        distribute_evenly(
+            session, materials_names_tec.index("wine"), cities_ids, cities
+        )
     )
 
     sorted_routes = sorted(routes, key=lambda route: route[1]["id"])
@@ -37,8 +40,10 @@ def test_distribute_evenly_excludes_blockaded_cities(monkeypatch, session, citie
         ikabot.function.distributeResources, "getCity", lambda city: city
     )
 
-    routes = distribute_evenly(
-        session, resource_type, [city["id"] for city in cities], cities
+    routes = asyncio.run(
+        distribute_evenly(
+            session, resource_type, [city["id"] for city in cities], cities
+        )
     )
 
     assert routes == [(cities[1], cities[2], cities[2]["islandId"], 0, 300, 0, 0, 0)]
@@ -53,11 +58,13 @@ def test_distribute_evenly_with_only_blockaded_cities_returns_no_routes(
         ikabot.function.distributeResources, "getCity", lambda city: city
     )
 
-    routes = distribute_evenly(
-        session,
-        materials_names_tec.index("wine"),
-        [city["id"] for city in cities],
-        cities,
+    routes = asyncio.run(
+        distribute_evenly(
+            session,
+            materials_names_tec.index("wine"),
+            [city["id"] for city in cities],
+            cities,
+        )
     )
 
     assert routes == []
@@ -136,7 +143,7 @@ def session(cities):
     for city in cities:
         data[ikabot.config.city_url + city["id"]] = city
 
-    def get(url):
+    async def get(url):
         return data[url]
 
     Session = namedtuple("Session", "get")

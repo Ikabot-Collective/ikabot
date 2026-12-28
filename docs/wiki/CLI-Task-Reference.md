@@ -247,6 +247,8 @@ Status: `Buying 3.000 marble for Alpha: waiting for free ships` while no ship is
 
 Builds and expands the buildings of a city, one level after another, and can send the resources they lack from your other cities. An empty place gets a new building, which is then expanded up to the level asked. When it starts, the task works out what every level costs (with your research and the cost reducers of the city, also the ones it is going to expand), in the order the levels will be built, and what the city lacks for each, with the resources it has at that moment.
 
+The game does not show the costs of the first levels of a building when the city already has another one of the same kind at a high level, e.g. a second warehouse next to one at level 43. The menu shows an estimate then (up to about 10% more than the real costs), and the task builds level 1 before anything else in the list, reads the real costs and only then sends the resources. If the city cannot pay for level 1, the resources are sent first, worked out with the estimate.
+
 ### Settings
 
 | Setting | Type | Default | Values |
@@ -536,18 +538,19 @@ Logs in every day: collects the daily login bonus, watches the cinetheatre video
 | Setting | Type | Default | Values |
 |---|---|---|---|
 | `wine_city` | city id | — | The city that gets the daily bonus wine. The favour tasks are done from it. |
-| `wood_city` | city id | none | The city where the cinetheatre wood bonus video is watched. Leave it out to skip it. |
-| `luxury_city` | city id | none | The city where the cinetheatre luxury good bonus video is watched. Leave it out to skip it. The favour video is watched in this city, or in `wood_city`. |
+| `cinetheatre` | yes/no | `false` | Watch the cinetheatre videos of the wood, luxury good and favour bonuses. The bonuses count for all your cities, so there is no city to choose. |
 | `favour_tasks` | list or `"all"` | `[]` | The daily favour tasks to do and collect: `resource` (collect the favour of resource tasks), `look` (look at the highscore, the shop and the inventory), `online` (stay online for 30 minutes), `complete` (complete 2/all tasks). |
 | `collect_ambrosia` | yes/no | `false` | Watch the "Divine Imagination" ambrosia video. |
 
-The cities must be yours (`ikabot --cities` lists them). When the favour is full, the task sends one Telegram/Discord message and skips the favour tasks.
+The city must be yours (`ikabot --cities` lists them). When the favour is full, the task sends one Telegram/Discord message and skips the favour tasks.
+
+Configs saved before `cinetheatre` existed still work: `wood_city` or `luxury_city` turn the cinetheatre bonus on, and the city itself is not used.
 
 ```bash
 # only the daily bonus
 ikabot --task=loginDaily --config='{"wine_city": 1111}'
 # everything
-ikabot --task=loginDaily --config='{"wine_city": 1111, "wood_city": 2222, "luxury_city": 3333, "favour_tasks": "all", "collect_ambrosia": true}'
+ikabot --task=loginDaily --config='{"wine_city": 1111, "cinetheatre": true, "favour_tasks": "all", "collect_ambrosia": true}'
 ```
 
 Status: `Last activity @2026-11-10_09-55-12, next activity @2026-11-10_21-55-12`, or `Waiting 55s to watch video for wood bonus` while a video plays.

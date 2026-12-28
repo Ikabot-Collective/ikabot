@@ -18,9 +18,9 @@ RUN apt-get update && \
 WORKDIR /ikabot
 
 # Python deps before the source so code edits don't reinstall them
-RUN pip install "requests[socks]>=2.32" cryptography psutil python-dotenv
+RUN pip install "httpx[socks]>=0.27" "prompt_toolkit>=3.0" "requests[socks]>=2.32" cryptography psutil python-dotenv
 
 COPY . .
 RUN pip install --no-deps -e .
 
-CMD ["python3", "-m", "ikabot"]
+CMD ["python3", "-m", "ikabot", "executor", "run", "--foreground"]

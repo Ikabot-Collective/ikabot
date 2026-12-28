@@ -2,9 +2,11 @@
 This module will set up proper ikabot logging when imported.
 """
 
+import collections
 import logging
 import logging.handlers
 import os
+import threading
 
 try:
     import fcntl
@@ -16,6 +18,11 @@ except ImportError:  # Linux and macOS
     msvcrt = None
 
 from ikabot.config import LOGS_DIRECTORY_FILE, DEFAULT_LOG_LEVEL
+from ikabot.executor.context import (
+    current_account_key,
+    current_player,
+    current_task_id,
+)
 
 UNKNOWN_PLAYER = "unknown"
 # the name is kept in the environment so that the background tasks inherit it: they are
@@ -28,8 +35,111 @@ class PlayerNameFilter(logging.Filter):
     until the login finishes, so records written before that are marked as such"""
 
     def filter(self, record):
-        record.player = os.environ.get(PLAYER_ENV_VAR) or UNKNOWN_PLAYER
+        ctx_player = current_player.get()
+        record.player = ctx_player or os.environ.get(PLAYER_ENV_VAR) or UNKNOWN_PLAYER
+        record.task_id = current_task_id.get()
+        record.account_key = current_account_key.get()
         return True
+
+
+class ExecutorLogHandler(logging.Handler):
+    """In-memory ring buffer and EventBus forwarder for the asyncio Executor."""
+
+    def __init__(self, max_records=500, on_record=None):
+        super().__init__()
+        self._records = collections.deque(maxlen=max_records)
+        self._lock = threading.Lock()
+        self._on_record = on_record
+        self._local = threading.local()
+        self.addFilter(PlayerNameFilter())
+        self.setFormatter(
+            logging.Formatter(
+                "%(asctime)s - %(player)s - task=%(task_id)s - %(name)s - %(levelname)s - %(message)s"
+            )
+        )
+
+    def set_callback(self, on_record):
+        self._on_record = on_record
+
+    def emit(self, record):
+        if getattr(self._local, "emitting", False):
+            return
+        self._local.emitting = True
+        try:
+            player = getattr(record, "player", None) or current_player.get() or os.environ.get(PLAYER_ENV_VAR) or UNKNOWN_PLAYER
+            task_id = getattr(record, "task_id", None)
+            if task_id is None:
+                task_id = current_task_id.get()
+            ak = getattr(record, "account_key", None)
+            if ak is None:
+                ak = current_account_key.get()
+            record.player = player
+            record.task_id = task_id
+            entry = {
+                "ts": record.created,
+                "level": record.levelname,
+                "levelno": record.levelno,
+                "logger": record.name,
+                "player": player,
+                "task_id": task_id,
+                "account_key": list(ak) if ak is not None else None,
+                "message": self.format(record),
+                "raw_message": record.getMessage(),
+            }
+            with self._lock:
+                self._records.append(entry)
+            cb = self._on_record
+            if cb is not None:
+                cb(entry)
+        except Exception:
+            pass
+        finally:
+            self._local.emitting = False
+
+    def get_records(self, limit=None):
+        with self._lock:
+            items = list(self._records)
+        if limit is not None and limit >= 0:
+            return items[-limit:] if limit > 0 else []
+        return items
+
+    def clear(self):
+        with self._lock:
+            self._records.clear()
+
+
+_LEVEL_MAP = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARN": logging.WARNING,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+def parse_log_level(level):
+    """Parse a logging level name or integer (supports DEBUG/INFO/WARN/WARNING/ERROR/CRITICAL)."""
+    if isinstance(level, int) and not isinstance(level, bool):
+        if level in (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL):
+            return level
+        raise ValueError(f"Invalid numeric log level: {level!r}")
+    if isinstance(level, str):
+        key = level.strip().upper()
+        if key in _LEVEL_MAP:
+            return _LEVEL_MAP[key]
+        if key.isdigit():
+            return parse_log_level(int(key))
+    raise ValueError(
+        f"Invalid log level {level!r}. Expected one of: DEBUG, INFO, WARNING, ERROR, CRITICAL."
+    )
+
+
+def set_root_log_level(level):
+    """Set the root logger's level and return the resolved numeric level."""
+    numeric = parse_log_level(level)
+    logging.getLogger().setLevel(numeric)
+    return numeric
 
 # TODO wrap logging functions to remove cookies from logs, or add a filter
 class IkabotLogger(logging.Logger):

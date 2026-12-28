@@ -11,16 +11,15 @@ from decimal import *
 from ikabot.config import *
 from ikabot.helpers.botComm import *
 from ikabot.helpers.getJson import getCity
-from ikabot.helpers.gui import banner, enter
 from ikabot.helpers.market import *
 from ikabot.helpers.naval import getTotalShips
-from ikabot.helpers.pedirInfo import getIdsOfCities, read
+from ikabot.helpers.pedirInfo import getIdsOfCities, getShipCapacity
 from ikabot.helpers.planRoutes import waitForArrival
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.resources import *
 from ikabot.helpers.signals import setInfoSignal
+from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message, tui_select
 from ikabot.helpers.varios import addThousandSeparator, getDateTime
-from ikabot.helpers.pedirInfo import getShipCapacity
 from ikabot.helpers.taskConfig import asInt, getCityById, requireOwnCity
 from ikabot.function.sendResources import RESOURCE_KEYS
 
@@ -30,24 +29,26 @@ BUY_FROM_PLAYER = 2
 BUY_FROM_CITY = 3
 
 
-def chooseResource(session, city):
+async def chooseResource(session, city):
     """
     Parameters
     ----------
     session : ikabot.web.session.Session
     city : dict
     """
-    print("Which resource do you want to buy?")
-    for index, material_name in enumerate(materials_names):
-        print("({:d}) {}".format(index + 1, material_name))
-    choise = read(min=1, max=5)
-    resource = choise - 1
-    search_offers(session, city, resource)
+    resource = await tui_select(
+        "Buy Resources — Resource",
+        [(index, material_name) for index, material_name in enumerate(materials_names)],
+        subtitle="Trading post: {}".format(city["name"]),
+    )
+    if resource is None:
+        return None
+    await search_offers(session, city, resource)
     # return the chosen resource
     return resource
 
 
-def search_offers(session, city, resource):
+async def search_offers(session, city, resource):
     """Sets the resource the trading post of ``city`` lists offers of
     Parameters
     ----------
@@ -73,10 +74,10 @@ def search_offers(session, city, resource):
         "ajax": 1,
     }
     # this will set the chosen resource in the store
-    session.post(params=data)
+    await session.post(params=data)
 
 
-def getOffers(session, city):
+async def getOffers(session, city):
     """
     Parameters
     ----------
@@ -86,7 +87,7 @@ def getOffers(session, city):
     -------
     offers : list[dict]
     """
-    html = getMarketHtml(session, city)
+    html = await getMarketHtml(session, city)
 
     resource_names = {
         "resource": "wood",
@@ -147,7 +148,7 @@ def calculateCost(offers, total_amount_to_buy):
     return total_cost
 
 
-def chooseCommertialCity(commercial_cities):
+async def chooseCommertialCity(commercial_cities):
     """
     Parameters
     ----------
@@ -155,16 +156,16 @@ def chooseCommertialCity(commercial_cities):
 
     Returns
     -------
-    commercial_city : dict
+    commercial_city : dict or None
     """
-    print("From which city do you want to buy resources?\n")
-    for i, city in enumerate(commercial_cities):
-        print("({:d}) {}".format(i + 1, city["name"]))
-    selected_city_index = read(min=1, max=len(commercial_cities))
-    return commercial_cities[selected_city_index - 1]
+    return await tui_select(
+        "Buy Resources — Trading Post",
+        [(city, city["name"]) for city in commercial_cities],
+        subtitle="From which city do you want to buy resources?",
+    )
 
 
-def filterOffers(offers):
+async def filterOffers(offers):
     """Lets the user buy from one specific player or one specific city instead of always
     taking the cheapest offers. The lowest price is not always the desired one, the user
     might need to trade with someone in particular
@@ -177,33 +178,43 @@ def filterOffers(offers):
     (offers, key, seller) : tuple
         the offers that belong to the chosen seller, the offer key the seller was chosen
         by ("jugadorAComprar" or "ciudadDestino") and its name (None if the user did not
-        choose one)
+        choose one). Returns (None, None, None) if cancelled.
     """
-    print("Buy from:")
-    print("({:d}) Anyone in range".format(BUY_FROM_ANYONE))
-    print("({:d}) A specific player".format(BUY_FROM_PLAYER))
-    print("({:d}) A specific city".format(BUY_FROM_CITY))
-    choice = read(min=BUY_FROM_ANYONE, max=BUY_FROM_CITY, default=BUY_FROM_ANYONE)
+    choice = await tui_select(
+        "Buy Resources — Seller Filter",
+        [
+            (BUY_FROM_ANYONE, "Anyone in range (cheapest first)"),
+            (BUY_FROM_PLAYER, "A specific player"),
+            (BUY_FROM_CITY, "A specific city"),
+        ],
+        subtitle="Filter available market offers",
+    )
+    if choice is None:
+        return None, None, None
     if choice == BUY_FROM_ANYONE:
         return offers, None, None
 
     if choice == BUY_FROM_PLAYER:
         key = "jugadorAComprar"
-        print("\nWhich player do you want to buy from?\n")
+        subtitle = "Which player do you want to buy from?"
     else:
         key = "ciudadDestino"
-        print("\nWhich city do you want to buy from?\n")
+        subtitle = "Which city do you want to buy from?"
 
     # dict.fromkeys removes the duplicates without losing the order of the offers
     sellers = list(dict.fromkeys([offer[key] for offer in offers]))
-    for i, seller in enumerate(sellers):
-        print("({:d}) {}".format(i + 1, seller))
-    seller = sellers[read(min=1, max=len(sellers)) - 1]
+    seller = await tui_select(
+        "Buy Resources — Select Seller",
+        [(s, s) for s in sellers],
+        subtitle=subtitle,
+    )
+    if seller is None:
+        return None, None, None
 
     return [offer for offer in offers if offer[key] == seller], key, seller
 
 
-def buy(session, city, offer, amount_to_buy, ships_available, ship_capacity, max_price=None):
+async def buy(session, city, offer, amount_to_buy, ships_available, ship_capacity, max_price=None):
     """
     Parameters
     ----------
@@ -255,7 +266,7 @@ def buy(session, city, offer, amount_to_buy, ships_available, ship_capacity, max
         offer["cityId"],
         actionRequest,
     )
-    data = session.post(url)
+    data = await session.post(url)
     problem = rejection(data)
     if problem is not None:
         return None, "the offer of {} is no longer available: {}".format(offer["ciudadDestino"], problem)
@@ -282,7 +293,7 @@ def buy(session, city, offer, amount_to_buy, ships_available, ship_capacity, max
         data_dict["cargo_resource"] = amount_to_buy
     else:
         data_dict["cargo_tradegood{}".format(resource)] = amount_to_buy
-    problem = rejection(session.post(params=data_dict))
+    problem = rejection(await session.post(params=data_dict))
     if problem is not None:
         return None, "the game did not take the purchase: {}".format(problem)
     msg = "I buy {} to {} from {}".format(
@@ -290,7 +301,7 @@ def buy(session, city, offer, amount_to_buy, ships_available, ship_capacity, max
         offer["ciudadDestino"],
         offer["jugadorAComprar"],
     )
-    sendToBotDebug(session, msg, debugON_buyResources)
+    await sendToBotDebug(session, msg, debugON_buyResources)
     resource_name = offer['tipo']
     paid = price if price is not None else offer["precio"]
     session.setStatus(
@@ -334,7 +345,7 @@ def resource_index(value, name="resource"):
     raise ValueError("{} must be {} (or 0 to 4), got {!r}".format(name, ", ".join(RESOURCE_KEYS), value))
 
 
-def market_city(session, city_id):
+async def market_city(session, city_id):
     """One of the user's cities with its trading post: position (``pos``) and range (``rango``)
     Parameters
     ----------
@@ -345,11 +356,11 @@ def market_city(session, city_id):
     -------
     city : dict
     """
-    city = getCityById(session, city_id)
+    city = await getCityById(session, city_id)
     for pos, building in enumerate(city["position"]):
         if building["building"] == "branchOffice":
             city["pos"] = pos
-            positions = re.findall(r"<option.*?>(\d+)</option>", getMarketHtml(session, city))
+            positions = re.findall(r"<option.*?>(\d+)</option>", await getMarketHtml(session, city))
             if not positions:
                 raise ValueError("{} has no working trading post".format(city.get("name", city_id)))
             city["rango"] = int(positions[-1])
@@ -357,10 +368,10 @@ def market_city(session, city_id):
     raise ValueError("{} has no trading post".format(city.get("name", city_id)))
 
 
-def live_offers(session, city, resource):
+async def live_offers(session, city, resource):
     """The offers of ``resource`` in range of the trading post of ``city``, cheapest first"""
-    search_offers(session, city, resource)
-    offers = getOffers(session, city)
+    await search_offers(session, city, resource)
+    offers = await getOffers(session, city)
     offers.sort(key=lambda o: o["precio"])
     return offers
 
@@ -461,8 +472,8 @@ def offers_text(resource, max_price, seller_player, seller_city):
     return text
 
 
-def prepare_buyResources(session, city_id=None, resource=None, amount=None, max_price=None, seller_player=None,
-                         seller_city=None, city=None, offers=None, amount_to_buy=None):
+async def prepare_buyResources(session, city_id=None, resource=None, amount=None, max_price=None, seller_player=None,
+                               seller_city=None, city=None, offers=None, amount_to_buy=None):
     """Checks the config of a buyResources task started from the CLI
     Parameters
     ----------
@@ -496,7 +507,7 @@ def prepare_buyResources(session, city_id=None, resource=None, amount=None, max_
         raise ValueError("resource is needed: {}".format(", ".join(RESOURCE_KEYS)))
     if amount is None:
         raise ValueError("amount is needed")
-    city_id = requireOwnCity(session, city_id, "city_id")
+    city_id = await requireOwnCity(session, city_id, "city_id")
     resource = resource_index(resource)
     amount = asInt(amount, "amount", minimum=1)
     if max_price is not None:
@@ -507,13 +518,13 @@ def prepare_buyResources(session, city_id=None, resource=None, amount=None, max_
             raise ValueError("{} must be a name or null, got {!r}".format(key, value))
         sellers[key] = str(value).strip() if value is not None else None
 
-    market = market_city(session, city_id)
+    market = await market_city(session, city_id)
     name = market["name"]
     free = market["freeSpaceForResources"][resource]
     if amount > free:
         raise ValueError("{} has room for {} {}, asked to buy {}".format(
             name, addThousandSeparator(free), RESOURCE_KEYS[resource], addThousandSeparator(amount)))
-    matching = matching_offers(live_offers(session, market, resource), max_price, **sellers)
+    matching = matching_offers(await live_offers(session, market, resource), max_price, **sellers)
     on_offer = sum(o["amountAvailable"] for o in matching)
     what = offers_text(resource, max_price, sellers["seller_player"], sellers["seller_city"])
     if on_offer == 0:
@@ -522,7 +533,7 @@ def prepare_buyResources(session, city_id=None, resource=None, amount=None, max_
         raise ValueError("the {} in range of {} add up to {}, asked to buy {}".format(
             what, name, addThousandSeparator(on_offer), addThousandSeparator(amount)))
     cost = calculateCost(matching, amount)
-    gold, _ = getGold(session, market)
+    gold, _ = await getGold(session, market)
     if cost > gold:
         raise ValueError("buying {} {} costs {} gold and you have {}".format(
             addThousandSeparator(amount), RESOURCE_KEYS[resource], addThousandSeparator(cost), addThousandSeparator(gold)))
@@ -530,8 +541,8 @@ def prepare_buyResources(session, city_id=None, resource=None, amount=None, max_
 
 
 @task("buyResources", prepare=prepare_buyResources)
-def do_it(session, city_id=None, resource=None, amount=None, max_price=None, seller_player=None, seller_city=None,
-          city=None, offers=None, amount_to_buy=None):
+async def do_it(session, city_id=None, resource=None, amount=None, max_price=None, seller_player=None, seller_city=None,
+                city=None, offers=None, amount_to_buy=None):
     """Buys from the cheapest offers that match, reading them again before each purchase.
     Ends when it bought ``amount``, or when no offer matches any more
     Parameters
@@ -553,17 +564,17 @@ def do_it(session, city_id=None, resource=None, amount=None, max_price=None, sel
     resource = resource_index(resource)
     name = RESOURCE_KEYS[resource]
     try:
-        market = market_city(session, city_id)
+        market = await market_city(session, city_id)
     except ValueError as e:
         msg = "Nothing was bought: {}".format(e)
         session.setStatus(msg)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
         return
 
     setInfoSignal(session, "\nI will buy {} {} to {}\n".format(addThousandSeparator(amount), name, market["name"]))
     # what is bought travels to the city: only what fits in its warehouse now
     total = min(amount, max(0, market["freeSpaceForResources"][resource]))
-    ship_capacity, _ = getShipCapacity(session)
+    ship_capacity, _ = await getShipCapacity(session)
     bought = 0
     spent = 0
     cap_problem = None
@@ -573,10 +584,10 @@ def do_it(session, city_id=None, resource=None, amount=None, max_price=None, sel
     while bought < total:
         session.setStatus("Buying {} {} for {}: waiting for free ships".format(
             addThousandSeparator(total - bought), name, market["name"]))
-        ships_available = waitForArrival(session)
+        ships_available = await waitForArrival(session)
         # read after the wait: the offers may have changed meanwhile
-        offers_now = live_offers(session, market, resource)
-        gold, _ = getGold(session, market)
+        offers_now = await live_offers(session, market, resource)
+        gold, _ = await getGold(session, market)
         offer, buy_amount = next_purchase(
             offers_now, total - bought, ships_available * ship_capacity, gold, max_price, seller_player, seller_city
         )
@@ -587,7 +598,7 @@ def do_it(session, city_id=None, resource=None, amount=None, max_price=None, sel
             problem = "not enough gold: {} gold, the cheapest offer asks {} per unit".format(
                 addThousandSeparator(gold), offer["precio"])
             break
-        price, problem = buy(session, market, offer, buy_amount, ships_available, ship_capacity, max_price)
+        price, problem = await buy(session, market, offer, buy_amount, ships_available, ship_capacity, max_price)
         if problem is not None:
             break
         bought += buy_amount
@@ -598,12 +609,12 @@ def do_it(session, city_id=None, resource=None, amount=None, max_price=None, sel
         addThousandSeparator(bought), addThousandSeparator(amount), name, addThousandSeparator(spent), getDateTime())
     if problem is not None:
         msg += ": {}".format(problem)
-        sendToBot(session, msg)
+        await sendToBot(session, msg)
     session.setStatus(msg)
 
 
 @configurator
-def buyResources(session, event, stdin_fd, predetermined_input):
+async def buyResources(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
@@ -612,96 +623,299 @@ def buyResources(session, event, stdin_fd, predetermined_input):
     stdin_fd: int
     predetermined_input : multiprocessing.managers.SyncManager.list
     """
-    banner()
-
-    # get all the cities with a store
-    commercial_cities = getCommercialCities(session)
-    if len(commercial_cities) == 0:
-        print("There is no store build")
-        enter()
-        return None
-
-    # choose which city to buy from
-    if len(commercial_cities) == 1:
-        city = commercial_cities[0]
-    else:
-        city = chooseCommertialCity(commercial_cities)
-        banner()
-
-    # choose resource to buy
-    resource = chooseResource(session, city)
-    banner()
-
-    # get all the offers of the chosen resource from the chosen city
-    offers = getOffers(session, city)
-    offers.sort(key=lambda o: o["precio"])
-    if len(offers) == 0:
-        print("There are no offers available.")
-        enter()
-        return None
-
-    # let the user buy from one seller only
-    (offers, seller_key, seller) = filterOffers(offers)
-    banner()
-
-    # display offers to the user
-    total_price = 0
-    total_amount = 0
-    for offer in offers:
-        amount = offer["amountAvailable"]
-        price = offer["precio"]
-        cost = amount * price
-        print(
-            "seller:{} ({})".format(
-                offer["jugadorAComprar"], offer["ciudadDestino"]
+    try:
+        # get all the cities with a store
+        commercial_cities = await getCommercialCities(session)
+        if len(commercial_cities) == 0:
+            await tui_message(
+                "Buy Resources",
+                "There is no trading post built.",
+                level="warning",
             )
-        )
-        print("amount:{}".format(addThousandSeparator(amount)))
-        print("price :{:d}".format(price))
-        print("cost  :{}".format(addThousandSeparator(cost)))
-        print("")
-        total_price += cost
-        total_amount += amount
+            return None
 
-    # ask how much to buy
-    print(
-        "Total amount available to purchase: {}, for {}".format(
-            addThousandSeparator(total_amount), addThousandSeparator(total_price)
-        )
-    )
-    available = max(0, city["freeSpaceForResources"][resource])
-    if available < total_amount:
-        print(
-            "You just can buy {} due to storing capacity".format(
-                addThousandSeparator(available)
+        city_by_id = {str(c["id"]): c for c in commercial_cities}
+        city_choices = [(str(c["id"]), c["name"]) for c in commercial_cities]
+
+        def _stage1_info(vals):
+            c = city_by_id.get(str(vals.get("city_id", "")))
+            r = vals.get("resource")
+            if c is None or not isinstance(r, int) or not (0 <= r < len(materials_names)):
+                return None
+            free = max(0, c.get("freeSpaceForResources", [0] * 5)[r])
+            return "Trading post: {} | Free space for {}: {}".format(
+                c["name"], materials_names[r], addThousandSeparator(free)
             )
+
+        stage1 = await tui_form(
+            "Buy Resources",
+            [
+                Field(
+                    key="city_id",
+                    label="Trading post",
+                    kind="select",
+                    default=city_choices[0][0],
+                    required=True,
+                    choices=city_choices,
+                ),
+                Field(
+                    key="resource",
+                    label="Resource",
+                    kind="select",
+                    default=0,
+                    required=True,
+                    choices=[
+                        (index, material_name)
+                        for index, material_name in enumerate(materials_names)
+                    ],
+                ),
+            ],
+            subtitle="Select trading post and resource to search offers",
+            info_fn=_stage1_info,
+            submit_label="Search Offers",
         )
-        total_amount = available
-    print("")
-    amount_to_buy = read(
-        msg="How much do you want to buy?: ", min=0, max=total_amount
-    )
-    if not amount_to_buy:
-        return None
+        if stage1 is None:
+            return None
 
-    # calculate the total cost
-    (gold, __) = getGold(session, city)
-    total_cost = calculateCost(offers, amount_to_buy)
+        city = city_by_id[str(stage1["city_id"])]
+        resource = int(stage1["resource"])
 
-    print(
-        "\nCurrent gold: {}.\nTotal cost  : {}.\nFinal gold  : {}.".format(
+        await search_offers(session, city, resource)
+        offers = await getOffers(session, city)
+        offers.sort(key=lambda o: o["precio"])
+        if len(offers) == 0:
+            await tui_message(
+                "Buy Resources",
+                "There are no offers available.",
+                level="warning",
+            )
+            return None
+
+        available = max(0, city["freeSpaceForResources"][resource])
+        total_all_amount = sum(o["amountAvailable"] for o in offers)
+        if total_all_amount <= 0:
+            await tui_message(
+                "Buy Resources",
+                "There are no offers available.",
+                level="warning",
+            )
+            return None
+        if available <= 0:
+            await tui_message(
+                "Buy Resources",
+                "{} has no free warehouse space for {}.".format(
+                    city["name"], materials_names[resource]
+                ),
+                level="warning",
+            )
+            return None
+
+        gold, __ = await getGold(session, city)
+        if gold <= 0:
+            await tui_message(
+                "Buy Resources",
+                "You have no gold to buy {}.".format(materials_names[resource]),
+                level="warning",
+            )
+            return None
+        players = list(dict.fromkeys(o["jugadorAComprar"] for o in offers))
+        seller_cities = list(dict.fromkeys(o["ciudadDestino"] for o in offers))
+
+        def _filter_offers(vals):
+            mode = vals.get("filter_mode", BUY_FROM_ANYONE)
+            if mode == BUY_FROM_PLAYER:
+                sel = vals.get("seller_player")
+                return (
+                    [o for o in offers if o["jugadorAComprar"] == sel],
+                    sel,
+                    None,
+                )
+            if mode == BUY_FROM_CITY:
+                sel = vals.get("seller_city")
+                return (
+                    [o for o in offers if o["ciudadDestino"] == sel],
+                    None,
+                    sel,
+                )
+            return offers, None, None
+
+        breadcrumb = "City: {} | Resource: {} | Gold: {}".format(
+            city["name"],
+            materials_names[resource],
             addThousandSeparator(gold),
-            addThousandSeparator(total_cost),
-            addThousandSeparator(gold - total_cost),
         )
-    )
-    print("Proceed? [Y/n]")
-    rta = read(values=["y", "Y", "n", "N", ""])
-    if rta.lower() == "n":
+
+        def _stage2_info(vals):
+            cur_offers, _sp, _sc = _filter_offers(vals)
+            tot_amt = sum(o["amountAvailable"] for o in cur_offers)
+            tot_price = sum(o["amountAvailable"] * o["precio"] for o in cur_offers)
+            max_buy = min(tot_amt, available)
+            lines = [
+                "Market: {} for {} gold ({} offer(s)) | Max buyable: {}".format(
+                    addThousandSeparator(tot_amt),
+                    addThousandSeparator(tot_price),
+                    len(cur_offers),
+                    addThousandSeparator(max_buy),
+                )
+            ]
+            for o in cur_offers[:4]:
+                lines.append(
+                    "  {} ({}): {} @ {} gold".format(
+                        o["jugadorAComprar"],
+                        o["ciudadDestino"],
+                        addThousandSeparator(o["amountAvailable"]),
+                        o["precio"],
+                    )
+                )
+            if len(cur_offers) > 4:
+                lines.append("  ... and {} more offer(s)".format(len(cur_offers) - 4))
+            return "\n".join(lines)
+
+        stage2_defaults = {
+            "filter_mode": BUY_FROM_ANYONE,
+            "seller_player": players[0],
+            "seller_city": seller_cities[0],
+            "amount": min(total_all_amount, available),
+        }
+
+        while True:
+            stage2 = await tui_form(
+                "Buy Resources — Offers & Amount",
+                [
+                    Field(
+                        key="filter_mode",
+                        label="Seller filter",
+                        kind="select",
+                        default=stage2_defaults["filter_mode"],
+                        required=True,
+                        choices=[
+                            (BUY_FROM_ANYONE, "Anyone in range (cheapest first)"),
+                            (BUY_FROM_PLAYER, "A specific player"),
+                            (BUY_FROM_CITY, "A specific city"),
+                        ],
+                    ),
+                    Field(
+                        key="seller_player",
+                        label="Player",
+                        kind="select",
+                        default=stage2_defaults["seller_player"],
+                        required=True,
+                        indent=2,
+                        choices=[(p, p) for p in players],
+                        visible_when=lambda v: v.get("filter_mode") == BUY_FROM_PLAYER,
+                    ),
+                    Field(
+                        key="seller_city",
+                        label="City",
+                        kind="select",
+                        default=stage2_defaults["seller_city"],
+                        required=True,
+                        indent=2,
+                        choices=[(c, c) for c in seller_cities],
+                        visible_when=lambda v: v.get("filter_mode") == BUY_FROM_CITY,
+                    ),
+                    Field(
+                        key="amount",
+                        label="Amount to buy",
+                        kind="int",
+                        default=stage2_defaults["amount"],
+                        min_val=1,
+                        max_val=min(total_all_amount, available),
+                        required=True,
+                        help_text="Max warehouse space: {}".format(
+                            addThousandSeparator(available)
+                        ),
+                    ),
+                ],
+                subtitle="Filter sellers and enter amount to buy",
+                info=breadcrumb,
+                info_fn=_stage2_info,
+                submit_label="Review Purchase",
+            )
+            if stage2 is None:
+                return None
+
+            filtered_offers, seller_player, seller_city = _filter_offers(stage2)
+            amount_to_buy = int(stage2["amount"])
+            if amount_to_buy <= 0:
+                await tui_message(
+                    "Buy Resources",
+                    "Purchase cancelled (amount must be at least 1).",
+                    level="warning",
+                )
+                return None
+
+            max_buyable = min(
+                sum(o["amountAvailable"] for o in filtered_offers), available
+            )
+            if amount_to_buy > max_buyable:
+                stage2_defaults["filter_mode"] = stage2["filter_mode"]
+                if stage2.get("seller_player") is not None:
+                    stage2_defaults["seller_player"] = stage2["seller_player"]
+                if stage2.get("seller_city") is not None:
+                    stage2_defaults["seller_city"] = stage2["seller_city"]
+                stage2_defaults["amount"] = max_buyable
+                await tui_message(
+                    "Buy Resources",
+                    "Only {} {} available for the selected filter / warehouse space.".format(
+                        addThousandSeparator(max_buyable),
+                        materials_names[resource],
+                    ),
+                    level="warning",
+                )
+                continue
+
+            total_cost = calculateCost(filtered_offers, amount_to_buy)
+            if total_cost > gold:
+                stage2_defaults["filter_mode"] = stage2["filter_mode"]
+                if stage2.get("seller_player") is not None:
+                    stage2_defaults["seller_player"] = stage2["seller_player"]
+                if stage2.get("seller_city") is not None:
+                    stage2_defaults["seller_city"] = stage2["seller_city"]
+                stage2_defaults["amount"] = amount_to_buy
+                await tui_message(
+                    "Buy Resources",
+                    "Buying {} {} costs {} gold, but you only have {} gold. Lower the amount or change the filter.".format(
+                        addThousandSeparator(amount_to_buy),
+                        materials_names[resource],
+                        addThousandSeparator(total_cost),
+                        addThousandSeparator(gold),
+                    ),
+                    level="warning",
+                )
+                continue
+            break
+
+        cap = price_cap(filtered_offers, amount_to_buy)
+
+        confirm_lines = [
+            "City:         {}".format(city["name"]),
+            "Resource:     {}".format(materials_names[resource]),
+        ]
+        if seller_player is not None:
+            confirm_lines.append("Seller:       {} (player)".format(seller_player))
+        elif seller_city is not None:
+            confirm_lines.append("Seller:       {} (city)".format(seller_city))
+        confirm_lines.extend([
+            "Amount:       {}".format(addThousandSeparator(amount_to_buy)),
+            "Max price:    {} gold/unit".format(cap),
+            "",
+            "Current gold: {}".format(addThousandSeparator(gold)),
+            "Total cost:   {}".format(addThousandSeparator(total_cost)),
+            "Final gold:   {}".format(addThousandSeparator(gold - total_cost)),
+        ])
+        proceed = await tui_confirm(
+            "Confirm Purchase",
+            "\n".join(confirm_lines),
+            default=True,
+            yes_label="Purchase",
+            no_label="Cancel",
+        )
+        if not proceed:
+            return None
+    except KeyboardInterrupt:
         return None
 
-    print("It will be purchased {}".format(addThousandSeparator(amount_to_buy)))
-    enter()
     # the task reads the offers again before each purchase: the config keeps what the user
     # decided, and never more than the highest price shown for this amount
     return {
@@ -709,8 +923,8 @@ def buyResources(session, event, stdin_fd, predetermined_input):
         "city_id": str(city["id"]),
         "resource": RESOURCE_KEYS[resource],
         "amount": amount_to_buy,
-        "max_price": price_cap(offers, amount_to_buy),
-        "seller_player": seller if seller_key == "jugadorAComprar" else None,
-        "seller_city": seller if seller_key == "ciudadDestino" else None,
+        "max_price": cap,
+        "seller_player": seller_player,
+        "seller_city": seller_city,
     }
 

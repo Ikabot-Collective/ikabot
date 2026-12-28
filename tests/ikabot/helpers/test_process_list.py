@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import multiprocessing
 import os
@@ -5,7 +6,7 @@ import time
 
 import pytest
 
-from ikabot.helpers.process import updateProcessList
+from ikabot.helpers.process import updateProcessList, updateProcessListAsync
 from ikabot.helpers.sessionStorage import get_session_data, init_storage, set_session_data
 from ikabot.web.session import Session
 
@@ -103,3 +104,30 @@ def test_concurrent_registration_keeps_every_process(session):
     finally:
         stop.set()
         [p.join() for p in procs]
+
+
+def test_update_process_list_never_calls_async_get_session_data_synchronously():
+    class FakeAsyncClient:
+        async def list_tasks(self, account_key=None, include_finished=False):
+            return {"tasks": [{"task_id": 1, "action": "demo"}]}
+
+    class FakeAsyncProxySession:
+        _executor_client = FakeAsyncClient()
+        account_key = ("a@b.com", "User", "1", "en")
+
+        async def getSessionData(self):
+            raise AssertionError("async getSessionData must not be called synchronously")
+
+        async def setSessionData(self, *args, **kwargs):
+            raise AssertionError("async setSessionData must not be called synchronously")
+
+    proxy = FakeAsyncProxySession()
+    assert updateProcessList(proxy) == []
+    assert asyncio.run(updateProcessListAsync(proxy)) == [{"task_id": 1, "action": "demo"}]
+
+    # Even without _executor_client, async getSessionData must never be invoked synchronously
+    class BareAsyncProxySession:
+        async def getSessionData(self):
+            raise AssertionError("async getSessionData must not be called synchronously")
+
+    assert updateProcessList(BareAsyncProxySession()) == []

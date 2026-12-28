@@ -1,12 +1,15 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import asyncio
 import math
 import random
 import re
 import time
 from datetime import datetime
 from decimal import *
+
+from ikabot.executor.context import TaskCancelled, current_cancel_event
 
 getcontext().prec = 30
 
@@ -57,7 +60,33 @@ def daysHoursMinutes(totalSeconds):
     return texto[:-1]
 
 
-def wait(seconds, maxrandom=0):
+def _compute_wait_delay(seconds, maxrandom=0):
+    if maxrandom > 0:
+        mu = math.log(maxrandom / 2)
+        jitter = min(random.lognormvariate(mu, 0.5), maxrandom)
+    else:
+        jitter = 0
+    return seconds + jitter
+
+
+def sync_wait(seconds, maxrandom=0):
+    """Synchronous cancellable wait for Stage 1 / custom sync @task threads.
+    Raises ``TaskCancelled`` immediately when the task's cancel_event is set.
+    """
+    cancel_event = current_cancel_event.get()
+    if seconds <= 0:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelled()
+        return
+    delay = _compute_wait_delay(seconds, maxrandom)
+    if cancel_event is not None:
+        if cancel_event.wait(delay):
+            raise TaskCancelled()
+    else:
+        time.sleep(delay)
+
+
+async def wait(seconds, maxrandom=0):
     """This function will wait the provided number of seconds plus a random number of seconds drawn from a log-normal distribution capped at maxrandom
     Parameters
     -----------
@@ -67,22 +96,21 @@ def wait(seconds, maxrandom=0):
         the maximum number of additional seconds to wait for
     """
     if seconds <= 0:
+        await asyncio.sleep(0)
         return
-    if maxrandom > 0:
-        mu = math.log(maxrandom / 2)
-        jitter = min(random.lognormvariate(mu, 0.5), maxrandom)
-    else:
-        jitter = 0
-    time.sleep(seconds + jitter)
+    await asyncio.sleep(_compute_wait_delay(seconds, maxrandom))
 
 
-def getCurrentCityId(session):
+async_wait = wait
+
+
+async def getCurrentCityId(session):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
+    session : ikabot.web.session.AsyncSession
     """
-    html = session.get()
+    html = await session.get()
     return re.search(r"currentCityId:\s(\d+),", html).group(1)
 
 

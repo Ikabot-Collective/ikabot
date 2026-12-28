@@ -1,14 +1,38 @@
-from ikabot.helpers.decorators import configurator
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import inspect
 import sys
 
-import requests
+import httpx
 
 import ikabot.config as config
-from ikabot.helpers.gui import *
-from ikabot.helpers.pedirInfo import read
+from ikabot.helpers.decorators import configurator
+from ikabot.helpers.tui import Field, tui_form, tui_message
+
+
+def _extract_proxy_url(proxy_dict):
+    if not isinstance(proxy_dict, dict):
+        return None
+    return proxy_dict.get("https") or proxy_dict.get("http") or None
+
+
+def _test_proxy_sync(session, proxy_dict):
+    try:
+        proxy_url = _extract_proxy_url(proxy_dict)
+        client_kwargs = {
+            "verify": config.do_ssl_verify,
+            "timeout": 10.0,
+            "follow_redirects": True,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        with httpx.Client(**client_kwargs) as client:
+            client.get(session.urlBase)
+    except Exception as e:
+        print("Proxy test failure. Error: " + str(e))
+        return False
+    return True
 
 
 def show_proxy(session):
@@ -16,7 +40,7 @@ def show_proxy(session):
     msg = "using proxy:"
     if "proxy" in session_data and session_data["proxy"]["set"] is True:
         curr_proxy = session_data["proxy"]["conf"]["https"]
-        if test_proxy(session, session_data["proxy"]["conf"]) is False:
+        if _test_proxy_sync(session, session_data["proxy"]["conf"]) is False:
             session_data["proxy"]["set"] = False
             session.setSessionData(session_data)
             sys.exit(
@@ -39,97 +63,185 @@ def show_proxy(session):
         )
 
 
-def test_proxy(session, proxy_dict):
+async def test_proxy(session, proxy_dict):
     try:
-        requests.get(
-            session.urlBase,
-            proxies=proxy_dict,
-            verify=config.do_ssl_verify,
-            timeout=10,
-        )
+        proxy_url = _extract_proxy_url(proxy_dict)
+        client_kwargs = {
+            "verify": config.do_ssl_verify,
+            "timeout": 10.0,
+            "follow_redirects": True,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            await client.get(session.urlBase)
     except Exception as e:
-        print('Proxy test failure. Error: ' + str(e))
+        print("Proxy test failure. Error: " + str(e))
         return False
     return True
 
 
-def read_proxy(session):
-    print(
-        
-        "Enter the proxy: protocol://username:password@address:port\n(examples: socks5://127.0.0.1:9050, https://45.117.163.22:8080):"
-        
-    )
-    print("Enter 0 to go back.")
-    while True:
-        proxy_str = read(msg="proxy: ", additionalValues=["0"])
-        if proxy_str == "0":
-            return None
-        if not proxy_str.strip():
-            print("The proxy address can't be empty.")
-            continue
-        break
-    proxy_dict = {"http": proxy_str, "https": proxy_str}
-    if test_proxy(session, proxy_dict) is False:
-        print("The proxy does not work.")
-        enter()
-        return None
-    print("The proxy works and it will be used for all future requests sent by new ikabot processes.")
-    enter()
-    return proxy_dict
-
-
 @configurator
-def proxyConf(session, event, stdin_fd, predetermined_input):
+async def proxyConf(session, event, stdin_fd, predetermined_input):
     """
     Parameters
     ----------
-    session : ikabot.web.session.Session
-    event : multiprocessing.Event
+    session : ikabot.web.session.AsyncSession
+    event : Event
     stdin_fd: int
-    predetermined_input : multiprocessing.managers.SyncManager.list
+    predetermined_input : list
     """
     try:
-        banner()
-        print(
-            "Warning: The proxy does not apply to the requests sent to the lobby!\n"
+        session_data = session.getSessionData()
+        if inspect.isawaitable(session_data):
+            session_data = await session_data
+
+        has_proxy = (
+            isinstance(session_data.get("proxy"), dict)
+            and session_data["proxy"].get("set") is True
+        )
+        curr_conf = (
+            session_data["proxy"].get("conf")
+            if isinstance(session_data.get("proxy"), dict)
+            else {}
+        ) or {}
+        curr_http = str(curr_conf.get("http") or "")
+        curr_https = str(curr_conf.get("https") or "")
+        curr_proxy = _extract_proxy_url(curr_conf) or ""
+
+        if has_proxy:
+            if curr_http and curr_https and curr_http != curr_https:
+                status_line = f"Current proxy: HTTP={curr_http} | HTTPS={curr_https}"
+            else:
+                status_line = f"Current proxy: {curr_proxy}"
+        else:
+            status_line = "Current proxy: None"
+
+        info_text = (
+            f"{status_line}\n"
+            "Warning: The proxy does not apply to requests sent to the lobby!\n"
+            "Format: protocol://username:password@address:port "
+            "(e.g. socks5://127.0.0.1:9050)"
         )
 
-        session_data = session.getSessionData()
-        if "proxy" not in session_data or session_data["proxy"]["set"] is False:
-            print("Right now, there is no proxy configured.")
-            proxy_dict = read_proxy(session)
-            if proxy_dict is None:
-                event.set()
-                return
-            session_data["proxy"] = {}
-            session_data["proxy"]["conf"] = proxy_dict
-            session_data["proxy"]["set"] = True
-        else:
-            curr_proxy = session_data["proxy"]["conf"]["https"]
-            print("Current proxy: {}".format(curr_proxy))
-            print("What do you want to do?")
-            print("0) Exit")
-            print("1) Set a new proxy")
-            print("2) Remove the current proxy")
-            rta = read(min=0, max=2)
+        action_choices = [
+            ("set", "Set / Update proxy"),
+            ("remove", "Remove proxy"),
+        ]
+        if has_proxy:
+            action_choices.append(("test", "Test current proxy"))
 
-            if rta == 0:
-                event.set()
-                return
-            if rta == 1:
-                proxy_dict = read_proxy(session)
-                if proxy_dict is None:
-                    event.set()
-                    return
-                session_data["proxy"]["conf"] = proxy_dict
-                session_data["proxy"]["set"] = True
-            if rta == 2:
-                session_data["proxy"]["set"] = False
-                print("The proxy has been removed.")
-                enter()
+        fields = [
+            Field(
+                "action",
+                "Action",
+                kind="select",
+                default="set",
+                choices=action_choices,
+            ),
+            Field(
+                "http_proxy",
+                "HTTP proxy",
+                kind="text",
+                default=curr_http if has_proxy else "",
+                allow_empty=True,
+                indent=2,
+                visible_when=lambda v: v["action"] == "set",
+                help_text="e.g. http://user:pass@1.2.3.4:8080 (defaults to HTTPS proxy if blank)",
+            ),
+            Field(
+                "https_proxy",
+                "HTTPS proxy",
+                kind="text",
+                default=curr_https if has_proxy else "",
+                allow_empty=True,
+                indent=2,
+                visible_when=lambda v: v["action"] == "set",
+                help_text="e.g. socks5://127.0.0.1:9050 (defaults to HTTP proxy if blank)",
+            ),
+        ]
 
-        session.setSessionData(session_data)
+        form_data = await tui_form(
+            "Configure Proxy",
+            fields,
+            subtitle="Configure or remove the proxy used for game requests",
+            info=info_text,
+            submit_label="Apply",
+        )
+        if form_data is None:
+            event.set()
+            return None
+
+        action = form_data["action"]
+        if action == "set":
+            http_val = str(form_data.get("http_proxy") or "").strip()
+            https_val = str(form_data.get("https_proxy") or "").strip()
+            if not http_val and not https_val:
+                await tui_message(
+                    "Configure Proxy",
+                    "At least one proxy URL (HTTP or HTTPS) must be provided.",
+                    level="error",
+                )
+                event.set()
+                return None
+            proxy_dict = {
+                "http": http_val or https_val,
+                "https": https_val or http_val,
+            }
+            if await test_proxy(session, proxy_dict) is False:
+                shown_url = _extract_proxy_url(proxy_dict) or http_val
+                await tui_message(
+                    "Proxy Test Failed",
+                    f"The proxy '{shown_url}' did not respond properly and was not saved.",
+                    level="error",
+                )
+                event.set()
+                return None
+            session_data["proxy"] = {"conf": proxy_dict, "set": True}
+            set_res = session.setSessionData(session_data)
+            if inspect.isawaitable(set_res):
+                await set_res
+            await tui_message(
+                "Proxy Configured",
+                "The proxy works and will be used for all future requests sent by new ikabot tasks.",
+                level="success",
+            )
+            event.set()
+            return None
+
+        if action == "test":
+            ok = await test_proxy(session, curr_conf)
+            await tui_message(
+                "Proxy Test",
+                f"Proxy '{curr_proxy}' is working."
+                if ok
+                else f"Proxy '{curr_proxy}' test failed.",
+                level="success" if ok else "error",
+            )
+            event.set()
+            return None
+
+        if action == "remove":
+            if not has_proxy:
+                await tui_message(
+                    "Configure Proxy",
+                    "No proxy is currently configured.",
+                    level="info",
+                )
+                event.set()
+                return None
+            session_data["proxy"]["set"] = False
+            set_res = session.setSessionData(session_data)
+            if inspect.isawaitable(set_res):
+                await set_res
+            await tui_message(
+                "Proxy Removed",
+                "The proxy has been disabled and removed.",
+                level="success",
+            )
+
         event.set()
+        return None
     except KeyboardInterrupt:
         event.set()
-        return
+        return None
