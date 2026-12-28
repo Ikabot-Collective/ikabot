@@ -614,23 +614,16 @@ async def webServer(session, event, stdin_fd, predetermined_input, port=None):
             validator=lambda val: _validate_port_value(val, default_port),
             help_text=f"1 - 65535, or blank / 0 to use {default_port} ({port_source})",
         ),
-        Field(
-            "confirm_start",
-            "Start Web Server now",
-            kind="bool",
-            default=True,
-            help_text="Play Ikariam in browser without logging ikabot out",
-        ),
     ]
 
     form_data = await tui_form(
         "Ikabot Web Server",
         fields,
-        subtitle="Configure listening port and start the Ikabot web server",
+        subtitle="Choose the port and play Ikariam in the browser without logging ikabot out",
         info_fn=_info_fn,
         submit_label="Start Web Server",
     )
-    if form_data is None or not form_data.get("confirm_start", True):
+    if form_data is None:
         return None
 
     chosen_raw = form_data.get("port")
