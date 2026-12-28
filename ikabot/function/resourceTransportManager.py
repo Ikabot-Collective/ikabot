@@ -451,7 +451,7 @@ async def prepare_resourceTransportManager(
     return config
 
 
-@task("resourceTransportManager", prepare=prepare_resourceTransportManager)
+@task("resourceTransportManager", prepare=prepare_resourceTransportManager, prepare_in_menu=True)
 async def do_it_unified(session, mode, origin_cities=None, destination_city=None, island=None, interval_hours=0, resource_config=None,
                         useFreighters=False, send_mode=None, notify=None, origin_city=None, destination_cities=None,
                         info="", telegram_enabled=None, notify_on_start=None):

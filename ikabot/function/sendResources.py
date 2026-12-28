@@ -129,7 +129,7 @@ async def prepare_sendResources(session, routes, useFreighters=False):
     return {"routes": checked, "useFreighters": asBool(useFreighters, "useFreighters")}
 
 
-@task("sendResources", prepare=prepare_sendResources)
+@task("sendResources", prepare=prepare_sendResources, prepare_in_menu=True)
 async def do_it(session, routes, useFreighters=False):
     """
     Parameters

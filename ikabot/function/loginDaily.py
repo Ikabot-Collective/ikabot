@@ -248,7 +248,7 @@ async def prepare_loginDaily(session, wine_city, cinetheatre=None, favour_tasks=
     }
 
 
-@task("loginDaily", prepare=prepare_loginDaily)
+@task("loginDaily", prepare=prepare_loginDaily, prepare_in_menu=True)
 async def do_it(session, wine_city, cinetheatre=False, favour_tasks=None, collect_ambrosia=False,
                 wood_city=None, luxury_city=None):
     """

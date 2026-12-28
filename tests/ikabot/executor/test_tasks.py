@@ -374,6 +374,13 @@ def test_start_task_by_name_prepare_and_custom_path(tmp_path):
             assert rec.config == {"count": 6}
             assert rec.state == "finished"
 
+            # the menu already prepared this config: it is not prepared twice
+            rec = await tm.start_task_by_name(sess, "_test_prep_task", {"count": 6}, prepared=True)
+            await rec._asyncio_task
+            assert rec.config == {"count": 6}
+            with pytest.raises(ValueError, match="Unknown config parameter"):
+                await tm.start_task_by_name(sess, "_test_prep_task", {"nope": 1}, prepared=True)
+
             rec_c = await tm.start_task_by_name(
                 sess,
                 "my_custom_mod",
@@ -388,6 +395,50 @@ def test_start_task_by_name_prepare_and_custom_path(tmp_path):
         finally:
             _TASK_REGISTRY.pop("_test_prep_task", None)
             _TASK_REGISTRY.pop("my_custom_mod", None)
+
+    asyncio.run(_run())
+
+
+def test_city_list_is_read_once_per_launch_but_always_by_running_tasks():
+    from ikabot.helpers.taskConfig import requireOwnCity
+
+    page = (
+        r"relatedCityData: JSON.parse('{\"city_1\":{\"id\":1,\"name\":\"A\",\"relationship\":\"ownCity\"},"
+        r"\"city_2\":{\"id\":2,\"name\":\"B\",\"relationship\":\"ownCity\"},\"additionalInfo\":1}')"
+    )
+
+    async def _run():
+        tm = TaskManager(EventBus())
+        sess = _DummySession()
+        reads = []
+
+        async def get(*args, **kwargs):
+            reads.append(1)
+            return page
+
+        sess.get = get
+
+        async def check(session, cities):
+            return {"cities": [await requireOwnCity(session, city, "cities") for city in cities]}
+
+        @task("_test_city_list_task", prepare=check)
+        async def body(session, cities):
+            reads.clear()
+            await check(session, cities)
+
+        try:
+            for _ in range(2):  # the second launch does not reuse the list of the first one
+                reads.clear()
+                with pytest.raises(ValueError, match="not one of your cities"):
+                    await tm.start_task_by_name(sess, "_test_city_list_task", {"cities": [1, 2, 3]})
+                assert len(reads) == 1
+
+            rec = await tm.start_task_by_name(sess, "_test_city_list_task", {"cities": [1, 2]})
+            await rec._asyncio_task
+            assert rec.state == "finished"
+            assert len(reads) == 2
+        finally:
+            _TASK_REGISTRY.pop("_test_city_list_task", None)
 
     asyncio.run(_run())
 

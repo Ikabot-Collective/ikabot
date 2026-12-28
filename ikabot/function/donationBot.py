@@ -207,7 +207,7 @@ async def prepare_donationBot(session, cities_dict, waiting_time=24 * 60, donate
     }
 
 
-@task("donationBot", prepare=prepare_donationBot)
+@task("donationBot", prepare=prepare_donationBot, prepare_in_menu=True)
 async def do_it(
     session,
     cities_dict,

@@ -133,7 +133,7 @@ def _send_error(session, info, exc_text):
 # @task decorator
 # ---------------------------------------------------------------------------
 
-def task(configurator_name, prepare=None):
+def task(configurator_name, prepare=None, prepare_in_menu=False):
     """Register a background task function for a given configurator.
 
     Parameters
@@ -143,10 +143,17 @@ def task(configurator_name, prepare=None):
         belongs to.  This is used as the lookup key so the configurator can
         find and invoke its task automatically.
     prepare : callable, optional
-        ``prepare(session, **config)`` checks a config given on the CLI / IPC
-        before the task process is started. It raises ``ValueError`` with a
+        ``prepare(session, **config)`` checks a config before the task is
+        started, from the CLI and from the menu. It raises ``ValueError`` with a
         message for the user, or returns the config to run the task with
-        (e.g. with defaults filled in). The menu's configurator does not use it.
+        (e.g. with defaults filled in). It runs in the Executor and reads the
+        game again, unless ``prepare_in_menu`` is set.
+    prepare_in_menu : bool, optional
+        For a task started from the menu, run ``prepare`` in the menu, which
+        uses the city pages its ``async`` configurator read less than two
+        minutes ago instead of asking the game for them again. The CLI is not
+        affected. Only for tasks that read again, when they start, whatever may
+        have changed since then (resources, prices, free ships).
 
     The decorated function **must** accept all its runtime state as explicit
     keyword parameters (no reliance on module-level globals for configuration).
@@ -215,6 +222,7 @@ def task(configurator_name, prepare=None):
         # Keep a reference to the original unwrapped function for direct use
         wrapper.__wrapped__ = func
         wrapper.prepare = prepare
+        wrapper.prepare_in_menu = bool(prepare_in_menu and prepare is not None)
         return wrapper
 
     return decorator

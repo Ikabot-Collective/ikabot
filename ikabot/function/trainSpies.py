@@ -557,7 +557,7 @@ async def prepare_trainSpies(
     }
 
 
-@task("trainSpies", prepare=prepare_trainSpies)
+@task("trainSpies", prepare=prepare_trainSpies, prepare_in_menu=True)
 async def do_trainSpies(
     session,
     run_hours,

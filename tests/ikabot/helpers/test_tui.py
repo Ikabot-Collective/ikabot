@@ -1843,8 +1843,8 @@ def test_run_configurator_submits_multiple_tasks_for_list_result():
     fake_client.list_tasks = AsyncMock(return_value={"tasks": []})
     fake_client.start_task = AsyncMock(
         side_effect=[
-            {"task_id": 10, "task": "constructionList"},
-            {"task_id": 11, "task": "constructionList"},
+            {"task_id": 10, "task": "twoTasks"},
+            {"task_id": 11, "task": "twoTasks"},
         ]
     )
     tui = IkabotTUI(client=fake_client, auto_start=False)
@@ -1866,13 +1866,13 @@ def test_run_configurator_submits_multiple_tasks_for_list_result():
     )
 
     @configurator
-    async def constructionList(session, event, stdin_fd, pred):
+    async def twoTasks(session, event, stdin_fd, pred):
         return [
             {"session": session, "city_id": "100", "buildings": []},
             {"session": session, "city_id": "200", "buildings": []},
         ]
 
-    res = asyncio.run(tui.run_configurator(constructionList, ak))
+    res = asyncio.run(tui.run_configurator(twoTasks, ak))
     assert fake_client.start_task.await_count == 2
     assert fake_client.start_task.await_args_list[0].kwargs["config"] == {
         "city_id": "100",
@@ -1884,5 +1884,5 @@ def test_run_configurator_submits_multiple_tasks_for_list_result():
     }
     assert res["task_id"] == 10
     assert len(res["tasks"]) == 2
-    assert "Started 2 constructionList tasks (#10, #11)" in tui.state.notice
+    assert "Started 2 twoTasks tasks (#10, #11)" in tui.state.notice
 

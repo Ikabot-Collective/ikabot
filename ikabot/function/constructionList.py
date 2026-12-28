@@ -1371,7 +1371,7 @@ async def build_first_levels(session, city_id, targets, plan):
             for target in targets if target["position"] not in failed]
 
 
-@task("constructionList", prepare=prepare_constructionList)
+@task("constructionList", prepare=prepare_constructionList, prepare_in_menu=True)
 async def do_it(session, city_id=None, buildings=None, transport=None, expand=True, order="priority", city_name=None,
                 shipments=None, expand_overall=None, wait_resources=None, construction_queue=None, total_time=None):
     """Sends the resources the upgrades lack, and builds and expands the buildings in the chosen order
