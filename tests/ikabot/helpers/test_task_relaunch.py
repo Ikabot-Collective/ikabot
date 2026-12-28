@@ -59,7 +59,7 @@ MENU = {
                    "dayStart": None, "dayEnd": None, "nightStart": None, "nightEnd": None, "autoConvert": "n", "convertPerMission": 0,
                    "maxRandomWaitingTime": 60, "piracyCities": FORTRESS},
     "webServer": {"port": 43000, "local_network_ip": "192.168.0.10"},
-    "loginDaily": {"wine_city": "111", "wood_city": "222", "luxury_city": "222", "favour_tasks": ["resource", "look", "online", "complete"], "collect_ambrosia": True},
+    "loginDaily": {"wine_city": "111", "cinetheatre": True, "favour_tasks": ["resource", "look", "online", "complete"], "collect_ambrosia": True},
     "dumpWorld": {"waiting_time": 1.5, "coords": (50, 60), "radius": 15, "shallow": False, "non_empty_islands": True, "show_progress": True},
     "dumpWorld (shallow)": {"waiting_time": 0.5, "coords": None, "radius": None, "shallow": True, "non_empty_islands": False, "show_progress": True},
     "sendResources": {"routes": [{"from": "111", "to": "222", "resources": [1000, 0, 0, 0, 0]},
@@ -152,6 +152,8 @@ MENU = {
     "donate (all)": {"city_id": "111", "type": "resource", "amount": "all"},
     "constructionList (template)": {"city_id": "111", "buildings": [
         {"building": "warehouse", "upgradeTo": 10}, {"building": "museum", "upgradeTo": 4}], "order": "time"},
+    # loginDaily started from an older menu, which saved a city for each cinetheatre bonus
+    "loginDaily (cinetheatre cities)": {"wine_city": "111", "wood_city": "222", "luxury_city": "222", "favour_tasks": [], "collect_ambrosia": True},
     "loginDaily (old menu)": {"wine_city": {"id": 111, "name": "Alpha", "position": []}, "wood_city": None, "luxury_city": None,
                               "favour_tasks": ["Collect resource favour", "Look at hightscore/shop/inventory"], "collect_ambrosia": False},
 }

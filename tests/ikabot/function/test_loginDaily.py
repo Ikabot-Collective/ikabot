@@ -22,8 +22,7 @@ class TestPrepareLoginDaily(unittest.IsolatedAsyncioTestCase):
             await prepare_loginDaily(MagicMock(), wine_city=111),
             {
                 "wine_city": "111",
-                "wood_city": None,
-                "luxury_city": None,
+                "cinetheatre": False,
                 "favour_tasks": [],
                 "collect_ambrosia": False,
             },
@@ -33,13 +32,11 @@ class TestPrepareLoginDaily(unittest.IsolatedAsyncioTestCase):
         config = await prepare_loginDaily(
             MagicMock(),
             wine_city="111",
-            wood_city="222",
-            luxury_city=222,
+            cinetheatre="yes",
             favour_tasks=["look", "Resource", "look"],
             collect_ambrosia="y",
         )
-        self.assertEqual(config["wood_city"], "222")
-        self.assertEqual(config["luxury_city"], "222")
+        self.assertIs(config["cinetheatre"], True)
         self.assertEqual(config["favour_tasks"], ["look", "resource"])
         self.assertIs(config["collect_ambrosia"], True)
 
@@ -57,14 +54,15 @@ class TestPrepareLoginDaily(unittest.IsolatedAsyncioTestCase):
             collect_ambrosia=True,
         )
         self.assertEqual(config["wine_city"], "111")
-        self.assertEqual(config["wood_city"], "222")
+        self.assertIs(config["cinetheatre"], True)
+        self.assertNotIn("wood_city", config)
         self.assertEqual(config["favour_tasks"], ["resource", "look", "complete"])
 
     async def test_rejects_bad_values(self, _mock_ids):
         with self.assertRaisesRegex(ValueError, "wine_city 999 is not one of your cities. Your cities: 111 \\(Alpha\\)"):
             await prepare_loginDaily(MagicMock(), wine_city=999)
-        with self.assertRaisesRegex(ValueError, "luxury_city must be an id"):
-            await prepare_loginDaily(MagicMock(), wine_city=111, luxury_city="Beta")
+        with self.assertRaisesRegex(ValueError, "cinetheatre must be true or false"):
+            await prepare_loginDaily(MagicMock(), wine_city=111, cinetheatre="Beta")
         with self.assertRaisesRegex(ValueError, "unknown task 'highscore', use resource, look, online, complete"):
             await prepare_loginDaily(MagicMock(), wine_city=111, favour_tasks=["highscore"])
         with self.assertRaisesRegex(ValueError, 'favour_tasks must be a list of tasks or "all"'):
@@ -180,22 +178,14 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             [
                 "wine_city",
                 "cinetheatre",
-                "wood_city",
-                "luxury_city",
                 "collect_ambrosia",
                 "collect_favour",
                 "favour_tasks",
             ],
         )
         # Verify dynamic visibility predicates & indentation
-        self.assertEqual(fmap["wood_city"].indent, 2)
-        self.assertEqual(fmap["luxury_city"].indent, 2)
         self.assertEqual(fmap["favour_tasks"].indent, 2)
         self.assertEqual(fmap["favour_tasks"].kind, "multi_select")
-        self.assertFalse(fmap["wood_city"].visible_when({"cinetheatre": False}))
-        self.assertTrue(fmap["wood_city"].visible_when({"cinetheatre": True}))
-        self.assertFalse(fmap["luxury_city"].visible_when({"cinetheatre": False}))
-        self.assertTrue(fmap["luxury_city"].visible_when({"cinetheatre": True}))
         self.assertFalse(fmap["favour_tasks"].visible_when({"collect_favour": False}))
         self.assertTrue(fmap["favour_tasks"].visible_when({"collect_favour": True}))
         # Verify requested defaults: cinetheatre, ambrosia, favour, and all 4 sub-checkboxes enabled
@@ -217,8 +207,6 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
                 return_value={
                     "wine_city": "111",
                     "cinetheatre": True,
-                    "wood_city": "222",
-                    "luxury_city": "222",
                     "collect_ambrosia": True,
                     "collect_favour": True,
                     "favour_tasks": ["complete", "resource", "look"],
@@ -234,8 +222,7 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             {
                 "session": session,
                 "wine_city": "111",
-                "wood_city": "222",
-                "luxury_city": "222",
+                "cinetheatre": True,
                 "favour_tasks": ["resource", "look", "complete"],
                 "collect_ambrosia": True,
             },
@@ -250,8 +237,7 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             prepared,
             {
                 "wine_city": "111",
-                "wood_city": "222",
-                "luxury_city": "222",
+                "cinetheatre": True,
                 "favour_tasks": ["resource", "look", "complete"],
                 "collect_ambrosia": True,
             },
@@ -267,8 +253,6 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
                 return_value={
                     "wine_city": "111",
                     "cinetheatre": False,
-                    "wood_city": "111",
-                    "luxury_city": "111",
                     "collect_ambrosia": False,
                     "collect_favour": False,
                     "favour_tasks": list(TASK_FUNCTIONS.keys()),
@@ -282,8 +266,7 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             {
                 "session": session,
                 "wine_city": "111",
-                "wood_city": None,
-                "luxury_city": None,
+                "cinetheatre": False,
                 "favour_tasks": [],
                 "collect_ambrosia": False,
             },
@@ -296,8 +279,7 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             prepared,
             {
                 "wine_city": "111",
-                "wood_city": None,
-                "luxury_city": None,
+                "cinetheatre": False,
                 "favour_tasks": [],
                 "collect_ambrosia": False,
             },
@@ -357,21 +339,9 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
                 try:
                     self.assertTrue(await _wait_text("Daily bonus wine city"))
                     # New defaults: cinetheatre, ambrosia, favour, and all subfields start visible/enabled
-                    self.assertIn("Cinetheatre wood city", _screen_text())
-                    self.assertIn("Cinetheatre luxury city", _screen_text())
                     self.assertIn("Favour tasks", _screen_text())
-                    # Down -> cinetheatre, Space -> hides wood_city & luxury_city!
-                    pi.send_text("\x1b[B ")
-                    await asyncio.sleep(0.05)
-                    self.assertNotIn("Cinetheatre wood city", _screen_text())
-                    # Space again -> reveals wood_city & luxury_city!
-                    pi.send_text(" ")
-                    self.assertTrue(await _wait_text("Cinetheatre wood city"))
-                    self.assertIn("Cinetheatre luxury city", _screen_text())
-                    # Down -> wood_city, Right -> Beta (222)
-                    # Down -> luxury_city, Right -> Beta (222)
-                    # (collect_ambrosia and collect_favour already default to True)
-                    pi.send_text("\x1b[B\x1b[C\x1b[B\x1b[C")
+                    # Right -> wine city Beta (222), Down -> cinetheatre, Space -> off
+                    pi.send_text("\x1b[C\x1b[B ")
                     # Down -> collect_ambrosia, Down -> collect_favour, Space -> hides Favour tasks
                     pi.send_text("\x1b[B\x1b[B ")
                     await asyncio.sleep(0.05)
@@ -399,9 +369,8 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             cfg,
             {
                 "session": session,
-                "wine_city": "111",
-                "wood_city": "222",
-                "luxury_city": "222",
+                "wine_city": "222",
+                "cinetheatre": False,
                 "favour_tasks": list(TASK_FUNCTIONS.keys()),
                 "collect_ambrosia": True,
             },
@@ -410,9 +379,8 @@ class TestLoginDailyConfigurator(unittest.IsolatedAsyncioTestCase):
             prepared = await prepare_loginDaily(
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )
-        self.assertEqual(prepared["wine_city"], "111")
-        self.assertEqual(prepared["wood_city"], "222")
-        self.assertEqual(prepared["luxury_city"], "222")
+        self.assertEqual(prepared["wine_city"], "222")
+        self.assertEqual(prepared["cinetheatre"], False)
         self.assertEqual(prepared["collect_ambrosia"], True)
         self.assertEqual(prepared["favour_tasks"], list(TASK_FUNCTIONS.keys()))
 
