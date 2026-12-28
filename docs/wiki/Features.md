@@ -81,5 +81,5 @@ Ikabot provides educational examples for account maintenance, city management, r
 |---|---|
 | Telegram data | Sets or updates Telegram notification settings. |
 | Message Telegram Bot | Sends a test message to the configured Telegram bot. |
-| Load custom Ikabot module | Adds, removes, or runs custom Python modules from local files or URLs. |
+| Load custom Ikabot module | Adds, removes, or runs custom Python modules from local files or URLs. Modules written for older versions still work, each one runs in its own process. |
 | Developer Data | Displays troubleshooting information such as install path, API address, host, URL base, and cookies. |

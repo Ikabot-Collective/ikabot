@@ -12,7 +12,8 @@ Handles two custom-module styles:
    the Executor with ``SyncProxySession``, registers its OS PID via
    ``register_legacy_task``, forwards status/info updates via
    ``update_legacy_task``, and detaches from the terminal (``os.setsid()`` on
-   POSIX) after ``event.set()``.
+   POSIX) after ``event.set()``. ``@configurator`` modules written before asyncio
+   (they call the helpers that are async now without ``await``) run this way too.
 """
 
 import argparse
@@ -175,7 +176,8 @@ _LEGACY_ASYNC_HELPER_TARGETS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 
 def _unwrap_legacy_arg(value: Any) -> Any:
     if isinstance(value, SyncProxySession):
-        async_proxy = getattr(value, "_async_proxy", None)
+        in_main = threading.current_thread() is threading.main_thread()
+        async_proxy = getattr(value, "_async_proxy" if in_main else "_thread_async_proxy", None)
         if async_proxy is not None:
             async_proxy.padre = getattr(value, "padre", False)
             return async_proxy
@@ -185,7 +187,7 @@ def _unwrap_legacy_arg(value: Any) -> Any:
 def _make_legacy_sync_shim(
     orig_async_fn: Any,
     loop: asyncio.AbstractEventLoop,
-    loop_lock: threading.Lock,
+    thread_loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> Any:
     @functools.wraps(orig_async_fn)
     def _shimmed(*args: Any, **kwargs: Any) -> Any:
@@ -202,8 +204,10 @@ def _make_legacy_sync_shim(
             finally:
                 _in_legacy_async.reset(tok)
 
-        with loop_lock:
+        if thread_loop is None or threading.current_thread() is threading.main_thread():
             return loop.run_until_complete(_invoke())
+        # threads of the module share a second loop, so a long wait does not stop the others
+        return asyncio.run_coroutine_threadsafe(_invoke(), thread_loop).result()
 
     _shimmed._legacy_shim_wrapped = orig_async_fn
     return _shimmed
@@ -211,7 +215,7 @@ def _make_legacy_sync_shim(
 
 def _install_legacy_async_shims(
     loop: asyncio.AbstractEventLoop,
-    loop_lock: Optional[threading.Lock] = None,
+    thread_loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> None:
     """Install sync wrappers around the 10 migrated async I/O helper modules.
 
@@ -219,7 +223,6 @@ def _install_legacy_async_shims(
     sync custom modules calling ``getIdsOfCities``, ``executeRoutes``, ``wait``,
     ``sendToBot``, etc. continue working with zero duplicated helper code.
     """
-    lock = loop_lock or threading.Lock()
     for mod_path, func_names in _LEGACY_ASYNC_HELPER_TARGETS:
         mod = importlib.import_module(mod_path)
         for fname in func_names:
@@ -228,7 +231,22 @@ def _install_legacy_async_shims(
                 continue
             orig = getattr(fn, "_legacy_shim_wrapped", fn)
             if inspect.iscoroutinefunction(orig):
-                setattr(mod, fname, _make_legacy_sync_shim(orig, loop, lock))
+                setattr(mod, fname, _make_legacy_sync_shim(orig, loop, thread_loop))
+
+
+def _async_helpers_in(mod: Any) -> Dict[str, Any]:
+    """Async ikabot functions that a module written before asyncio calls as sync ones.
+    Empty when the module has async functions of its own: it was written for them.
+    """
+    found: Dict[str, Any] = {}
+    for name, value in vars(mod).items():
+        if inspect.iscoroutinefunction(value):
+            origin = getattr(value, "__module__", None) or ""
+            if origin == mod.__name__:
+                return {}
+            if origin.startswith("ikabot."):
+                found[name] = value
+    return found
 
 
 def _load_module_file(filepath: str, module_name: Optional[str] = None) -> Tuple[str, Any]:
@@ -253,7 +271,7 @@ def inspect_custom_module(
     of ``"modern_configurator"``, ``"modern_task"``, or ``"legacy_raw"``.
     """
     abs_path = os.path.abspath(filepath)
-    before_keys = set(_TASK_REGISTRY.keys())
+    registry_before = dict(_TASK_REGISTRY)
     mod_name, mod = _load_module_file(abs_path, name)
     fn = getattr(mod, mod_name, None)
     if fn is None or not callable(fn):
@@ -261,7 +279,7 @@ def inspect_custom_module(
             f"Custom module '{abs_path}' does not define callable '{mod_name}'."
         )
 
-    new_keys = [k for k in _TASK_REGISTRY if k not in before_keys]
+    new_keys = [k for k in _TASK_REGISTRY if k not in registry_before]
 
     def _find_registered_task(preferred: Optional[str]) -> Optional[str]:
         if preferred and preferred in _TASK_REGISTRY:
@@ -278,6 +296,11 @@ def inspect_custom_module(
         return None
 
     if getattr(fn, "_is_configurator", False):
+        if _async_helpers_in(mod):
+            # its @task must not replace the one of ikabot with the same name
+            _TASK_REGISTRY.clear()
+            _TASK_REGISTRY.update(registry_before)
+            return "legacy_raw", mod_name, fn, None
         return "modern_configurator", mod_name, fn, _find_registered_task(
             getattr(fn, "_task_name", None)
         )
@@ -518,7 +541,7 @@ def spawn_legacy_custom_module(
         os_pid: Optional[int] = child_pid
         with conn:
             conn.settimeout(5.0)
-            rfile = conn.makefile("rb")
+            rfile = conn.makefile("rb", buffering=0)
             try:
                 if cancel_event is not None and cancel_event.is_set():
                     _terminate_legacy_proc(sub_proc)
@@ -544,6 +567,8 @@ def spawn_legacy_custom_module(
                             f"Timed out waiting for legacy custom module '{mod_name}' to call event.set()."
                         )
                     try:
+                        # rfile cannot be read again after a timeout, so wait on the socket
+                        conn.recv(1, socket.MSG_PEEK)
                         msg = sync_read_message(rfile)
                     except socket.timeout:
                         if not child_alive():
@@ -921,6 +946,8 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
     client: Optional[ExecutorClient] = None
     async_client: Optional[AsyncExecutorClient] = None
     legacy_loop: Optional[asyncio.AbstractEventLoop] = None
+    thread_client: Optional[AsyncExecutorClient] = None
+    thread_loop: Optional[asyncio.AbstractEventLoop] = None
     task_id: Optional[int] = None
     cancelled_by_signal = False
     event_sent = False
@@ -957,8 +984,9 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
             return 1
 
         legacy_loop = asyncio.new_event_loop()
-        loop_lock = threading.Lock()
-        _install_legacy_async_shims(legacy_loop, loop_lock)
+        thread_loop = asyncio.new_event_loop()
+        threading.Thread(target=thread_loop.run_forever, name="ikabot-legacy-loop", daemon=True).start()
+        _install_legacy_async_shims(legacy_loop, thread_loop)
 
         client = ExecutorClient(
             host=payload["executor_host"],
@@ -969,12 +997,16 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
         )
         client.connect()
 
-        async_client = AsyncExecutorClient(
-            host=payload["executor_host"],
-            port=int(payload["executor_port"]),
-            authkey=payload["executor_authkey"],
-            data_dir=payload.get("data_dir"),
-            client_name=f"legacy-async-{payload['name']}",
+        # thread_client connects the first time a thread of the module uses it
+        async_client, thread_client = (
+            AsyncExecutorClient(
+                host=payload["executor_host"],
+                port=int(payload["executor_port"]),
+                authkey=payload["executor_authkey"],
+                data_dir=payload.get("data_dir"),
+                client_name=f"legacy-async-{payload['name']}",
+            )
+            for _ in range(2)
         )
         legacy_loop.run_until_complete(async_client.connect())
 
@@ -992,16 +1024,21 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
             host=payload.get("session_host"),
             task_id=task_id,
         )
-        async_proxy = async_client.proxy_session(
-            payload["account_key"],
-            word=payload.get("word"),
-            host=payload.get("session_host"),
-            task_id=task_id,
+        async_proxy, thread_async_proxy = (
+            aclient.proxy_session(
+                payload["account_key"],
+                word=payload.get("word"),
+                host=payload.get("session_host"),
+                task_id=task_id,
+            )
+            for aclient in (async_client, thread_client)
         )
         # Keep setStatus synchronous on async_proxy inside legacy subprocesses
         # (matching AsyncSession.setStatus used by executeRoutes and other helpers).
         async_proxy.setStatus = proxy_session.setStatus
+        thread_async_proxy.setStatus = proxy_session.setStatus
         proxy_session._async_proxy = async_proxy
+        proxy_session._thread_async_proxy = thread_async_proxy
 
         ctx_tokens.append((current_task_id, current_task_id.set(task_id)))
         ctx_tokens.append((current_player, current_player.set(proxy_session.username)))
@@ -1027,6 +1064,9 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
 
         def _on_event_set() -> None:
             nonlocal event_sent
+            if getattr(fn, "_is_configurator", False) and isinstance(sys.exc_info()[1], Exception):
+                # @configurator sets the event before raising: let the error reach the menu
+                return
             event_sent = True
             _send_notify(
                 {
@@ -1042,6 +1082,8 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
         stdin_fd = _get_child_stdin_fd()
 
         mod_name, mod = _load_module_file(payload["filepath"], payload["name"])
+        for helper_name, helper in _async_helpers_in(mod).items():
+            setattr(mod, helper_name, _make_legacy_sync_shim(helper, legacy_loop, thread_loop))
         fn = getattr(mod, mod_name)
         fn(proxy_session, legacy_event, stdin_fd, config.predetermined_input)
 
@@ -1119,6 +1161,11 @@ def _run_legacy_child(bootstrap_port: int, token: str) -> int:
         if legacy_loop is not None and not legacy_loop.is_closed():
             try:
                 legacy_loop.close()
+            except Exception:
+                pass
+        if thread_client is not None and thread_loop is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(thread_client.close(), thread_loop).result(timeout=5.0)
             except Exception:
                 pass
         if client is not None:
