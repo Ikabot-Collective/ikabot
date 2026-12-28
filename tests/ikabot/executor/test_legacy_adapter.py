@@ -342,6 +342,109 @@ def test_legacy_subprocess_sync_shims_for_async_helpers(tmp_path, monkeypatch):
     asyncio.run(_run())
 
 
+def test_custom_modules_written_before_asyncio(tmp_path, monkeypatch):
+    """The menu waits while the module asks its questions, and the helpers that are
+    async now still work without ``await``, with and without ``@configurator`` and in
+    the threads of the module. An error before the task starts reaches the menu.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    init_storage()
+
+    raw_mod = tmp_path / "old_raw_mod.py"
+    raw_mod.write_text(
+        "import threading\n"
+        "import time\n"
+        "from ikabot.helpers.varios import *\n"
+        "\n"
+        "def in_thread(session):\n"
+        "    start = time.monotonic()\n"
+        "    wait(0.3)\n"
+        "    session.setStatus('waited' if time.monotonic() - start > 0.25 else 'did not wait')\n"
+        "\n"
+        "def old_raw_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    time.sleep(0.7)  # the user is answering\n"
+        "    event.set()\n"
+        "    threading.Timer(0.2, in_thread, args=(session,)).start()\n"
+        "    wait(60)  # must not stop the thread\n",
+        encoding="utf-8",
+    )
+    # same name as a task of ikabot, which must not be replaced in the menu
+    configurator_mod = tmp_path / "trainSpies.py"
+    configurator_mod.write_text(
+        "import time\n"
+        "from ikabot.helpers.decorators import configurator, task\n"
+        "from ikabot.helpers.varios import *\n"
+        "\n"
+        "@task('trainSpies')\n"
+        "def do_it(session, seconds):\n"
+        "    start = time.monotonic()\n"
+        "    wait(seconds)\n"
+        "    session.setStatus('waited' if time.monotonic() - start > 0.25 else 'did not wait')\n"
+        "    time.sleep(60)\n"
+        "\n"
+        "@configurator\n"
+        "def trainSpies(session, event, stdin_fd, predetermined_input):\n"
+        "    wait(0.7)  # the user is answering\n"
+        "    return {'session': session, 'seconds': 0.3}\n",
+        encoding="utf-8",
+    )
+    failing_mod = tmp_path / "old_failing_mod.py"
+    failing_mod.write_text(
+        "from ikabot.helpers.decorators import configurator\n"
+        "from ikabot.helpers.varios import *\n"
+        "\n"
+        "@configurator\n"
+        "def old_failing_mod(session, event, stdin_fd, predetermined_input):\n"
+        "    raise ValueError('bad answer')\n",
+        encoding="utf-8",
+    )
+    own_task = object()
+    monkeypatch.setitem(_TASK_REGISTRY, "trainSpies", own_task)
+
+    async def _run():
+        server = ExecutorServer(data_dir=tmp_path)
+        await server.start()
+        try:
+            async with AsyncExecutorClient(data_dir=tmp_path, client_name="old-e2e") as aclient:
+                info = await aclient.attach_session(
+                    email="old@example.com",
+                    world="s1-en",
+                    player="OldHero",
+                    word="Alpha",
+                    cookies={"ikariam": "ck-o", "PHPSESSID": "php-o"},
+                )
+
+                def _launch(mod_file):
+                    with ExecutorClient(data_dir=tmp_path, client_name="old-launcher") as sclient:
+                        return run_custom_module(
+                            sclient.proxy_session(info), str(mod_file), event_timeout=15.0
+                        )
+
+                async def _status_of(mod_file):
+                    result = await asyncio.to_thread(_launch, mod_file)
+                    assert result["mode"] == "legacy_process"
+                    deadline = time.monotonic() + 5.0
+                    status = None
+                    while time.monotonic() < deadline:
+                        status = (await aclient.get_task(result["task_id"]))["task"]["status"]
+                        if "wait" in status:
+                            break
+                        await asyncio.sleep(0.05)
+                    await aclient.stop_task(task_id=result["task_id"])
+                    return status
+
+                statuses = await asyncio.gather(_status_of(raw_mod), _status_of(configurator_mod))
+                assert statuses == ["waited", "waited"]
+                assert _TASK_REGISTRY["trainSpies"] is own_task
+                with pytest.raises(RuntimeError, match="bad answer"):
+                    await asyncio.to_thread(_launch, failing_mod)
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # 2. Modern @configurator/@task custom module + loadCustomModule integration
 # ---------------------------------------------------------------------------
