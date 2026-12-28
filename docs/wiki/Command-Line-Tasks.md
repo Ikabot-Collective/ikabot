@@ -1,6 +1,6 @@
 # Command-line tasks & Background Executor
 
-Ikabot runs all accounts and background tasks inside a **single background asyncio Executor process**. Both the interactive TUI (`ikabot`) and the CLI (`ikabot ...`) connect to that shared Executor over loopback TCP (`127.0.0.1`, authenticated via `~/.ikabot/executor.json`). Closing your terminal or TUI never kills running tasks.
+Ikabot runs all accounts and background tasks inside a **single background asyncio Executor process**. Both the interactive TUI (`ikabot`) and the CLI (`ikabot ...`) connect to that shared Executor over loopback TCP (`127.0.0.1`, authenticated via `~/.ikabot/executor.json`). Closing your terminal or TUI never kills running tasks. To stop everything, use **Options > Close Ikabot completely** in the main menu or `ikabot executor stop`.
 
 ```bash
 ikabot --task=alertAttacks --config='{"minutes": 20}'
@@ -144,7 +144,7 @@ ikabot --world=s301-en --player=PlayerOne --cities
 
 ## Saving the config of a running task
 
-In the menu (**Options / Settings > Manage running tasks**):
+In the menu (**Options > Manage running tasks**):
 
 | Option | What it does |
 |---|---|

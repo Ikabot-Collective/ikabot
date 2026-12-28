@@ -13,7 +13,8 @@ Ikabot provides educational examples for account maintenance, city management, r
 | Manage running tasks | Lists the running Ikabot tasks, stops them, and shows or saves their config to start them again from the [command line](Command-Line-Tasks). |
 | Logs | Shows Ikabot logs and can upload them for troubleshooting. |
 | Update Ikabot | Shows how to update Ikabot. |
-| Exit | Closes the main menu while configured background tasks continue running. |
+| Exit TUI (`q`) | Closes the main menu while configured background tasks continue running. |
+| Close Ikabot completely | Stops all running tasks and accounts and closes every open Ikabot menu, after asking for confirmation. |
 
 ## City & Resources
 
@@ -36,7 +37,7 @@ Ikabot provides educational examples for account maintenance, city management, r
 | Set academy workers | Adjusts academy workers across selected cities. |
 | Set temple workers | Adjusts temple priests across selected cities. |
 | Tavern manager | Adjusts tavern wine consumption to manage city satisfaction. |
-| Reorganize city buildings | Reorders city buildings to match a selected template city layout. |
+| Reorganize buildings | Reorders city buildings to match a selected template city layout. |
 
 ## Monitoring & Alerts
 

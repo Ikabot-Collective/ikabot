@@ -22,7 +22,7 @@ from ikabot.helpers import gui, pedirInfo
 from ikabot.helpers.decorators import _TASK_REGISTRY, configurator, task
 from ikabot.helpers.sessionStorage import init_storage
 from ikabot.helpers.tui import enter_async, is_interactive_tty, read_async, run_tui
-from ikabot.helpers.tui.app import IkabotTUI, MENU_CATEGORIES, TUIDashboardState
+from ikabot.helpers.tui.app import IkabotTUI, MENU_GROUPS, TUIDashboardState
 from ikabot.helpers.tui.prompts import (
     prompt_choice_async,
     prompt_confirm_async,
@@ -680,8 +680,9 @@ def test_dashboard_prompt_toolkit_app_keybindings_and_menu_coverage():
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    # Ensure all 24 menu categories are defined
-    assert [c["id"] for c in MENU_CATEGORIES] == list(range(1, 25))
+    # Every number of the menu is there once
+    ids = [item["id"] for _, items in MENU_GROUPS for item in items]
+    assert len(ids) == len(set(ids)) == 31
 
     tui = IkabotTUI(auto_start=False)
     tui.state.executor_pid = 12345
@@ -1193,8 +1194,7 @@ def test_tui_dashboard_r_keybind_handles_refresh_error_and_tasks_window_has_max_
             # Verify the Tasks Window enforces a Dimension max height and no green notice bar exists
             hsplit = app.layout.container
             tasks_win = hsplit.children[2]
-            assert tasks_win.height is not None
-            assert tasks_win.height.max is not None and tasks_win.height.max <= 10
+            assert tasks_win.height().max is not None and tasks_win.height().max <= 11
             assert not any(
                 getattr(getattr(ch, "content", None), "style", None) == "class:notice"
                 for ch in hsplit.children
@@ -1706,8 +1706,38 @@ def test_watch_blocking_task_and_run_loop_catch_rpc_error():
     asyncio.run(_run())
 
 
+def test_open_menu_closes_when_the_executor_is_gone():
+    """Left open, its next request would start a new Executor without accounts."""
+    from ikabot.helpers.tui import app as tui_app
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    class _LostConnection:
+        connected = False
+
+        async def events(self):
+            return
+            yield
+
+    tui = IkabotTUI(client=_LostConnection(), auto_start=False)
+    tui.state.executor_pid = 999
+
+    async def _run():
+        with create_pipe_input() as pipe_in, patch.object(
+            tui_app, "is_pid_alive", return_value=False
+        ):
+            app = tui.build_dashboard_app(input=pipe_in, output=DummyOutput())
+            tui._active_app = app
+            running = asyncio.create_task(app.run_async())
+            assert await _wait_until(lambda: app.is_running, timeout=2.0)
+            await tui._consume_events()
+            assert await asyncio.wait_for(running, timeout=2.0) is None
+
+    asyncio.run(_run())
+
+
 @pytest.mark.parametrize("rows,cols", [(24, 80), (15, 60)])
-def test_build_dashboard_app_overflow_indicator_and_pinned_actions_header(rows, cols):
+def test_build_dashboard_app_overflow_indicator_and_pinned_help(rows, cols):
     from prompt_toolkit.data_structures import Size
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output.vt100 import Vt100_Output
@@ -1751,19 +1781,19 @@ def test_build_dashboard_app_overflow_indicator_and_pinned_actions_header(rows, 
         vt = Vt100_Output(buf, get_size=lambda: Size(rows=rows, columns=cols))
         with create_pipe_input() as pi:
             app = tui.build_dashboard_app(input=pi, output=vt)
-            # Scroll to bottom item 24, then back to item 1, then quit
-            pi.send_text("24")
+            # Scroll to bottom item 32, then back to item 1, then quit
+            pi.send_text("32")
             await asyncio.sleep(0.05)
             pi.send_text("\x1b1")
             await asyncio.sleep(0.05)
             pi.send_text("q")
             await asyncio.wait_for(app.run_async(), timeout=3.0)
         rendered = buf.getvalue()
-        assert "more)" in rendered
-        assert "Actions" in rendered
-        # Actions header is in its own height=1 Window above the scrollable menu
+        assert "more, press e to expand)" in rendered
+        assert "Construction list: " in rendered
+        # The help of the selected function keeps its line under the scrollable menu
         hsplit = app.layout.container
-        assert hsplit.children[4].height == 1
+        assert hsplit.children[6].height == 1
 
     asyncio.run(_run())
 

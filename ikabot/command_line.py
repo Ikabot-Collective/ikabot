@@ -224,7 +224,6 @@ def menu(session, checkUpdate=True):
         1204: viewArmy,
         1205: trainSpies,
         13: shipMovements,
-        14: constructionList,
         15: update,
         16: webServer,
         17: autoPirate,
@@ -266,7 +265,6 @@ def menu(session, checkUpdate=True):
     print("(11) Activate miracle")
     print("(12) Military actions")
     print("(13) See movements")
-    print("(14) Construct building")
     print("(15) Update Ikabot")
     print("(16) Ikabot Web Server")
     print("(17) Auto-Pirate")

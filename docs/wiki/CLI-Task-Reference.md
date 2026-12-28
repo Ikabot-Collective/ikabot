@@ -6,12 +6,12 @@ Settings without a default are required. City ids can be listed with `ikabot --c
 
 | Task | Menu entry | Needs a config |
 |---|---|---|
-| [`alertAttacks`](#alertattacks) | Alerts / Notifications > Alert attacks | no |
-| [`alertLowWine`](#alertlowwine) | Alerts / Notifications > Alert wine running out | yes |
+| [`alertAttacks`](#alertattacks) | Alerts > Alert attacks | no |
+| [`alertLowWine`](#alertlowwine) | Alerts > Alert wine running out | yes |
 | [`activateMiracle`](#activatemiracle) | Activate miracle | yes |
 | [`activateShrine`](#activateshrine) | Activate Shrine | yes |
-| [`attackBarbarians`](#attackbarbarians) | Attack / Grind barbarians > Simple Attack | yes |
-| [`autoBarbarians`](#autobarbarians) | Attack / Grind barbarians > Auto Grind | yes |
+| [`attackBarbarians`](#attackbarbarians) | Attack barbarians > Simple Attack | yes |
+| [`autoBarbarians`](#autobarbarians) | Attack barbarians > Auto Grind | yes |
 | [`autoPirate`](#autopirate) | Auto-Pirate | yes |
 | [`buyResources`](#buyresources) | Marketplace > Buy resources | yes |
 | [`constructionList`](#constructionlist) | Construction list | yes |
@@ -25,7 +25,7 @@ Settings without a default are required. City ids can be listed with `ikabot --c
 | [`modifyProduction`](#modifyproduction) | Set Workers > Production | no |
 | [`modifyTempleWorkers`](#modifytempleworkers) | Set Workers > Temple | no |
 | [`research`](#research) | Research > Conduct experiment / Conduct automatically | no |
-| [`resourceTransportManager`](#resourcetransportmanager) | Not in the main menu: Options / Settings > Load custom ikabot module, with its file | yes |
+| [`resourceTransportManager`](#resourcetransportmanager) | Not in the main menu: Options > Load custom module, with its file | yes |
 | [`searchForIslandSpaces`](#searchforislandspaces) | Dump / Monitor world > Monitor islands | yes |
 | [`sellResources`](#sellresources) | Marketplace > Sell resources | yes |
 | [`sendResources`](#sendresources) | Send resources | yes |
@@ -47,7 +47,7 @@ Checks for incoming attacks and sends an alert to Telegram/Discord for each new 
 |---|---|---|---|
 | `minutes` | number | `20` | How often to check, in minutes. At least `3`. |
 
-Needs a Telegram or Discord bot set up (Options / Settings > Notifications).
+Needs a Telegram or Discord bot set up (Options > Notifications).
 
 ```bash
 ikabot --task=alertAttacks
@@ -630,7 +630,7 @@ Sends resources once or every few hours, in one of two modes:
 - `"consolidate"`: from several of your cities to one city, yours or another player's.
 - `"distribute"`: from one of your cities to several of your cities.
 
-It is not in the main menu. From the menu it runs as a custom module (Options / Settings > Load custom ikabot module, with the path of `ikabot/function/resourceTransportManager.py`). A task started that way is listed as `lcm_resourceTransportManager`; the command printed when its config is saved relaunches it as it is, and `--task=resourceTransportManager` works too.
+It is not in the main menu. From the menu it runs as a custom module (Options > Load custom module, with the path of `ikabot/function/resourceTransportManager.py`). A task started that way is listed as `lcm_resourceTransportManager`; the command printed when its config is saved relaunches it as it is, and `--task=resourceTransportManager` works too.
 
 | Setting | Type | Default | Values |
 |---|---|---|---|

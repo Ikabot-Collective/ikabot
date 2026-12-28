@@ -30,6 +30,7 @@ from ikabot.executor.context import AccountKey
 from ikabot.executor.protocol import (
     RPCError,
     account_key_to_list,
+    is_pid_alive,
     normalize_account_key,
 )
 from ikabot.executor.tasks import validate_task_config
@@ -79,79 +80,125 @@ def _load_callable(module_path: str, attr_name: str) -> Callable[..., Any]:
     return getattr(mod, attr_name)
 
 
-MENU_CATEGORIES: List[Dict[str, Any]] = [
-    {"id": 1, "label": "Construction list", "target": ("ikabot.function.constructionList", "constructionList")},
-    {"id": 2, "label": "Send resources", "target": ("ikabot.function.sendResources", "sendResources")},
-    {"id": 3, "label": "Distribute resources", "target": ("ikabot.function.distributeResources", "distributeResources")},
-    {"id": 4, "label": "Account status", "target": ("ikabot.function.getStatus", "getStatus")},
-    {"id": 5, "label": "Activate Shrine", "target": ("ikabot.function.activateShrine", "activateShrine")},
-    {"id": 6, "label": "Login daily", "target": ("ikabot.function.loginDaily", "loginDaily")},
-    {
-        "id": 7,
-        "label": "Alerts / Notifications",
-        "submenu": [
-            {"label": "Alert attacks", "target": ("ikabot.function.alertAttacks", "alertAttacks")},
-            {"label": "Alert wine running out", "target": ("ikabot.function.alertLowWine", "alertLowWine")},
-        ],
-    },
-    {
-        "id": 8,
-        "label": "Marketplace",
-        "submenu": [
-            {"label": "Buy resources", "target": ("ikabot.function.buyResources", "buyResources")},
-            {"label": "Sell resources", "target": ("ikabot.function.sellResources", "sellResources")},
-        ],
-    },
-    {
-        "id": 9,
-        "label": "Donate",
-        "submenu": [
-            {"label": "Donate once", "target": ("ikabot.function.donate", "donate")},
-            {"label": "Donate automatically", "target": ("ikabot.function.donationBot", "donationBot")},
-        ],
-    },
-    {"id": 10, "label": "Activate vacation mode", "target": ("ikabot.function.vacationMode", "vacationMode")},
-    {"id": 11, "label": "Activate miracle", "target": ("ikabot.function.activateMiracle", "activateMiracle")},
-    {
-        "id": 12,
-        "label": "Military actions",
-        "submenu": [
-            {"label": "Train Army", "target": ("ikabot.function.trainArmy", "trainArmy")},
-            {"label": "Send Troops/Ships", "target": ("ikabot.function.stationArmy", "stationArmy")},
-            {"label": "Upgrade Army", "target": ("ikabot.function.UpgradeUnits", "UpgradeUnits")},
-            {"label": "View Army", "target": ("ikabot.function.viewArmy", "viewArmy")},
-            {"label": "Train Spies", "target": ("ikabot.function.trainSpies", "trainSpies")},
-        ],
-    },
-    {"id": 13, "label": "See movements", "target": ("ikabot.function.shipMovements", "shipMovements")},
-    {"id": 14, "label": "Construct building", "target": ("ikabot.function.constructionList", "constructionList")},
-    {"id": 15, "label": "Update Ikabot", "target": ("ikabot.function.update", "update")},
-    {"id": 16, "label": "Ikabot Web Server", "target": ("ikabot.function.webServer", "webServer")},
-    {"id": 17, "label": "Auto-Pirate", "target": ("ikabot.function.autoPirate", "autoPirate")},
-    {"id": 18, "label": "Research", "target": ("ikabot.function.research", "research")},
-    {
-        "id": 19,
-        "label": "Attack / Grind barbarians",
-        "submenu": [
-            {"label": "Simple Attack", "target": ("ikabot.function.attackBarbarians", "attackBarbarians")},
-            {"label": "Auto Grind", "target": ("ikabot.function.autoBarbarians", "autoBarbarians")},
-        ],
-    },
-    {
-        "id": 20,
-        "label": "Dump / Monitor world",
-        "submenu": [
-            {"label": "Monitor islands", "target": ("ikabot.function.searchForIslandSpaces", "searchForIslandSpaces")},
-            {"label": "Dump & Search world", "target": ("ikabot.function.dumpWorld", "dumpWorld")},
-        ],
-    },
-    {
-        "id": 21,
-        "label": "Options / Settings",
-        "submenu": [
-            {"label": "Configure Proxy", "target": ("ikabot.function.proxyConf", "proxyConf")},
+# Main menu, by topic. The numbers are what the user types: a new function takes the next
+# free one, so the others do not change. Labels must fit in MENU_COLUMN_WIDTH.
+MENU_GROUPS: List[Tuple[str, List[Dict[str, Any]]]] = [
+    (
+        "Cities",
+        [
+            {"id": 1, "label": "Construction list", "help": "Upgrade buildings and build new ones, in order", "target": ("ikabot.function.constructionList", "constructionList")},
+            {"id": 24, "label": "Reorganize buildings", "help": "Change the places of the buildings of a city", "target": ("ikabot.function.reorganizeCityBuildings", "reorganizeCityBuildings")},
             {
-                "label": "Notifications (Telegram / Discord)",
+                "id": 23,
+                "label": "Set Workers",
+                "help": "Set the workers of the production, academy, tavern and temple",
+                "submenu": [
+                    {"label": "Production", "target": ("ikabot.function.modifyProduction", "modifyProduction")},
+                    {"label": "Academy", "target": ("ikabot.function.modifyProduction", "modifyAcademyWorkers")},
+                    {"label": "Tavern", "target": ("ikabot.function.tavernManager", "tavernManager")},
+                    {"label": "Temple", "target": ("ikabot.function.modifyProduction", "modifyTempleWorkers")},
+                ],
+            },
+            {"id": 18, "label": "Research", "help": "Start an available research", "target": ("ikabot.function.research", "research")},
+        ],
+    ),
+    (
+        "Resources",
+        [
+            {"id": 2, "label": "Send resources", "help": "Send resources from one city to another", "target": ("ikabot.function.sendResources", "sendResources")},
+            {"id": 3, "label": "Distribute resources", "help": "Balance the resources between cities", "target": ("ikabot.function.distributeResources", "distributeResources")},
+            {"id": 22, "label": "Consolidate resources", "help": "Gather the resources of several cities in one", "target": ("ikabot.function.consolidateResources", "consolidateResources")},
+            {
+                "id": 8,
+                "label": "Marketplace",
+                "help": "Buy or sell resources",
+                "submenu": [
+                    {"label": "Buy resources", "target": ("ikabot.function.buyResources", "buyResources")},
+                    {"label": "Sell resources", "target": ("ikabot.function.sellResources", "sellResources")},
+                ],
+            },
+            {
+                "id": 9,
+                "label": "Donate",
+                "help": "Donate to the forest and the mines, once or automatically",
+                "submenu": [
+                    {"label": "Donate once", "target": ("ikabot.function.donate", "donate")},
+                    {"label": "Donate automatically", "target": ("ikabot.function.donationBot", "donationBot")},
+                ],
+            },
+        ],
+    ),
+    (
+        "Military",
+        [
+            {
+                "id": 12,
+                "label": "Military actions",
+                "help": "Train, send, upgrade and view the army, train spies",
+                "submenu": [
+                    {"label": "Train Army", "target": ("ikabot.function.trainArmy", "trainArmy")},
+                    {"label": "Send Troops/Ships", "target": ("ikabot.function.stationArmy", "stationArmy")},
+                    {"label": "Upgrade Army", "target": ("ikabot.function.UpgradeUnits", "UpgradeUnits")},
+                    {"label": "View Army", "target": ("ikabot.function.viewArmy", "viewArmy")},
+                    {"label": "Train Spies", "target": ("ikabot.function.trainSpies", "trainSpies")},
+                ],
+            },
+            {
+                "id": 19,
+                "label": "Attack barbarians",
+                "help": "Send one attack or keep attacking barbarian villages",
+                "submenu": [
+                    {"label": "Simple Attack", "target": ("ikabot.function.attackBarbarians", "attackBarbarians")},
+                    {"label": "Auto Grind", "target": ("ikabot.function.autoBarbarians", "autoBarbarians")},
+                ],
+            },
+            {"id": 17, "label": "Auto-Pirate", "help": "Run pirate missions automatically", "target": ("ikabot.function.autoPirate", "autoPirate")},
+            {"id": 13, "label": "See movements", "help": "Show the fleets and troops on the move", "target": ("ikabot.function.shipMovements", "shipMovements")},
+        ],
+    ),
+    (
+        "Account",
+        [
+            {"id": 4, "label": "Account status", "help": "Show the cities, buildings, resources and wine", "target": ("ikabot.function.getStatus", "getStatus")},
+            {"id": 6, "label": "Login daily", "help": "Collect the daily bonuses", "target": ("ikabot.function.loginDaily", "loginDaily")},
+            {"id": 5, "label": "Activate Shrine", "help": "Activate the gods of the shrine", "target": ("ikabot.function.activateShrine", "activateShrine")},
+            {"id": 11, "label": "Activate miracle", "help": "Activate the miracle of an island", "target": ("ikabot.function.activateMiracle", "activateMiracle")},
+            {"id": 10, "label": "Activate vacation mode", "help": "Put the account in vacation mode", "target": ("ikabot.function.vacationMode", "vacationMode")},
+        ],
+    ),
+    (
+        "Tools",
+        [
+            {
+                "id": 7,
+                "label": "Alerts",
+                "help": "Warn about attacks or wine running out",
+                "submenu": [
+                    {"label": "Alert attacks", "target": ("ikabot.function.alertAttacks", "alertAttacks")},
+                    {"label": "Alert wine running out", "target": ("ikabot.function.alertLowWine", "alertLowWine")},
+                ],
+            },
+            {
+                "id": 20,
+                "label": "Dump / Monitor world",
+                "help": "Save and search the world, or watch islands for changes",
+                "submenu": [
+                    {"label": "Monitor islands", "target": ("ikabot.function.searchForIslandSpaces", "searchForIslandSpaces")},
+                    {"label": "Dump & Search world", "target": ("ikabot.function.dumpWorld", "dumpWorld")},
+                ],
+            },
+            {"id": 16, "label": "Ikabot Web Server", "help": "Play Ikariam in the browser without logging ikabot out", "target": ("ikabot.function.webServer", "webServer")},
+            {"id": 15, "label": "Update Ikabot", "help": "Show how to update", "target": ("ikabot.function.update", "update")},
+        ],
+    ),
+    (
+        "Options",
+        [
+            {"id": 21, "label": "Configure proxy", "help": "Use a proxy for the requests to the game", "target": ("ikabot.function.proxyConf", "proxyConf")},
+            {
+                "id": 25,
+                "label": "Notifications",
+                "help": "Set up and test the Telegram or Discord messages",
                 "submenu": [
                     {
                         "label": "Telegram",
@@ -169,27 +216,36 @@ MENU_CATEGORIES: List[Dict[str, Any]] = [
                     },
                 ],
             },
-            {"label": "Manage running tasks (kill / view / save)", "target": ("ikabot.function.killTasks", "killTasks")},
-            {"label": "Configure captcha resolver", "target": ("ikabot.function.decaptchaConf", "decaptchaConf")},
-            {"label": "Logs", "target": ("ikabot.function.logs", "logs")},
-            {"label": "Import / Export cookie", "target": ("ikabot.function.importExportCookie", "importExportCookie")},
-            {"label": "Load custom ikabot module", "target": ("ikabot.function.loadCustomModule", "loadCustomModule")},
-            {"label": "Developer Data", "target": ("ikabot.function.developer", "developer")},
+            {"id": 26, "label": "Manage running tasks", "help": "Stop tasks, view or save their config", "target": ("ikabot.function.killTasks", "killTasks")},
+            {"id": 27, "label": "Captcha resolver", "help": "Choose how the captchas are solved", "target": ("ikabot.function.decaptchaConf", "decaptchaConf")},
+            {"id": 28, "label": "Logs", "help": "Read the logs", "target": ("ikabot.function.logs", "logs")},
+            {"id": 29, "label": "Import / Export cookie", "help": "Share the session with the browser or another ikabot", "target": ("ikabot.function.importExportCookie", "importExportCookie")},
+            {"id": 30, "label": "Load custom module", "help": "Add, remove and run your own modules", "target": ("ikabot.function.loadCustomModule", "loadCustomModule")},
+            {"id": 31, "label": "Developer data", "help": "Show information for troubleshooting", "target": ("ikabot.function.developer", "developer")},
+            {"id": 32, "label": "Close Ikabot completely", "help": "Stop all accounts and tasks. To leave them running, exit with q", "command": "close_ikabot"},
         ],
-    },
-    {"id": 22, "label": "Consolidate resources", "target": ("ikabot.function.consolidateResources", "consolidateResources")},
-    {
-        "id": 23,
-        "label": "Set Workers (Production-Academy-Tavern-Temple)",
-        "submenu": [
-            {"label": "Production", "target": ("ikabot.function.modifyProduction", "modifyProduction")},
-            {"label": "Academy", "target": ("ikabot.function.modifyProduction", "modifyAcademyWorkers")},
-            {"label": "Tavern", "target": ("ikabot.function.tavernManager", "tavernManager")},
-            {"label": "Temple", "target": ("ikabot.function.modifyProduction", "modifyTempleWorkers")},
-        ],
-    },
-    {"id": 24, "label": "Reorganize city buildings", "target": ("ikabot.function.reorganizeCityBuildings", "reorganizeCityBuildings")},
+    ),
 ]
+MENU_ITEMS: Dict[int, Dict[str, Any]] = {
+    item["id"]: item for _, items in MENU_GROUPS for item in items
+}
+MENU_COLUMN_WIDTH = 33
+COLLAPSED_TASKS = 8  # tasks in sight before pressing e
+
+
+def menu_columns(width: int) -> List[List[Union[str, Dict[str, Any]]]]:
+    """Columns of the main menu for a terminal ``width``: group names, items and "" as gap."""
+    n_columns = max(1, min(3, width // MENU_COLUMN_WIDTH))
+    per_column = -(-len(MENU_GROUPS) // n_columns)
+    columns: List[List[Union[str, Dict[str, Any]]]] = []
+    for start in range(0, len(MENU_GROUPS), per_column):
+        column: List[Union[str, Dict[str, Any]]] = []
+        for name, items in MENU_GROUPS[start : start + per_column]:
+            if column:
+                column.append("")
+            column += [name, *items]
+        columns.append(column)
+    return columns
 
 
 def format_account_label(sess: Dict[str, Any]) -> str:
@@ -231,6 +287,7 @@ class TUIDashboardState:
         self.view_mode: str = "all"  # "current" | "all"
         self.notice: str = ""
         self.executor_stopping: bool = False
+        self.tasks_expanded: bool = False
 
     def apply_ping(self, ping_info: Dict[str, Any]) -> None:
         if ping_info.get("executor_pid") is not None:
@@ -560,7 +617,8 @@ class TUIDashboardState:
         for r in display_rows:
             lines.append("   " + sep.join(r[i].ljust(widths[i]) for i in range(len(headers))))
         if hidden_count > 0:
-            lines.append(f"   (+{hidden_count} more)")
+            hint = "" if self.tasks_expanded else ", press e to expand"
+            lines.append(f"   (+{hidden_count} more{hint})")
         return "\n".join(lines)
 
 
@@ -708,10 +766,24 @@ class IkabotTUI:
         try:
             async for envelope in self.client.events():
                 self.handle_event(envelope)
+            if not self.client.connected:
+                await self._leave_if_executor_is_gone()
         except asyncio.CancelledError:
             return
         except Exception:
             logger.debug("TUI event consumer ended", exc_info=True)
+
+    async def _leave_if_executor_is_gone(self) -> None:
+        """Connection lost: left open, this menu would start a new empty Executor."""
+        deadline = time.monotonic() + 15
+        while is_pid_alive(self.state.executor_pid):
+            if time.monotonic() > deadline:
+                return
+            await asyncio.sleep(0.1)
+        self.state.executor_stopping = True
+        app = self._active_app
+        if app is not None and app.is_running and not app.future.done():
+            app.exit(result=None)
 
     # --- Account actions ---
 
@@ -1702,6 +1774,9 @@ class IkabotTUI:
                 except Exception:
                     logger.debug("Failed to refresh state after configurator", exc_info=True)
 
+        if self.state.executor_stopping:
+            return None
+
         if isinstance(result, list):
             configs = [c for c in result if isinstance(c, dict)]
         elif isinstance(result, dict):
@@ -2057,11 +2132,12 @@ class IkabotTUI:
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
+        from prompt_toolkit.layout.containers import ScrollOffsets
         from prompt_toolkit.layout.controls import FormattedTextControl
         from prompt_toolkit.layout.dimension import Dimension
         from prompt_toolkit.styles import Style
 
-        selected_idx = 0
+        selected_id = 1
         number_buf = ""
         app_ref: List[Any] = [None]
 
@@ -2072,62 +2148,119 @@ class IkabotTUI:
             msg = self.state.format_expired_banner()
             return [("class:expired", msg)] if msg else []
 
+        def _terminal_size() -> Tuple[int, int]:
+            try:
+                size = app_ref[0].output.get_size()
+                return int(size.rows), int(size.columns)
+            except Exception:
+                return 24, 80
+
+        def _tasks_table():
+            chrome = (
+                1  # status
+                + (1 if self.state.format_expired_banner() else 0)
+                + 1  # divider
+                + 1  # divider
+                + 1  # help of the selected function
+                + 1  # footer
+            )
+            rows, columns = _terminal_size()
+            free = rows - chrome
+            # Leave at least 4 rows for menu when terminal is short (e.g. 15x60)
+            max_task_rows = max(4, free - 4)
+            if not self.state.tasks_expanded:
+                # the tasks, 2 rows of header and "(+N more)"; fewer if they would hide the menu
+                menu_rows = max(len(c) for c in menu_columns(columns))
+                collapsed = min(COLLAPSED_TASKS + 3, max(6, free - menu_rows))
+                max_task_rows = min(collapsed, max_task_rows)
+            return self.state.format_tasks_table(max_rows=max_task_rows)
+
         def _render_tasks():
-            max_task_rows = 6
-            app_obj = app_ref[0]
-            if app_obj is not None:
-                try:
-                    rows = int(app_obj.output.get_size().rows)
-                    chrome = (
-                        1  # status
-                        + (1 if self.state.format_expired_banner() else 0)
-                        + 1  # divider
-                        + 1  # " Actions" header
-                        + 1  # footer
-                    )
-                    # Leave at least 4 rows for menu when terminal is short (e.g. 15x60)
-                    max_task_rows = max(4, min(6, rows - chrome - 4))
-                except Exception:
-                    max_task_rows = 6
-            return [("class:tasks", self.state.format_tasks_table(max_rows=max_task_rows))]
+            return [("class:tasks", _tasks_table())]
+
+        def _tasks_height():
+            return Dimension.exact(_tasks_table().count("\n") + 1)
 
         def _render_menu():
+            columns = menu_columns(_terminal_size()[1])
             frags: List[Tuple[str, str]] = []
-            for idx, item in enumerate(MENU_CATEGORIES):
-                prefix = " > " if idx == selected_idx else "   "
-                suffix = " ..." if "submenu" in item else ""
-                style = "class:selected" if idx == selected_idx else ""
-                if idx == selected_idx:
-                    frags.append(("[SetCursorPosition]", ""))
-                frags.append((style, f"{prefix}({item['id']:>2}) {item['label']}{suffix}\n"))
+            for row in range(max(len(c) for c in columns)):
+                for column in columns:
+                    cell = column[row] if row < len(column) else ""
+                    if isinstance(cell, str):
+                        frags.append(("class:section", f" {cell}".ljust(MENU_COLUMN_WIDTH)))
+                        continue
+                    selected = cell["id"] == selected_id
+                    if selected:
+                        frags.append(("[SetCursorPosition]", ""))
+                    text = f"{' > ' if selected else '   '}({cell['id']:>2}) {cell['label']}"
+                    if "submenu" in cell:
+                        text += " ..."
+                    frags.append(
+                        ("class:selected" if selected else "", text.ljust(MENU_COLUMN_WIDTH))
+                    )
+                frags.append(("", "\n"))
+            frags.pop()
             return frags
 
+        def _render_help():
+            item = MENU_ITEMS[selected_id]
+            return [("class:section", f" {item['label']}: "), ("", item["help"])]
+
         def _render_footer():
-            jump = f" | Jump: {number_buf}" if number_buf else ""
+            jump = f" Jump: {number_buf} |" if number_buf else ""
+            expand = "Collapse" if self.state.tasks_expanded else "Expand"
             return [
                 (
                     "class:footer",
-                    " [↑/↓ + Enter or #] Run | [a] Accounts | [s] Switch | "
-                    "[v] Current/All Tasks | [x] Stop Task | [R] Re-auth | "
-                    f"[r] Refresh | [q] Quit TUI{jump} ",
+                    f"{jump} [q] Exit TUI | [Arrows + Enter or #] Run | [e] {expand} Tasks | "
+                    "[v] Current/All Tasks | [x] Stop Task | [a] Accounts | [s] Switch | "
+                    "[R] Re-auth | [r] Refresh ",
                 )
             ]
+
+        def _move(step: int = 0, side: int = 0) -> None:
+            nonlocal selected_id, number_buf
+            number_buf = ""
+            columns = menu_columns(_terminal_size()[1])
+            # (column, row, id) in reading order
+            cells = [
+                (c, r, cell["id"])
+                for c, column in enumerate(columns)
+                for r, cell in enumerate(column)
+                if not isinstance(cell, str)
+            ]
+            pos = next(i for i, cell in enumerate(cells) if cell[2] == selected_id)
+            if side:
+                target = (cells[pos][0] + side) % len(columns)
+                row = cells[pos][1]
+                selected_id = min(
+                    (c for c in cells if c[0] == target), key=lambda c: abs(c[1] - row)
+                )[2]
+            else:
+                selected_id = cells[(pos + step) % len(cells)][2]
 
         kb = KeyBindings()
 
         @kb.add("up")
         @kb.add("k")
         def _up(event):
-            nonlocal selected_idx, number_buf
-            number_buf = ""
-            selected_idx = (selected_idx - 1) % len(MENU_CATEGORIES)
+            _move(step=-1)
 
         @kb.add("down")
         @kb.add("j")
         def _down(event):
-            nonlocal selected_idx, number_buf
-            number_buf = ""
-            selected_idx = (selected_idx + 1) % len(MENU_CATEGORIES)
+            _move(step=1)
+
+        @kb.add("left")
+        @kb.add("h")
+        def _left(event):
+            _move(side=-1)
+
+        @kb.add("right")
+        @kb.add("l")
+        def _right(event):
+            _move(side=1)
 
         @kb.add("backspace")
         def _bs(event):
@@ -2142,25 +2275,28 @@ class IkabotTUI:
         for ch in "0123456789":
             @kb.add(ch)
             def _digit(event, d=ch):
-                nonlocal selected_idx, number_buf
+                nonlocal selected_id, number_buf
                 number_buf = (number_buf + d)[-2:]
-                val = int(number_buf)
-                if 1 <= val <= len(MENU_CATEGORIES):
-                    selected_idx = val - 1
-                elif len(number_buf) == 2 and 1 <= int(d) <= len(MENU_CATEGORIES):
+                if int(number_buf) in MENU_ITEMS:
+                    selected_id = int(number_buf)
+                elif len(number_buf) == 2 and int(d) in MENU_ITEMS:
                     number_buf = d
-                    selected_idx = int(d) - 1
+                    selected_id = int(d)
 
         @kb.add("enter")
         def _enter(event):
             nonlocal number_buf
             number_buf = ""
-            event.app.exit(result=("menu", MENU_CATEGORIES[selected_idx]))
+            event.app.exit(result=("menu", MENU_ITEMS[selected_id]))
 
         @kb.add("v")
         def _toggle_view(event):
             self.toggle_view_mode()
             event.app.invalidate()
+
+        @kb.add("e")
+        def _toggle_expanded(event):
+            self.state.tasks_expanded = not self.state.tasks_expanded
 
         @kb.add("r")
         def _refresh(event):
@@ -2187,6 +2323,7 @@ class IkabotTUI:
             event.app.exit(result=("reauth", None))
 
         @kb.add("q")
+        @kb.add("Q")
         @kb.add("c-c")
         def _quit(event):
             event.app.exit(result=("quit", None))
@@ -2201,16 +2338,18 @@ class IkabotTUI:
                     ),
                     Window(
                         FormattedTextControl(_render_tasks),
-                        height=Dimension(max=6),
+                        height=_tasks_height,
                         dont_extend_height=True,
                     ),
                     Window(height=1, char="-", style="class:divider"),
                     Window(
-                        FormattedTextControl(lambda: [("class:section", " Actions")]),
-                        height=1,
-                        dont_extend_height=True,
+                        FormattedTextControl(_render_menu),
+                        always_hide_cursor=True,
+                        # keeps the name of the group in sight when the menu scrolls
+                        scroll_offsets=ScrollOffsets(top=1, bottom=1),
                     ),
-                    Window(FormattedTextControl(_render_menu), always_hide_cursor=True),
+                    Window(height=1, char="-", style="class:divider"),
+                    Window(FormattedTextControl(_render_help), height=1),
                     Window(FormattedTextControl(_render_footer), height=1, style="class:footer"),
                 ]
             )
@@ -2306,6 +2445,40 @@ class IkabotTUI:
         except RPCError as exc:
             self.state.notice = f"Failed to stop task #{picked}: {exc}"
 
+    async def _close_ikabot_flow(self) -> bool:
+        """Ask, then stop the Executor with every account and task. True if it was stopped."""
+        await self.refresh()
+        n_tasks = self.state.running_task_count()
+        lines = [
+            "This stops the background Executor, not only this menu.",
+            "",
+            f"Running tasks that will be stopped: {n_tasks}",
+            f"Accounts that will be closed: {len(self.state.sessions)}",
+        ]
+        for ak, sess in self.state.sessions.items():
+            lines.append(
+                f"  - {format_account_label(sess)}: {self.state.running_task_count(ak)} task(s)"
+            )
+        lines += [
+            "",
+            "Other open Ikabot menus are closed too. The tasks do not start again on their own",
+            "the next time you open Ikabot. To close only this menu, go back and press [q].",
+        ]
+        sure = await tui_confirm(
+            "Close Ikabot completely",
+            "\n".join(lines),
+            default=False,
+            yes_label="Close everything",
+            no_label="Go back",
+        )
+        if not sure:
+            return False
+
+        render_tui_loading("Close Ikabot completely", "Stopping all tasks and accounts...")
+        await self.client.shutdown()
+        self.state.executor_stopping = True
+        return True
+
     def _sync_active_banner_session(self) -> None:
         """Bind a lightweight summary of the active account onto ``gui`` so
         submenus and Account Manager dialogs display the active account in their
@@ -2384,6 +2557,9 @@ class IkabotTUI:
                                 target_ak = self.state.active_account_key
                             if target_ak is not None:
                                 await self.reauth_account(target_ak)
+                        elif cmd == "menu" and payload.get("command") == "close_ikabot":
+                            if await self._close_ikabot_flow():
+                                break
                         elif cmd == "menu":
                             fn = await self._resolve_menu_selection(payload)
                             if fn is not None:
@@ -2397,10 +2573,22 @@ class IkabotTUI:
             running_count = self.state.running_task_count()
             exec_pid = self.state.executor_pid
             await self.close()
-            print(
-                f"Exited Ikabot TUI. Background Executor (PID {exec_pid or '?'}) "
-                f"and {running_count} running task(s) remain active."
-            )
+            if self.state.executor_stopping:
+                deadline = time.monotonic() + 15
+                while is_pid_alive(exec_pid) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.1)
+            if not self.state.executor_stopping:
+                print(
+                    f"Exited Ikabot TUI. Background Executor (PID {exec_pid or '?'}) "
+                    f"and {running_count} running task(s) remain active."
+                )
+            elif is_pid_alive(exec_pid):
+                print(
+                    f"The Ikabot Executor (PID {exec_pid}) is still stopping. "
+                    "Check it with: ikabot executor status"
+                )
+            else:
+                print("Ikabot was closed completely: no accounts or tasks remain active.")
 
 
 def run_tui(
