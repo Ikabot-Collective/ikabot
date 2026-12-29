@@ -26,6 +26,7 @@ class FakeResponse:
     def __init__(self, status_code=200, text="", headers=None):
         self.status_code = status_code
         self.text = text
+        self.content = text.encode()
         self.headers = CaseInsensitiveDict(headers or {})
 
     def json(self):
@@ -159,10 +160,44 @@ class TestLobbyChallengeResolution(unittest.TestCase):
             result = session._Session__resolve_lobby_challenges(initial, data)
 
         self.assertIs(result, initial)
-        self.assertEqual(http.post_calls[0][0], "https://pixelzirkus.gameforge.com/do2/simple")
-        self.assertEqual(len(http.post_calls), 1)
-        self.assertIn("unexpected image-drop", output.getvalue())
+        self.assertFalse(
+            any("spark-web.gameforge.com" in call[0] for call in http.post_calls)
+        )
         self.assertNotIn(CHALLENGE_ID, output.getvalue())
+
+    def test_wrong_image_drop_answer_requests_a_new_challenge(self):
+        second_id = "second-challenge"
+        challenge = FakeResponse(200, json.dumps({"type": "gf-image-drop-captcha"}))
+        images = [FakeResponse(), FakeResponse(200, '{"lastUpdated": 1}')] + [
+            FakeResponse()
+        ] * 3
+        token = FakeResponse(200, '{"token":"lobby-token"}')
+        http = FakeHTTPSession(
+            get_responses=[challenge, *images] * 2,
+            post_responses=[
+                FakeResponse(),
+                FakeResponse(200, '{"status": "presented"}'),
+                FakeResponse(409, "{}", {"gf-challenge-id": second_id}),
+                FakeResponse(),
+                FakeResponse(200, '{"status": "solved"}'),
+                token,
+            ],
+        )
+        session = make_session(http)
+        initial = FakeResponse(409, "{}", {"gf-challenge-id": CHALLENGE_ID})
+
+        with patch(
+            "ikabot.web.session.break_interactive_captcha", return_value=0
+        ), redirect_stdout(io.StringIO()):
+            result = session._Session__resolve_lobby_challenges(initial, {})
+
+        self.assertIs(result, token)
+        logins = [
+            headers.get("Gf-Challenge-Id")
+            for url, _, headers in http.post_calls
+            if "spark-web.gameforge.com" in url
+        ]
+        self.assertEqual(logins, [None, second_id])
 
     def test_unsupported_challenge_type_falls_through_without_details(self):
         initial = FakeResponse(

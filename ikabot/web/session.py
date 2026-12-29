@@ -60,6 +60,10 @@ class LobbyChallengeError(Exception):
     """A Gameforge lobby challenge could not be read or solved safely"""
 
 
+class WrongCaptchaAnswer(LobbyChallengeError):
+    """Gameforge rejected the image-drop answer, a new challenge can be requested"""
+
+
 class Session:
     def __init__(self):
         self.padre = True
@@ -702,7 +706,9 @@ class Session:
             raise LobbyChallengeError(
                 "Gameforge returned an unexpected image-drop answer response"
             ) from None
-        return isinstance(captcha_sent, dict) and captcha_sent.get("status") == "solved"
+        if not isinstance(captcha_sent, dict) or captcha_sent.get("status") != "solved":
+            raise WrongCaptchaAnswer("Gameforge rejected the captcha answer")
+        return True
 
     def __solve_lobby_challenge(self, challenge_id):
         try:
@@ -751,6 +757,8 @@ class Session:
         if challenge_type == "gf-image-drop-captcha":
             try:
                 return self.__solve_image_drop_challenge(challenge_id)
+            except WrongCaptchaAnswer:
+                raise
             except LobbyChallengeError as exc:
                 self.logger.error("Could not solve gf-image-drop-captcha")
                 if self.padre:
@@ -797,8 +805,15 @@ class Session:
                 if self.padre:
                     print("Too many Gameforge verification rounds. Login aborted.")
                 break
-            if not self.__solve_lobby_challenge(challenge_id):
-                break
+            try:
+                if not self.__solve_lobby_challenge(challenge_id):
+                    break
+            except WrongCaptchaAnswer:
+                self.logger.error("Failed to solve interactive captcha!")
+                if self.padre:
+                    print("Failed to solve interactive captcha, trying again!")
+                # logging in without the challenge id makes Gameforge send a new one
+                challenge_id = None
             response = self.__send_lobby_login(data, challenge_id=challenge_id)
         return response
 
