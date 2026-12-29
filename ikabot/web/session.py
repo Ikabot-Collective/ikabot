@@ -42,15 +42,22 @@ from ikabot.helpers.gui import banner, enter
 from ikabot.helpers.pedirInfo import read
 from ikabot.helpers.varios import getDateTime, lastloginTimetoString
 from ikabot.web.warmPool import ConnectionWarmer, WarmAdapter
-from ikabot.helpers.apiComm import getNewBlackBoxToken
+from ikabot.helpers.apiComm import getNewBlackBoxToken, solveLobbyPowCaptcha
 from ikabot.helpers.lobbyDecaptcha import break_interactive_captcha
 
 # cookies of the lobby login, which sets gf-token-production on .gameforge.com itself
 GAMEFORGE_COOKIES = ("gf-token-production", "gf_pz_token")
+LOBBY_LOGIN_URL = "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions"
+LOBBY_CHALLENGE_URL = "https://challenge.gameforge.com/challenge/{}"
+MAX_LOBBY_CHALLENGE_ROUNDS = 3
 
 
 class IkariamErrorPage(Exception):
     """Ikariam returned an error page, but the session is not known to be expired"""
+
+
+class LobbyChallengeError(Exception):
+    """A Gameforge lobby challenge could not be read or solved safely"""
 
 
 class Session:
@@ -517,6 +524,284 @@ class Session:
                 return False
             sys.exit('Manual blackbox payload was empty')
 
+    def __set_lobby_login_headers(self, challenge_id=None):
+        headers = {
+            "Accept": "*/*",
+            "Accept-Language": self.accept_language,
+            "Accept-Encoding": "gzip, deflate, br",
+            "Access-Control-Request-Headers": "content-type,tnt-installation-id",
+            "Access-Control-Request-Method": "POST",
+            "Origin": "https://lobby.ikariam.gameforge.com",
+            "Referer": "https://lobby.ikariam.gameforge.com/",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "no-cors",
+            "Sec-Fetch-Site": "same-site",
+            "TE": "trailers",
+            "TNT-Installation-Id": "",
+            "User-Agent": self.user_agent,
+        }
+        if challenge_id:
+            headers["Gf-Challenge-Id"] = challenge_id
+        self.headers = headers
+        self.s.headers.clear()
+        self.s.headers.update(self.headers)
+
+    def __send_lobby_login(self, data, challenge_id=None):
+        self.__set_lobby_login_headers(challenge_id=challenge_id)
+        return self.s.post(LOBBY_LOGIN_URL, json=data)
+
+    def __set_lobby_challenge_headers(self):
+        self.headers = {
+            "accept": "*/*",
+            "accept-encoding": "gzip, deflate, br",
+            "accept-language": self.accept_language,
+            "dnt": "1",
+            "origin": "https://lobby.ikariam.gameforge.com",
+            "referer": "https://lobby.ikariam.gameforge.com/",
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-site",
+            "user-agent": self.user_agent,
+        }
+        self.s.headers.clear()
+        self.s.headers.update(self.headers)
+
+    def __get_lobby_challenge(self, challenge_id):
+        self.__set_lobby_challenge_headers()
+        try:
+            response = self.s.get(LOBBY_CHALLENGE_URL.format(challenge_id))
+        except requests.RequestException:
+            raise LobbyChallengeError(
+                "Could not contact Gameforge's challenge service"
+            ) from None
+        if response.status_code != 200:
+            raise LobbyChallengeError(
+                "Gameforge returned an unexpected challenge response (HTTP {})".format(
+                    response.status_code
+                )
+            )
+        try:
+            payload = response.json()
+        except ValueError:
+            raise LobbyChallengeError(
+                "Gameforge returned an unreadable challenge response"
+            ) from None
+        if not isinstance(payload, dict):
+            raise LobbyChallengeError(
+                "Gameforge returned an unexpected challenge response"
+            )
+        challenge_type = payload.get("type")
+        if not isinstance(challenge_type, str) or not challenge_type:
+            raise LobbyChallengeError(
+                "Gameforge's challenge response did not include a type"
+            )
+        script = payload.get("script")
+        if not isinstance(script, str):
+            script = None
+        return challenge_type, script
+
+    def __solve_image_drop_challenge(self, challenge_id):
+        self.s.get("https://image-drop-challenge.gameforge.com/index.js")
+        try:
+            self.s.post("https://pixelzirkus.gameforge.com/do2/simple")
+        except Exception:
+            pass
+
+        try:
+            challenge_data = self.s.get(
+                "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB".format(
+                    challenge_id
+                )
+            ).json()
+            captcha_time = challenge_data["lastUpdated"]
+        except (ValueError, KeyError, TypeError):
+            raise LobbyChallengeError(
+                "Gameforge returned an unexpected image-drop challenge response"
+            ) from None
+
+        try:
+            text_image = self.s.get(
+                "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/text?{}".format(
+                    challenge_id, captcha_time
+                )
+            ).content
+            drag_icons = self.s.get(
+                "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/drag-icons?{}".format(
+                    challenge_id, captcha_time
+                )
+            ).content
+            drop_target = self.s.get(
+                "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/drop-target?{}".format(
+                    challenge_id, captcha_time
+                )
+            ).content
+        except requests.RequestException:
+            raise LobbyChallengeError(
+                "Could not download the interactive captcha images"
+            ) from None
+        data = {}
+        try:
+            captcha = break_interactive_captcha(text_image, drag_icons)
+            data = {"answer": captcha}
+        except Exception as e:
+            print(
+                "The interactive captcha has been presented. Automatic captcha resolution failed because: {}".format(
+                    str(e)
+                )
+            )
+            print("Do you want to solve it via Telegram? (Y/n)")
+            config.predetermined_input[:] = (
+                []
+            )  # Unholy way to clear a ListProxy object
+            answer = read(values=["y", "Y", "n", "N"], default="y")
+            if answer.lower() == "n":
+                sys.exit("Captcha error! (Interactive)")
+
+            sendToBot(self, "", Photo=text_image)
+            sendToBot(
+                self,
+                "Please send the number of the correct image (1, 2, 3 or 4)",
+                Photo=drag_icons,
+            )
+            print(
+                "Check your Telegram and do it fast. The captcha expires quickly"
+            )
+            captcha_time = time.time()
+            while True:
+                response = getUserResponse(self, fullResponse=True)
+                if response == []:
+                    time.sleep(5)
+                    continue
+                response = response[-1]
+                if response["date"] < captcha_time:
+                    time.sleep(5)
+                    continue
+                else:
+                    captcha = response["text"]
+                    try:
+                        captcha = int(captcha) - 1
+                        data = {"answer": captcha}
+                        break
+                    except ValueError:
+                        print(
+                            "You sent {}. Please send only a number (1, 2, 3 or 4)".format(
+                                captcha
+                            )
+                        )
+                        time.sleep(5)
+                        continue
+                time.sleep(5)
+        try:
+            captcha_sent = self.s.post(
+                "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB".format(
+                    challenge_id
+                ),
+                json=data,
+            ).json()
+        except (ValueError, requests.RequestException):
+            raise LobbyChallengeError(
+                "Gameforge returned an unexpected image-drop answer response"
+            ) from None
+        return isinstance(captcha_sent, dict) and captcha_sent.get("status") == "solved"
+
+    def __solve_lobby_challenge(self, challenge_id):
+        try:
+            challenge_type, script = self.__get_lobby_challenge(challenge_id)
+        except LobbyChallengeError as exc:
+            self.logger.error("Could not read Gameforge lobby challenge")
+            if self.padre:
+                print("Could not read the Gameforge verification request: {}".format(exc))
+            return False
+        except Exception as exc:
+            self.logger.error(
+                "Unexpected error while reading Gameforge lobby challenge: %s",
+                type(exc).__name__,
+            )
+            if self.padre:
+                print("Could not read the Gameforge verification request.")
+            return False
+
+        if challenge_type == "gf-pow-captcha":
+            if not script:
+                self.logger.error("gf-pow-captcha challenge did not include a script URL")
+                if self.padre:
+                    print(
+                        "Gameforge's browser verification did not provide a script URL."
+                    )
+                return False
+            if self.padre:
+                print(
+                    "Solving Gameforge browser verification (gf-pow-captcha), please wait..."
+                )
+            try:
+                solveLobbyPowCaptcha(self, challenge_id, script)
+            except Exception as exc:
+                self.logger.error(
+                    "Could not solve gf-pow-captcha: %s", type(exc).__name__
+                )
+                if self.padre:
+                    print(
+                        "Could not complete Gameforge's browser verification: {}".format(
+                            exc
+                        )
+                    )
+                return False
+            return True
+
+        if challenge_type == "gf-image-drop-captcha":
+            try:
+                return self.__solve_image_drop_challenge(challenge_id)
+            except LobbyChallengeError as exc:
+                self.logger.error("Could not solve gf-image-drop-captcha")
+                if self.padre:
+                    print(
+                        "Could not complete Gameforge's interactive captcha: {}".format(
+                            exc
+                        )
+                    )
+                return False
+            except Exception as exc:
+                self.logger.error(
+                    "Unexpected error while solving gf-image-drop-captcha: %s",
+                    type(exc).__name__,
+                )
+                if self.padre:
+                    print(
+                        "Could not complete Gameforge's interactive captcha."
+                    )
+                return False
+
+        self.logger.error(
+            "Unsupported Gameforge lobby challenge type: %s", challenge_type
+        )
+        if self.padre:
+            print(
+                "Unsupported Gameforge verification type: {}. Automatic resolution is not available.".format(
+                    challenge_type
+                )
+            )
+        return False
+
+    def __resolve_lobby_challenges(self, response, data):
+        rounds = 0
+        while "gf-challenge-id" in response.headers and "token" not in response.text:
+            challenge_id = (
+                response.headers.get("gf-challenge-id", "").split(";")[0].strip()
+            )
+            if not challenge_id:
+                self.logger.error("Gameforge returned an empty lobby challenge id")
+                break
+            rounds += 1
+            if rounds > MAX_LOBBY_CHALLENGE_ROUNDS:
+                self.logger.error("Too many Gameforge lobby challenge rounds")
+                if self.padre:
+                    print("Too many Gameforge verification rounds. Login aborted.")
+                break
+            if not self.__solve_lobby_challenge(challenge_id):
+                break
+            response = self.__send_lobby_login(data, challenge_id=challenge_id)
+        return response
+
     def __login(self, retries=0):
         if not self.logged:
             banner()
@@ -744,23 +1029,6 @@ class Session:
                 r = self.s.options("https://gameforge.com/api/v1/auth/thin/sessions")
 
                 # send creds
-                self.headers = {
-                    "Accept": "*/*",
-                    "Accept-Language": self.accept_language,
-                    "Accept-Encoding": "gzip, deflate, br",
-                    "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                    "Access-Control-Request-Method": "POST",
-                    "Origin": "https://lobby.ikariam.gameforge.com",
-                    "Referer": "https://lobby.ikariam.gameforge.com/",
-                    "Sec-Fetch-Dest": "empty",
-                    "Sec-Fetch-Mode": "no-cors",
-                    "Sec-Fetch-Site": "same-site",
-                    "TE": "trailers",
-                    "TNT-Installation-Id": "",
-                    "User-Agent": self.user_agent,
-                }
-                self.s.headers.clear()
-                self.s.headers.update(self.headers)
                 data = {
                     "identity": self.mail,
                     "password": self.password,
@@ -770,9 +1038,7 @@ class Session:
                     "gameEnvironmentId": gameEnvironmentId,
                     "blackbox": self.blackbox,
                 }
-                r = self.s.post(
-                    "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                )
+                r = self.__send_lobby_login(data)
 
                 # MFA / 2FA Check. If the server responds with 409, it means 2FA is required.
                 if r.status_code == 409 and 'OTP_REQUIRED' in r.text:
@@ -787,185 +1053,18 @@ class Session:
                     # to the same endpoint.
                     data['otpCode'] = mfa_code
 
-                    r = self.s.post(
-                        "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                    )
+                    r = self.__send_lobby_login(data)
 
-                if "gf-challenge-id" in r.headers and 'token' not in r.text:
-                    while True:
-                        self.headers = {
-                            "Accept": "*/*",
-                            "Accept-Language": self.accept_language,
-                            "Accept-Encoding": "gzip, deflate, br",
-                            "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                            "Access-Control-Request-Method": "POST",
-                            "Origin": "https://lobby.ikariam.gameforge.com",
-                            "Referer": "https://lobby.ikariam.gameforge.com/",
-                            "Sec-Fetch-Dest": "empty",
-                            "Sec-Fetch-Mode": "no-cors",
-                            "Sec-Fetch-Site": "same-site",
-                            "TE": "trailers",
-                            "TNT-Installation-Id": "",
-                            "User-Agent": self.user_agent,
-                        }
-                        self.s.headers.clear()
-                        self.s.headers.update(self.headers)
-                        data = {
-                                "identity": self.mail,
-                                "password": self.password,
-                                "locale": self.locale,
-                                "gfLang": self.gf_lang,
-                                "gameId": platformGameId,
-                                "gameEnvironmentId": gameEnvironmentId,
-                                "blackbox": self.blackbox,
-                            }
-                        r = self.s.post(
-                            "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                        )
-
-                        challenge_id = r.headers["gf-challenge-id"].split(";")[0]
-                        self.headers = {
-                            "accept": "*/*",
-                            "accept-encoding": "gzip, deflate, br",
-                            "accept-language": self.accept_language,
-                            "dnt": "1",
-                            "origin": "https://lobby.ikariam.gameforge.com",
-                            "referer": "https://lobby.ikariam.gameforge.com/",
-                            "sec-fetch-dest": "empty",
-                            "sec-fetch-mode": "cors",
-                            "sec-fetch-site": "same-site",
-                            "user-agent": self.user_agent,
-                        }
-                        self.s.headers.clear()
-                        self.s.headers.update(self.headers)
-                        request1 = self.s.get(
-                            "https://challenge.gameforge.com/challenge/{}".format(
-                                challenge_id
-                            )
-                        )
-                        request2 = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/index.js"
-                        )
-                        try:
-                            request3 = self.s.post(
-                                "https://pixelzirkus.gameforge.com/do2/simple"
-                            )
-                        except Exception as e:
-                            pass
-
-                        captcha_time = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB".format(
-                                challenge_id
-                            )
-                        ).json()["lastUpdated"]
-                        text_image = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/text?{}".format(
-                                challenge_id, captcha_time
-                            )
-                        ).content
-                        drag_icons = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/drag-icons?{}".format(
-                                challenge_id, captcha_time
-                            )
-                        ).content
-                        drop_target = self.s.get(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB/drop-target?{}".format(
-                                challenge_id, captcha_time
-                            )
-                        ).content
-                        data = {}
-                        try:
-                            captcha = break_interactive_captcha(text_image, drag_icons)
-                            data = {"answer": captcha}
-                        except Exception as e:
-                            print(
-                                "The interactive captcha has been presented. Automatic captcha resolution failed because: {}".format(
-                                    str(e)
-                                )
-                            )
-                            print("Do you want to solve it via Telegram? (Y/n)")
-                            config.predetermined_input[:] = (
-                                []
-                            )  # Unholy way to clear a ListProxy object
-                            answer = read(values=["y", "Y", "n", "N"], default="y")
-                            if answer.lower() == "n":
-                                sys.exit("Captcha error! (Interactive)")
-
-                            sendToBot(self, "", Photo=text_image)
-                            sendToBot(
-                                self,
-                                "Please send the number of the correct image (1, 2, 3 or 4)",
-                                Photo=drag_icons,
-                            )
-                            print("Check your Telegram and do it fast. The captcha expires quickly")
-                            captcha_time = time.time()
-                            while True:
-                                response = getUserResponse(self, fullResponse=True)
-                                if response == []:
-                                    time.sleep(5)
-                                    continue
-                                response = response[-1]
-                                if response["date"] < captcha_time:
-                                    time.sleep(5)
-                                    continue
-                                else:
-                                    captcha = response["text"]
-                                    try:
-                                        captcha = int(captcha) - 1
-                                        data = {"answer": captcha}
-                                        break
-                                    except ValueError:
-                                        print("You sent {}. Please send only a number (1, 2, 3 or 4)".format(captcha))
-                                        time.sleep(5)
-                                        continue
-                                time.sleep(5)
-                        captcha_sent = self.s.post(
-                            "https://image-drop-challenge.gameforge.com/challenge/{}/en-GB".format(
-                                challenge_id
-                            ),
-                            json=data,
-                        ).json()
-                        if captcha_sent["status"] == "solved":
-                            self.headers = {
-                                "Accept": "*/*",
-                                "Accept-Language": self.accept_language,
-                                "Accept-Encoding": "gzip, deflate, br",
-                                "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                                "Access-Control-Request-Method": "POST",
-                                "Origin": "https://lobby.ikariam.gameforge.com",
-                                "Referer": "https://lobby.ikariam.gameforge.com/",
-                                "Sec-Fetch-Dest": "empty",
-                                "Sec-Fetch-Mode": "no-cors",
-                                "Sec-Fetch-Site": "same-site",
-                                "TE": "trailers",
-                                "TNT-Installation-Id": "",
-                                "Gf-Challenge-Id": challenge_id,
-                                "User-Agent": self.user_agent,
-                            }
-                            self.s.headers.clear()
-                            self.s.headers.update(self.headers)
-                            data = {
-                                "identity": self.mail,
-                                "password": self.password,
-                                "locale": self.locale,
-                                "gfLang": self.gf_lang,
-                                "gameId": platformGameId,
-                                "gameEnvironmentId": gameEnvironmentId,
-                                "blackbox": self.blackbox,
-                            }
-                            r = self.s.post(
-                                "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                            )
-                            if "gf-challenge-id" in r.headers:
-                                self.logger.error("Failed to solve interactive captcha!")
-                                print("Failed to solve interactive captcha, trying again!")
-                                continue
-                            else:
-                                break
+                r = self.__resolve_lobby_challenges(r, data)
 
                 if 'token' not in r.text:
                     print("Failed to log in...")
-                    print(f"Expected to get token in response to login request but instead got code {r.status_code} and body {r.text}")
+                    if "gf-challenge-id" in r.headers:
+                        print(
+                            f"Gameforge requested a verification challenge that could not be completed (HTTP {r.status_code})."
+                        )
+                    else:
+                        print(f"Expected to get token in response to login request but instead got code {r.status_code} and body {r.text}")
                     print(
                         "Login failed. This may be caused by invalid credentials, a rejected manual blackbox payload/token, or a Gameforge challenge."
                     )
@@ -975,32 +1074,19 @@ class Session:
                         )
                         if self.__ask_manual_blackbox_payload(allow_skip=True):
                             print("Retrying lobby login with the manual blackbox payload...")
-                            self.headers = {
-                                "Accept": "*/*",
-                                "Accept-Language": self.accept_language,
-                                "Accept-Encoding": "gzip, deflate, br",
-                                "Access-Control-Request-Headers": "content-type,tnt-installation-id",
-                                "Access-Control-Request-Method": "POST",
-                                "Origin": "https://lobby.ikariam.gameforge.com",
-                                "Referer": "https://lobby.ikariam.gameforge.com/",
-                                "Sec-Fetch-Dest": "empty",
-                                "Sec-Fetch-Mode": "no-cors",
-                                "Sec-Fetch-Site": "same-site",
-                                "TE": "trailers",
-                                "TNT-Installation-Id": "",
-                                "User-Agent": self.user_agent,
-                            }
-                            self.s.headers.clear()
-                            self.s.headers.update(self.headers)
                             data["locale"] = self.locale
                             data["gfLang"] = self.gf_lang
                             data["blackbox"] = self.blackbox
-                            r = self.s.post(
-                                "https://spark-web.gameforge.com/api/v2/authProviders/mauth/sessions", json=data
-                            )
+                            r = self.__send_lobby_login(data)
+                            r = self.__resolve_lobby_challenges(r, data)
                             if 'token' not in r.text:
                                 print("Manual blackbox payload login failed.")
-                                print(f"Expected to get token in response to login request but instead got code {r.status_code} and body {r.text}")
+                                if "gf-challenge-id" in r.headers:
+                                    print(
+                                        f"Gameforge requested a verification challenge that could not be completed (HTTP {r.status_code})."
+                                    )
+                                else:
+                                    print(f"Expected to get token in response to login request but instead got code {r.status_code} and body {r.text}")
 
                 if 'token' not in r.text:
                     auth_token = self.__ask_lobby_cookie()
