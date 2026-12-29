@@ -65,6 +65,84 @@ def getNewBlackBoxToken(session):
     return "tra:" + response.replace("tra:", "")
 
 
+def solveLobbyPowCaptcha(session, challenge_id, script):
+    """Ask the API to solve Gameforge's browser-based gf-pow-captcha challenge.
+
+    Parameters
+    ----------
+    session : ikabot.web.session.Session
+        Session object
+    challenge_id : str
+        The challenge identifier returned by the lobby login response
+    script : str
+        The challenge script URL returned by challenge.gameforge.com
+
+    Returns
+    -------
+    bool
+        True when Gameforge accepted the browser check
+    """
+    address = getAddress(publicAPIServerDomain) + "/v1/challenge/pow"
+    payload = {
+        "challenge_id": challenge_id,
+        "script": script,
+        "locale": session.locale,
+        "timezone_id": session.timezone_id,
+    }
+    try:
+        response = post(
+            address,
+            json=payload,
+            verify=do_ssl_verify,
+            timeout=lobbyChallengeTimeout,
+        )
+    except ConnectTimeout as exc:
+        raise Exception(
+            "The connection to the challenge API timed out after {}s".format(
+                lobbyChallengeTimeout[0]
+            )
+        ) from exc
+    except ReadTimeout as exc:
+        raise Exception(
+            "The challenge API did not respond within {}s".format(
+                lobbyChallengeTimeout[1]
+            )
+        ) from exc
+
+    if response.status_code == 404:
+        raise Exception(
+            "The configured Ikabot API does not support gf-pow-captcha (HTTP 404). "
+            "Update or self-host IkabotAPI."
+        )
+    if response.status_code != 200:
+        detail = None
+        try:
+            data = response.json()
+            if isinstance(data, dict):
+                detail = data.get("detail")
+        except ValueError:
+            detail = None
+        message = (
+            "The challenge API could not solve the Gameforge verification "
+            "(HTTP {})".format(response.status_code)
+        )
+        if (
+            isinstance(detail, str)
+            and detail
+            and challenge_id not in detail
+        ):
+            message += ": " + detail
+        raise Exception(message)
+
+    try:
+        data = response.json()
+    except ValueError:
+        raise Exception("Unexpected response from the challenge API") from None
+    if not isinstance(data, dict) or data.get("status") != "solved":
+        raise Exception("Unexpected response from the challenge API")
+    return True
+
+
 def getPiratesCaptchaSolution(session, image):
     """This function returns the solution of the pirates captcha
     Parameters

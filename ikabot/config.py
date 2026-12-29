@@ -83,6 +83,16 @@ except ValueError:
 if _blackbox_read_timeout <= 0:
     _blackbox_read_timeout = 60
 blackboxTokenTimeout = (10, _blackbox_read_timeout)
+# (connect, read) timeouts in seconds for solving Gameforge's gf-pow-captcha
+# through the Ikabot API. The solver can take several seconds to run the proof
+# of work and browser checks, so allow more time than a blackbox token request.
+try:
+    _lobby_challenge_read_timeout = int(os.getenv("IKABOT_LOBBY_CHALLENGE_TIMEOUT", "120"))
+except ValueError:
+    _lobby_challenge_read_timeout = 120
+if _lobby_challenge_read_timeout <= 0:
+    _lobby_challenge_read_timeout = 120
+lobbyChallengeTimeout = (10, _lobby_challenge_read_timeout)
 ids_cache = None
 cities_cache = None
 has_params = False
