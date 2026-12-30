@@ -15,7 +15,7 @@ setuptools.setup(
     include_package_data=True,
     package_data={"ikabot": ["assets/*.bin"]},
     packages=setuptools.find_packages(),
-    python_requires=">=3.10",
+    python_requires=">=3.11",
     install_requires=[
         "httpx[socks]>=0.27",
         "prompt_toolkit>=3.0",
