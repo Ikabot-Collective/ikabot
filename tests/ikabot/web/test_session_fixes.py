@@ -399,14 +399,16 @@ class TestInteractiveLoginAndFromSaved(unittest.IsolatedAsyncioTestCase):
                 ), mock.patch("ikabot.web.session.banner"):
                     # Must NOT hang waiting for Telegram, and must reject invalid gf-token via _test_lobby_cookie
                     with self.assertRaises(SystemExit):
-                        async with asyncio.timeout(5.0):
-                            await AsyncSession.interactive_login(
+                        await asyncio.wait_for(
+                            AsyncSession.interactive_login(
                                 mail="u@example.com",
                                 password="secret",
                                 lobby_only=False,
                                 prompt_fn=fake_prompt,
                                 transport=httpx.MockTransport(handler),
-                            )
+                            ),
+                            5.0,
+                        )
         self.assertEqual(len(mauth_calls), 1)
 
     async def test_interactive_login_captcha_retries_with_fresh_mauth_challenge(self):

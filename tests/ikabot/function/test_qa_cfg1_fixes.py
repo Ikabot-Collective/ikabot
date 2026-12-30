@@ -539,6 +539,7 @@ class TestBug10DumpWorld(unittest.IsolatedAsyncioTestCase):
         }
         session = MagicMock()
         with (
+            patch.object(dump_mod.os.path, "exists", return_value=True),
             patch.object(dump_mod, "get_files", return_value=["s1-en/fake.json.gz"]),
             patch.object(dump_mod.gzip, "open"),
             patch.object(dump_mod.json, "load", return_value=dump_data),

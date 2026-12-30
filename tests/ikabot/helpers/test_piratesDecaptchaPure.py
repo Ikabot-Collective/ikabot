@@ -166,12 +166,13 @@ def test_select_mp_context_avoids_fork_when_multithreaded(monkeypatch):
 def test_windows_spawn_context_adds_create_no_window_and_restores_winapi(monkeypatch):
     """On Windows, pool workers must launch with CREATE_NO_WINDOW so autoPirate
     never spawns visible Windows Terminal tabs, while restoring _winapi."""
-    import multiprocessing.popen_spawn_win32 as psw
     import subprocess
     import sys
 
     if sys.platform != "win32":
         pytest.skip("Windows-only multiprocessing spawn check")
+
+    import multiprocessing.popen_spawn_win32 as psw
 
     ctx, is_fork = P._select_mp_context()
     assert is_fork is False
