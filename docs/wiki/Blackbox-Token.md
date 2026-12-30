@@ -112,6 +112,18 @@ IKABOT_GF_LANG=en
 IKABOT_TIMEZONE_ID=Europe/London
 ```
 
+## Gameforge Browser Verification (`gf-pow-captcha`)
+
+When Gameforge requires `gf-pow-captcha`, Ikabot detects the challenge type before trying to solve it. For this challenge it asks IkabotAPI (`POST /v1/challenge/pow`) to run Gameforge's browser verification in Chromium, then retries the lobby login with the `Gf-Challenge-Id` header. The old `gf-image-drop-captcha` flow is still used for image-drop challenges.
+
+The solver request uses the configured `IKABOT_LOCALE` and `IKABOT_TIMEZONE_ID` and has a default read timeout of 120 seconds. It can be adjusted with:
+
+```env
+IKABOT_LOBBY_CHALLENGE_TIMEOUT=120
+```
+
+An up-to-date IkabotAPI is required. If the API is older (HTTP `404`) or cannot solve the verification, login falls through to the manual blackbox payload and `gf-token-production` cookie fallbacks instead of crashing.
+
 ## Troubleshooting HTTP 409
 
 A `409` response from Gameforge can mean different things:
@@ -123,7 +135,8 @@ A `409` response from Gameforge can mean different things:
 If your credentials work in the browser but Ikabot still gets `409`, try one of these:
 
 1. Set regional environment variables matching the browser/account environment.
-2. Generate and paste a manual payload from the helper page.
-3. Use the `gf-token-production` cookie fallback.
+2. Make sure IkabotAPI is updated so `gf-pow-captcha` can be solved automatically.
+3. Generate and paste a manual payload from the helper page.
+4. Use the `gf-token-production` cookie fallback.
 
 The `gf-token-production` cookie fallback is the most reliable method because it reuses a valid Gameforge lobby session that was already created by your browser. If the API-generated token or manual payload still fails, the cookie fallback should work as long as the browser login itself succeeds.
