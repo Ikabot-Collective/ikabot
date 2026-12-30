@@ -144,6 +144,7 @@ def get_local_network_ip():
 def is_port_in_use(port: int) -> bool:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)  # Windows takes 2 seconds to say that a port is free
             return s.connect_ex(("127.0.0.1", port)) == 0
     except Exception as e:
         return True
