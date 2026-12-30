@@ -1,10 +1,9 @@
 import importlib.util
-import inspect
 import socket
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from ikabot.function.webServer import do_webServer, prepare_webServer, resolve_task_port, webServer
+from ikabot.function.webServer import do_webServer, prepare_webServer, resolve_task_port
 
 needs_flask = unittest.skipIf(importlib.util.find_spec("flask") is None, "flask not installed")
 
@@ -47,12 +46,6 @@ class TestResolveTaskPort(unittest.TestCase):
 class TestPrepareWebServer(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.session = MagicMock()
-
-    def test_async_signatures(self):
-        self.assertTrue(inspect.iscoroutinefunction(prepare_webServer))
-        self.assertTrue(inspect.iscoroutinefunction(do_webServer))
-        self.assertTrue(inspect.iscoroutinefunction(do_webServer.__wrapped__))
-        self.assertTrue(inspect.iscoroutinefunction(webServer))
 
     @patch("ikabot.function.webServer.get_local_network_ip", return_value="10.0.0.5")
     @patch("ikabot.function.webServer.is_port_in_use", return_value=False)

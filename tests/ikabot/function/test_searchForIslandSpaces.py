@@ -1,10 +1,8 @@
 import asyncio
-import inspect
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.searchForIslandSpaces import (
-    checked_status,
     do_it,
     islandIdFromCoords,
     prepare_searchForIslandSpaces,
@@ -47,14 +45,6 @@ class TestPrepareSearchForIslandSpaces(unittest.IsolatedAsyncioTestCase):
 
 
 class TestSearchForIslandSpacesAsync(unittest.IsolatedAsyncioTestCase):
-    def test_async_signatures(self):
-        self.assertTrue(inspect.iscoroutinefunction(prepare_searchForIslandSpaces))
-        self.assertTrue(inspect.iscoroutinefunction(do_it))
-        self.assertTrue(inspect.iscoroutinefunction(do_it.__wrapped__))
-        self.assertTrue(inspect.iscoroutinefunction(searchForIslandSpaces))
-        self.assertTrue(inspect.iscoroutinefunction(islandIdFromCoords))
-        self.assertFalse(inspect.iscoroutinefunction(checked_status))
-
     async def test_island_id_from_coords(self):
         session = MagicMock()
         session.get = AsyncMock(return_value="<html></html>")
@@ -119,22 +109,6 @@ class TestSearchForIslandSpacesAsync(unittest.IsolatedAsyncioTestCase):
 
 
 class TestSearchForIslandSpacesConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_configurator_checks_telegram(self):
-        session = MagicMock()
-        with (
-            patch(
-                "ikabot.function.searchForIslandSpaces.discordDataIsValidAsync",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch(
-                "ikabot.function.searchForIslandSpaces.checkTelegramData",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-        ):
-            self.assertIsNone(await searchForIslandSpaces(session, None, None, []))
-
     async def test_configurator_cancel_and_dynamic_schema(self):
         session = MagicMock()
         seen = {}

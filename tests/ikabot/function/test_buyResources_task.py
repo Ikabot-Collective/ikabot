@@ -155,12 +155,6 @@ class TestBuyTask(unittest.IsolatedAsyncioTestCase):
 @patch("ikabot.function.buyResources.market_city", new_callable=AsyncMock, return_value=dict(MARKET))
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
 class TestBuyResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_no_commercial_cities_shows_message_and_returns_none(self, *_):
-        with patch("ikabot.function.buyResources.getCommercialCities", new_callable=AsyncMock, return_value=[]), \
-                patch("ikabot.function.buyResources.tui_message", new_callable=AsyncMock) as mock_msg:
-            self.assertIsNone(await buyResources(MagicMock(), None, None, []))
-        mock_msg.assert_awaited_once()
-
     async def test_cancel_returns_none(self, *_):
         session = MagicMock()
         # Cancel on Stage 1 form

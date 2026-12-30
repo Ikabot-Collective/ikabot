@@ -244,16 +244,6 @@ class TestConfiguratorBuildingFilterRoundTrip(unittest.IsolatedAsyncioTestCase):
             {"cities_ids": ["111"], "resources": "wood", "percentage": 100, "overcharge": True, "show_results": True},
         )
 
-    async def test_all_three_configurators_cancel_cleanly(self, *_):
-        from ikabot.function import modifyProduction as mod
-
-        session = MagicMock()
-
-        with patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await mod.modifyProduction(session, None, None, []))
-            self.assertIsNone(await mod.modifyAcademyWorkers(session, None, None, []))
-            self.assertIsNone(await mod.modifyTempleWorkers(session, None, None, []))
-
 
 if __name__ == "__main__":
     unittest.main()

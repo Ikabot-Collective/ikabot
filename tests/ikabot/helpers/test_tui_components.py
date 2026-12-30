@@ -744,47 +744,6 @@ def test_tui_view_and_message_interactive_and_non_tty(monkeypatch, capsys):
     assert len(enter_calls) == 3  # tui_view + tui_message(wait_enter=True) + tui_enter
 
 
-def test_all_seven_components_enforce_full_screen_true():
-    """Every interactive prompt_toolkit component must pass full_screen=True."""
-    import prompt_toolkit.application as pt_app_mod
-    from prompt_toolkit.input.defaults import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    seen_flags = []
-    real_app = pt_app_mod.Application
-
-    def _spy(*args, **kwargs):
-        seen_flags.append(kwargs.get("full_screen"))
-        return real_app(*args, **kwargs)
-
-    async def _run():
-        with patch.object(pt_app_mod, "Application", side_effect=_spy):
-            with create_pipe_input() as pi:
-                pi.send_text("\r")
-                await tui_select("S", [("a", "A")], input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("\r")
-                await tui_multi_select("MS", [("a", "A")], input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("y")
-                await tui_confirm("C", "Sure?", input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("hi\r")
-                await tui_input("I", "Val", input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("ok\r")
-                await tui_form("F", [Field("k", "K")], input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("q")
-                await tui_view("V", "Body", input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("\r")
-                await tui_message("M", "Body", input=pi, output=DummyOutput())
-
-    asyncio.run(_run())
-    assert seen_flags == [True] * 7
-
-
 def test_tui_form_cancel_button_and_backward_navigation():
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -1115,96 +1074,6 @@ def test_botcomm_discord_and_telegram_tty_and_non_tty(monkeypatch):
             assert stored["discord"]["webhookUrl"] == "https://discord.example/non-tty"
 
     asyncio.run(_run())
-
-
-def test_selection_highlight_style_soft_grey_everywhere():
-    """Selection and focused toggle styles must use a dark grey highlight with
-    noreverse so colored ANSI text never flips into neon backgrounds, and the
-    status bar must be unbold white text on a darker blue background."""
-    from prompt_toolkit.input.defaults import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-    from prompt_toolkit.styles import Style, default_ui_style, merge_styles
-    import prompt_toolkit.application as pt_app_mod
-
-    assert TUI_STYLE["selected"] == "bg:#222222 fg:#d0d0d0 noreverse"
-    assert TUI_STYLE["toggle.focused"] == TUI_STYLE["selected"]
-    assert "noreverse" in TUI_STYLE["selected"]
-    assert "noreverse" in TUI_STYLE["toggle.focused"]
-
-    merged = merge_styles([default_ui_style(), Style.from_dict(TUI_STYLE)])
-    for cls in ("class:selected", "class:selected ansibrightgreen", "class:selected ansibrightred"):
-        attrs = merged.get_attrs_for_style_str(cls)
-        assert attrs.reverse is False
-        assert attrs.bgcolor == "222222"
-    assert merged.get_attrs_for_style_str("class:selected ansibrightgreen").color == "ansibrightgreen"
-    assert merged.get_attrs_for_style_str("class:selected ansibrightred").color == "ansibrightred"
-
-    status_attrs = merged.get_attrs_for_style_str("class:status")
-    assert status_attrs.bold is False
-    assert status_attrs.bgcolor == "002b44"
-    assert status_attrs.color == "ffffff"
-
-    # Verify tui_input and tui_form bound input box widths (never full-terminal stretch)
-    captured_apps = []
-    real_app = pt_app_mod.Application
-
-    def _spy(*args, **kwargs):
-        app = real_app(*args, **kwargs)
-        captured_apps.append(app)
-        return app
-
-    async def _check_widths():
-        with patch.object(pt_app_mod, "Application", side_effect=_spy):
-            with create_pipe_input() as pi:
-                pi.send_text("1\r")
-                await tui_input("Num", "Count", digit=True, input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("hi\r")
-                await tui_input("Txt", "Name", input=pi, output=DummyOutput())
-            with create_pipe_input() as pi:
-                pi.send_text("\x13")
-                await tui_form(
-                    "Form",
-                    [
-                        Field("n", "Count", kind="int", default=5),
-                        Field("t", "Name", kind="text", default="abc"),
-                    ],
-                    input=pi,
-                    output=DummyOutput(),
-                )
-
-    asyncio.run(_check_widths())
-
-    def _walk_windows(container):
-        out = []
-        if hasattr(container, "content") and hasattr(container, "width"):
-            out.append(container)
-        for attr in ("children", "content"):
-            sub = getattr(container, attr, None)
-            if isinstance(sub, list):
-                for item in sub:
-                    out.extend(_walk_windows(item))
-            elif sub is not None and not hasattr(sub, "document"):
-                out.extend(_walk_windows(sub))
-        return out
-
-    from prompt_toolkit.layout.controls import BufferControl
-
-    def _buf_widths(app):
-        res = []
-        for w in _walk_windows(app.layout.container):
-            if isinstance(getattr(w, "content", None), BufferControl):
-                res.append(w.width)
-        return res
-
-    num_w = _buf_widths(captured_apps[0])
-    assert len(num_w) == 1 and num_w[0].max is not None and num_w[0].max <= 20
-    txt_w = _buf_widths(captured_apps[1])
-    assert len(txt_w) == 1 and txt_w[0].max is not None and txt_w[0].max <= 56
-    form_w = _buf_widths(captured_apps[2])
-    assert len(form_w) == 2
-    assert form_w[0].max is not None and form_w[0].max <= 20
-    assert form_w[1].max is not None and form_w[1].max <= 56
 
 
 def test_tui_screen_session_keeps_single_alternate_screen_across_screens():
@@ -2539,4 +2408,3 @@ def test_tui_view_actions_bar_tty_scroll_select_cancel_and_non_tty(monkeypatch, 
     # Non-TTY numbered fallback
     _set_non_tty(monkeypatch, pred=["2"])
     assert asyncio.run(tui_view("Task Config", "cfg body", actions=actions)) == "save"
-

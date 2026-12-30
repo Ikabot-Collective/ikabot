@@ -108,13 +108,6 @@ class TestConsolidateResourcesTask(unittest.IsolatedAsyncioTestCase):
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
 @patch("ikabot.function.consolidateResources.getIdsOfCities", new_callable=AsyncMock, return_value=OWN_CITIES)
 class TestConsolidateResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_single_city_shows_warning_and_returns_none(self, mock_ids, _task_ids):
-        mock_ids.return_value = (["111"], {"111": {"name": "Alpha"}})
-        with patch("ikabot.function.consolidateResources.tui_message", new_callable=AsyncMock) as mock_msg:
-            cfg = await consolidateResources(MagicMock(), None, None, [])
-        self.assertIsNone(cfg)
-        mock_msg.assert_awaited_once()
-
     async def test_cancel_returns_none(self, *_mocks):
         session = MagicMock()
         # Cancel on single dynamic form

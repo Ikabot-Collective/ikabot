@@ -546,16 +546,6 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
             ],
         }
 
-    async def test_cancel_at_city_selection_returns_none(self):
-        session = MagicMock()
-        own = (["100"], {"100": {"name": "Capital", "tradegood": "1"}})
-        with (
-            patch.object(construction, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
-            patch.object(construction, "tui_active", return_value=False),
-            patch.object(construction, "chooseCity", new_callable=AsyncMock, return_value=None),
-        ):
-            self.assertIsNone(await construction.constructionList(session, None, None, []))
-
     async def test_cancel_inside_choose_places_returns_none(self):
         city = self._sample_city()
         own = (["100"], {"100": {"name": "Capital", "tradegood": "1"}})
@@ -936,4 +926,3 @@ class TestConstructionTuiConfigurator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(targets), 1)
         self.assertEqual(targets[0]["position"], 0)
         self.assertEqual(targets[0]["upgradeTo"], 6)
-

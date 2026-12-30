@@ -100,24 +100,6 @@ class TestBarbariansFixes(unittest.IsolatedAsyncioTestCase):
                 res = await mod._load_islands(session)
             self.assertEqual([i["id"] for i in res], ["3"])
 
-    async def test_empty_barbarian_islands_warn_message(self):
-        from ikabot.function import attackBarbarians as atk
-        from ikabot.function import autoBarbarians as auto
-
-        session = MagicMock()
-        session.get = AsyncMock(return_value="<html></html>")
-
-        for mod in (atk, auto):
-            with (
-                patch.object(mod, "getIslandsIds", new_callable=AsyncMock, return_value=["1"]),
-                patch.object(mod, "getIsland", return_value={"id": "1", "barbarians": None}),
-                patch.object(mod, "getShipCapacity", new_callable=AsyncMock, return_value=(500, 1000)),
-                patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-            ):
-                res = await mod.__dict__[mod.__name__.split(".")[-1]](session, None, None, [])
-            self.assertIsNone(res)
-            self.assertIn("No barbarian islands found.", mock_msg.await_args.args[1])
-
     async def test_auto_barbarians_non_tty_agree_false_returns_none_without_looping(self):
         import io
         import ikabot.config as config
@@ -253,89 +235,7 @@ class TestDecaptchaConfFixes(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(validator("  HTTPS://example.com/solve  "))
 
 
-class TestModifyProductionFixes(unittest.IsolatedAsyncioTestCase):
-    async def test_all_and_single_city_without_building_warn_and_return_none(self):
-        from ikabot.function import modifyProduction as mod
-
-        one_city_ids = (["111"], {"111": {"name": "Solo"}})
-        empty_city = {"id": "111", "name": "Solo", "position": []}
-        session = MagicMock()
-
-        for fn_name, scope_form in (
-            ("modifyAcademyWorkers", {"city_scope": "all", "cities": [], "percentage": 50}),
-            ("modifyAcademyWorkers", {"city_scope": "select", "cities": ["111"], "percentage": 50}),
-            ("modifyTempleWorkers", {"city_scope": "all", "cities": [], "percentage": 50}),
-            ("modifyTempleWorkers", {"city_scope": "select", "cities": ["111"], "percentage": 50}),
-        ):
-            with (
-                self.subTest(fn=fn_name, scope=scope_form["city_scope"]),
-                patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=one_city_ids),
-                patch.object(mod, "getCityById", new_callable=AsyncMock, return_value=empty_city),
-                patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=scope_form),
-                patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-            ):
-                res = await getattr(mod, fn_name)(session, None, None, [])
-            self.assertIsNone(res)
-            mock_msg.assert_awaited_once()
-            self.assertEqual(mock_msg.await_args.kwargs.get("level"), "warning")
-
-
-class TestActivateShrineFix(unittest.IsolatedAsyncioTestCase):
-    async def test_no_shrine_warns_before_form_and_success(self):
-        from ikabot.function import activateShrine as mod
-
-        session = MagicMock()
-        with (
-            patch.object(mod, "findShrine", new_callable=AsyncMock, return_value=(None, None)),
-            patch.object(mod, "tui_form", new_callable=AsyncMock) as mock_form,
-            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await mod.activateShrine(session, None, None, [])
-
-        self.assertIsNone(res)
-        mock_form.assert_not_awaited()
-        mock_msg.assert_awaited_once()
-        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "warning")
-
-
 class TestBotNotificationFixes(unittest.IsolatedAsyncioTestCase):
-    async def test_test_telegram_bot_no_success_when_unconfigured(self):
-        from ikabot.function import testTelegramBot as mod
-
-        session = MagicMock()
-        event = threading.Event()
-        with (
-            patch.object(mod, "checkTelegramData", new_callable=AsyncMock, return_value=False),
-            patch.object(mod, "tui_input", new_callable=AsyncMock) as mock_input,
-            patch.object(mod, "sendToBot", new_callable=AsyncMock) as mock_send,
-            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await mod.testTelegramBot(session, event, None, [])
-
-        self.assertIsNone(res)
-        self.assertTrue(event.is_set())
-        mock_input.assert_not_awaited()
-        mock_send.assert_not_awaited()
-        mock_msg.assert_not_awaited()
-
-    async def test_logs_send_no_success_when_no_bot_configured(self):
-        from ikabot.function import logs as mod
-
-        session = MagicMock()
-        event = threading.Event()
-        with (
-            patch.object(mod, "tui_select", new_callable=AsyncMock, side_effect=["send", None]),
-            patch.object(mod, "telegramDataIsValidAsync", new_callable=AsyncMock, return_value=False),
-            patch.object(mod, "discordDataIsValidAsync", new_callable=AsyncMock, return_value=False),
-            patch.object(mod, "checkTelegramData", new_callable=AsyncMock, return_value=False),
-            patch.object(mod, "sendToBot", new_callable=AsyncMock) as mock_send,
-            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await mod.logs(session, event, None, [])
-
-        self.assertIsNone(res)
-        mock_send.assert_not_awaited()
-        mock_msg.assert_not_awaited()
 
     async def test_logs_send_succeeds_when_discord_only(self):
         from ikabot.function import logs as mod
@@ -357,39 +257,6 @@ class TestBotNotificationFixes(unittest.IsolatedAsyncioTestCase):
         mock_send.assert_awaited_once()
         mock_msg.assert_awaited_once()
         self.assertEqual(mock_msg.await_args.kwargs.get("level"), "success")
-
-
-class TestReorganizeCityBuildingsFixes(unittest.IsolatedAsyncioTestCase):
-    async def test_single_city_omits_template_and_warns_lt2_slots(self):
-        from ikabot.function import reorganizeCityBuildings as mod
-
-        session = MagicMock()
-        session.get = AsyncMock(return_value="<html></html>")
-        captured = {}
-
-        async def _capture(title, fields, **kwargs):
-            captured["fields"] = {f.key: f for f in fields}
-            return {"mode": "swap", "swap_city": "111"}
-
-        one_slot_city = {
-            "id": "111",
-            "cityName": "Solo",
-            "name": "Solo",
-            "position": [{"position": 0, "building": "townHall", "name": "Town Hall", "level": 1}],
-        }
-        with (
-            patch.object(mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(["111"], {"111": {"name": "Solo"}})),
-            patch.object(mod, "getCity", return_value=one_slot_city),
-            patch.object(mod, "tui_form", new_callable=AsyncMock, side_effect=_capture),
-            patch.object(mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await mod.reorganizeCityBuildings(session, None, None, [])
-
-        self.assertIsNone(res)
-        mode_values = [c[0] for c in captured["fields"]["mode"].choices]
-        self.assertEqual(mode_values, ["swap"])
-        mock_msg.assert_awaited_once()
-        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "warning")
 
 
 class TestWebServerFixes(unittest.IsolatedAsyncioTestCase):

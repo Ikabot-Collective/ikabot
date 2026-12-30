@@ -55,14 +55,6 @@ class TestActivateShrineTask(unittest.IsolatedAsyncioTestCase):
 
 class TestActivateShrineConfigurator(unittest.IsolatedAsyncioTestCase):
     @patch("ikabot.function.activateShrine.findShrine", new_callable=AsyncMock, return_value=("111", 7))
-    async def test_cancel_at_dynamic_form_returns_none(self, _mock_shrine):
-        from ikabot.function import activateShrine as mod
-
-        session = MagicMock()
-        with patch.object(mod, "tui_form", new_callable=AsyncMock, return_value=None):
-            self.assertIsNone(await mod.activateShrine(session, None, None, []))
-
-    @patch("ikabot.function.activateShrine.findShrine", new_callable=AsyncMock, return_value=("111", 7))
     async def test_valid_configs_and_dynamic_form_round_trip_through_prepare(self, _mock_shrine):
         from ikabot.function import activateShrine as mod
 

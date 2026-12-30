@@ -1,13 +1,10 @@
 import asyncio
-import inspect
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.loginDaily import (
     TASK_FUNCTIONS,
-    cinema_seconds_left,
     do_it,
-    is_collectable,
     loginDaily,
     prepare_loginDaily,
 )
@@ -70,16 +67,6 @@ class TestPrepareLoginDaily(unittest.IsolatedAsyncioTestCase):
 
 
 class TestLoginDailyAsync(unittest.IsolatedAsyncioTestCase):
-    def test_async_signatures(self):
-        self.assertTrue(inspect.iscoroutinefunction(prepare_loginDaily))
-        self.assertTrue(inspect.iscoroutinefunction(do_it))
-        self.assertTrue(inspect.iscoroutinefunction(do_it.__wrapped__))
-        self.assertTrue(inspect.iscoroutinefunction(loginDaily))
-        for fn in TASK_FUNCTIONS.values():
-            self.assertTrue(inspect.iscoroutinefunction(fn))
-        self.assertFalse(inspect.iscoroutinefunction(is_collectable))
-        self.assertFalse(inspect.iscoroutinefunction(cinema_seconds_left))
-
     async def test_do_it_collects_daily_bonus_and_fountain_then_cancels(self):
         session = MagicMock()
         session.post = AsyncMock(

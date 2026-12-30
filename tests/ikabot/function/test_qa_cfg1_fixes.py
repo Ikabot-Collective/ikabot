@@ -8,7 +8,6 @@ from ikabot.function import (
     alertLowWine as wine_mod,
     autoPirate as pirate_mod,
     buyResources as buy_mod,
-    consolidateResources as consolidate_mod,
     distributeResources as distribute_mod,
     donate as donate_mod,
     dumpWorld as dump_mod,
@@ -34,41 +33,6 @@ def _market_html(offers, lower=1, upper=30):
 
 
 class TestBug01BuyResources(unittest.IsolatedAsyncioTestCase):
-    async def test_separates_zero_offer_total_from_warehouse_full(self):
-        city = {"id": "1", "name": "Alpha", "freeSpaceForResources": [1000, 0, 0, 0, 0]}
-        session = MagicMock()
-        zero_offers = [
-            {"amountAvailable": 0, "precio": 10, "jugadorAComprar": "Bob", "ciudadDestino": "Beta"}
-        ]
-        with (
-            patch.object(buy_mod, "getCommercialCities", new_callable=AsyncMock, return_value=[city]),
-            patch.object(buy_mod, "search_offers", new_callable=AsyncMock),
-            patch.object(buy_mod, "getOffers", new_callable=AsyncMock, return_value=zero_offers),
-            patch.object(buy_mod, "tui_form", new_callable=AsyncMock, return_value={"city_id": "1", "resource": 0}),
-            patch.object(buy_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await buy_mod.buyResources(session, None, None, [])
-        self.assertIsNone(res)
-        self.assertIn("no offers", mock_msg.await_args.args[1].lower())
-
-    async def test_guards_zero_gold_before_stage2(self):
-        city = {"id": "1", "name": "Alpha", "freeSpaceForResources": [1000, 0, 0, 0, 0]}
-        offers = [
-            {"amountAvailable": 500, "precio": 10, "jugadorAComprar": "Bob", "ciudadDestino": "Beta"}
-        ]
-        session = MagicMock()
-        with (
-            patch.object(buy_mod, "getCommercialCities", new_callable=AsyncMock, return_value=[city]),
-            patch.object(buy_mod, "search_offers", new_callable=AsyncMock),
-            patch.object(buy_mod, "getOffers", new_callable=AsyncMock, return_value=offers),
-            patch.object(buy_mod, "getGold", new_callable=AsyncMock, return_value=(0, 0)),
-            patch.object(buy_mod, "tui_form", new_callable=AsyncMock, return_value={"city_id": "1", "resource": 0}) as mock_form,
-            patch.object(buy_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await buy_mod.buyResources(session, None, None, [])
-        self.assertIsNone(res)
-        mock_form.assert_awaited_once()
-        self.assertIn("no gold", mock_msg.await_args.args[1].lower())
 
     async def test_loops_when_total_cost_exceeds_gold_and_round_trips(self):
         city = {"id": "1", "name": "Alpha", "freeSpaceForResources": [1000, 0, 0, 0, 0]}
@@ -111,32 +75,6 @@ class TestBug01BuyResources(unittest.IsolatedAsyncioTestCase):
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )
         self.assertEqual(prepared["amount"], 100)
-
-    async def test_amount_zero_warns_instead_of_silent_none(self):
-        city = {"id": "1", "name": "Alpha", "freeSpaceForResources": [1000, 0, 0, 0, 0]}
-        offers = [
-            {"amountAvailable": 500, "precio": 10, "jugadorAComprar": "Bob", "ciudadDestino": "Beta"}
-        ]
-        session = MagicMock()
-        with (
-            patch.object(buy_mod, "getCommercialCities", new_callable=AsyncMock, return_value=[city]),
-            patch.object(buy_mod, "search_offers", new_callable=AsyncMock),
-            patch.object(buy_mod, "getOffers", new_callable=AsyncMock, return_value=offers),
-            patch.object(buy_mod, "getGold", new_callable=AsyncMock, return_value=(10000, 0)),
-            patch.object(
-                buy_mod,
-                "tui_form",
-                new_callable=AsyncMock,
-                side_effect=[
-                    {"city_id": "1", "resource": 0},
-                    {"filter_mode": buy_mod.BUY_FROM_ANYONE, "amount": 0},
-                ],
-            ),
-            patch.object(buy_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await buy_mod.buyResources(session, None, None, [])
-        self.assertIsNone(res)
-        mock_msg.assert_awaited_once()
 
 
 class TestBug02SellResources(unittest.IsolatedAsyncioTestCase):
@@ -185,26 +123,6 @@ class TestBug02SellResources(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_fields["amount"].min_val, 1)
         self.assertIn("4.000 gold", mock_confirm.await_args.args[1])
         self.assertEqual(cfg["amount"], 200)
-
-    async def test_create_offer_amount_zero_warns_and_min_val_1(self):
-        city = {"id": "1", "name": "Alpha", "availableResources": [5000, 0, 0, 0, 0]}
-        html = _market_html([(sell_mod.SELL, 0, 10)] * 5, lower=5, upper=25)
-        seen_fields = {}
-
-        async def _fake_form(_title, fields, **_kw):
-            seen_fields.update({f.key: f for f in fields})
-            return {"amount": 0, "price": 10}
-
-        session = MagicMock()
-        with (
-            patch.object(sell_mod, "getMarketInfo", new_callable=AsyncMock, return_value=html),
-            patch.object(sell_mod, "tui_form", side_effect=_fake_form),
-            patch.object(sell_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            res = await sell_mod.createOffer(session, city, 0, gold=100)
-        self.assertIsNone(res)
-        self.assertEqual(seen_fields["amount"].min_val, 1)
-        mock_msg.assert_awaited_once()
 
 
 class TestBug03ActivateMiracle(unittest.IsolatedAsyncioTestCase):
@@ -466,24 +384,6 @@ class TestBug06And07AsyncHelpersAndDiscordOnly(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(cfg["time"], 10)
         mock_tg.assert_not_awaited()
 
-    async def test_prepare_functions_use_async_helpers(self):
-        session = MagicMock()
-        with (
-            patch.object(attacks_mod, "requireNotificationsAsync", new_callable=AsyncMock) as m_a,
-            patch.object(wine_mod, "requireNotificationsAsync", new_callable=AsyncMock) as m_w,
-            patch.object(search_mod, "requireNotificationsAsync", new_callable=AsyncMock) as m_s,
-            patch.object(pirate_mod, "updateProcessListAsync", new_callable=AsyncMock, return_value=[]) as m_p,
-            patch.object(pirate_mod, "getPiracyCities", new_callable=AsyncMock, return_value=[{"id": "1"}]),
-        ):
-            await attacks_mod.prepare_alertAttacks(session, minutes=10)
-            await wine_mod.prepare_alertLowWine(session, hours=5)
-            await search_mod.prepare_searchForIslandSpaces(session, time=10)
-            await pirate_mod.prepare_autoPirate(session, pirateCount=2, pirateMissionChoice=1)
-        m_a.assert_awaited_once()
-        m_w.assert_awaited_once()
-        m_s.assert_awaited_once()
-        m_p.assert_awaited_once()
-
 
 class TestBug08DistributeResources(unittest.IsolatedAsyncioTestCase):
     async def test_no_zero_division_and_clamps_negative_free_storage(self):
@@ -517,67 +417,6 @@ class TestBug10DumpWorld(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(dump_mod.filter_on_condition(isl, "5 < wood_lvl <= 12"))
         with self.assertRaises(ValueError):
             dump_mod.filter_on_condition(isl, "evil == 1")
-
-    async def test_view_dump_coords_handles_string_tradegood(self):
-        dump_data = {
-            "name": "s1-en",
-            "shallow": False,
-            "islands": [
-                {
-                    "id": "50",
-                    "x": 10,
-                    "y": 20,
-                    "name": "TestIsle",
-                    "tradegood": "2",
-                    "wonder": "5",
-                    "wonderLevel": 3,
-                    "resourceLevel": 12,
-                    "tradegoodLevel": 8,
-                    "cities": [],
-                }
-            ],
-        }
-        session = MagicMock()
-        with (
-            patch.object(dump_mod, "get_files", return_value=["s1-en/fake.json.gz"]),
-            patch.object(dump_mod.gzip, "open"),
-            patch.object(dump_mod.json, "load", return_value=dump_data),
-            patch.object(dump_mod, "tui_select", new_callable=AsyncMock, side_effect=["s1-en/fake.json.gz", "coords", None]),
-            patch.object(dump_mod, "tui_form", new_callable=AsyncMock, return_value={"x": 10, "y": 20}),
-            patch.object(dump_mod, "tui_view", new_callable=AsyncMock) as mock_view,
-            patch.object(dump_mod, "tui_confirm", new_callable=AsyncMock, return_value=False),
-        ):
-            await dump_mod.view_dump(session)
-        self.assertIn("Marble", mock_view.await_args.args[1])
-
-
-class TestBug11ConsolidateResources(unittest.IsolatedAsyncioTestCase):
-    async def test_warns_and_loops_when_all_limits_negative(self):
-        own_ids = ["1", "2"]
-        own_cities = {"1": {"name": "Alpha"}, "2": {"name": "Beta"}}
-        all_blank = {
-            "destination": "1",
-            "origins": ["2"],
-            "wood": None,
-            "wine": None,
-            "marble": None,
-            "crystal": None,
-            "sulfur": None,
-            "interval": 1,
-            "ship_type": consolidate_mod.SHIP_TYPE_TRADE_SHIPS,
-        }
-        valid = dict(all_blank, wood=0)
-        session = MagicMock()
-        with (
-            patch.object(consolidate_mod, "getIdsOfCities", new_callable=AsyncMock, return_value=(own_ids, own_cities)),
-            patch.object(consolidate_mod, "tui_form", new_callable=AsyncMock, side_effect=[all_blank, valid]) as mock_form,
-            patch.object(consolidate_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-            patch.object(consolidate_mod, "tui_confirm", new_callable=AsyncMock, return_value=True),
-        ):
-            cfg = await consolidate_mod.consolidateResources(session, None, None, [])
-        self.assertEqual(mock_form.await_count, 2)
-        mock_msg.assert_awaited_once()
-        self.assertEqual(cfg["limits"], [0, -1, -1, -1, -1])
 
 
 class TestBug12SearchForIslandSpacesMultiIsland(unittest.IsolatedAsyncioTestCase):

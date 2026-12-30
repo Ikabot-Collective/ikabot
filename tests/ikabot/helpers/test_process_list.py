@@ -87,8 +87,10 @@ def _register(start, stop):
 
 
 def test_concurrent_registration_keeps_every_process(session):
-    start, stop = multiprocessing.Event(), multiprocessing.Event()
-    procs = [multiprocessing.Process(target=_register, args=(start, stop)) for _ in range(10)]
+    # a forkserver started by an earlier test would keep that test's HOME
+    context = multiprocessing.get_context("spawn")
+    start, stop = context.Event(), context.Event()
+    procs = [context.Process(target=_register, args=(start, stop)) for _ in range(10)]
     [p.start() for p in procs]
     try:
         start.set()
