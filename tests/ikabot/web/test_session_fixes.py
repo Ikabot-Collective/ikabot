@@ -369,7 +369,9 @@ class TestInteractiveLoginAndFromSaved(unittest.IsolatedAsyncioTestCase):
                 )
             if "image-drop-challenge" in url and url.endswith("/en-GB") and request.method == "GET":
                 return httpx.Response(200, json={"lastUpdated": 123})
-            if "image-drop-challenge" in url or "challenge.gameforge.com" in url:
+            if "//challenge.gameforge.com" in url:
+                return httpx.Response(200, json={"type": "gf-image-drop-captcha"})
+            if "image-drop-challenge" in url:
                 return httpx.Response(200, content=b"img")
             if url.endswith("/api/users/me"):
                 # Reject invalid fallback gf-token-production!
@@ -438,6 +440,8 @@ class TestInteractiveLoginAndFromSaved(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(
                     200, json={"status": "solved" if cid == "cid-2" else "failed"}
                 )
+            if "//challenge.gameforge.com" in url:
+                return httpx.Response(200, json={"type": "gf-image-drop-captcha"})
             return httpx.Response(200, content=b"img")
 
         with mock.patch(

@@ -27,7 +27,7 @@ from ikabot.executor.context import (
     in_executor,
 )
 from ikabot.helpers.aesCipher import AESCipher
-from ikabot.helpers.apiComm import getNewBlackBoxToken
+from ikabot.helpers.apiComm import getNewBlackBoxToken, solveLobbyPowCaptcha
 from ikabot.helpers.botComm import (
     getUserResponse,
     sendToBot,
@@ -67,10 +67,21 @@ DEFAULT_HTTPX_LIMITS = httpx.Limits(
 DEFAULT_HTTPX_TIMEOUT = httpx.Timeout(300.0, connect=30.0)
 MAX_WRONG_REQUEST_ID_RETRIES = 5
 CAPTCHA_TELEGRAM_TIMEOUT = 180.0
+LOBBY_CHALLENGE_URL = "https://challenge.gameforge.com/challenge/{}"
+IMAGE_DROP_URL = "https://image-drop-challenge.gameforge.com"
+MAX_LOBBY_CHALLENGE_ROUNDS = 3
 
 
 class IkariamErrorPage(Exception):
     """Ikariam returned an error page, but the session is not known to be expired."""
+
+
+class LobbyChallengeError(Exception):
+    """A Gameforge lobby challenge could not be read or solved."""
+
+
+class WrongCaptchaAnswer(LobbyChallengeError):
+    """Gameforge rejected the image-drop answer, a new challenge can be requested."""
 
 
 class SessionExpiredError(Exception):
@@ -2104,6 +2115,142 @@ class AsyncSession:
             if not completed:
                 await self.aclose()
 
+    async def _get_lobby_challenge(self, challenge_id):
+        """Return the type and the script URL (or None) of a lobby challenge."""
+        self.s.headers.clear()
+        self.s.headers.update(
+            {
+                "accept": "*/*",
+                "accept-encoding": _default_accept_encoding(),
+                "accept-language": self.accept_language,
+                "dnt": "1",
+                "origin": "https://lobby.ikariam.gameforge.com",
+                "referer": "https://lobby.ikariam.gameforge.com/",
+                "user-agent": self.user_agent,
+            }
+        )
+        try:
+            response = await self.s.get(LOBBY_CHALLENGE_URL.format(challenge_id))
+        except httpx.HTTPError:
+            raise LobbyChallengeError(
+                "Could not contact Gameforge's challenge service"
+            ) from None
+        if response.status_code != 200:
+            raise LobbyChallengeError(
+                f"Gameforge returned an unexpected challenge response (HTTP {response.status_code})"
+            )
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        challenge_type = payload.get("type") if isinstance(payload, dict) else None
+        if not isinstance(challenge_type, str) or not challenge_type:
+            raise LobbyChallengeError(
+                "Gameforge's challenge response did not include a type"
+            )
+        script = payload.get("script")
+        return challenge_type, script if isinstance(script, str) else None
+
+    async def _ask_image_drop_answer_via_telegram(self, text_img, drag_img):
+        """Return the answer the user sends on Telegram, or None on timeout."""
+        await sendToBot(self, "", Photo=text_img)
+        await sendToBot(
+            self,
+            "Please send the number of the correct image (1, 2, 3 or 4)",
+            Photo=drag_img,
+        )
+        print("Check your Telegram and do it fast. The captcha expires quickly")
+        captcha_start = time.time()
+        deadline = time.monotonic() + CAPTCHA_TELEGRAM_TIMEOUT
+        while time.monotonic() < deadline:
+            responses = await getUserResponse(self, fullResponse=True)
+            if responses and responses[-1]["date"] >= captcha_start:
+                try:
+                    return int(responses[-1]["text"]) - 1
+                except ValueError:
+                    pass
+            await asyncio.sleep(5)
+        print("Timed out waiting for Telegram captcha reply.")
+        return None
+
+    async def _solve_image_drop_challenge(self, challenge_id, ask_yes_no, lobby_only):
+        url = f"{IMAGE_DROP_URL}/challenge/{challenge_id}/en-GB"
+        try:
+            await self.s.get(f"{IMAGE_DROP_URL}/index.js")
+            ts = (await self.s.get(url)).json()["lastUpdated"]
+            text_img = (await self.s.get(f"{url}/text?{ts}")).content
+            drag_img = (await self.s.get(f"{url}/drag-icons?{ts}")).content
+            await self.s.get(f"{url}/drop-target?{ts}")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            raise LobbyChallengeError(
+                "Gameforge returned an unexpected image-drop challenge response"
+            ) from None
+
+        try:
+            answer = await asyncio.to_thread(
+                break_interactive_captcha, text_img, drag_img
+            )
+        except Exception as exc:
+            print(
+                "The interactive captcha has been presented. "
+                f"Automatic captcha resolution failed because: {exc}"
+            )
+            if lobby_only:
+                return False
+            if not telegramDataIsValid(self):
+                print(
+                    "Telegram is not configured, cannot solve interactive captcha via Telegram."
+                )
+                return False
+            use_tg = await ask_yes_no(
+                "Do you want to solve it via Telegram? (Y/n): ", default="y"
+            )
+            if use_tg == "n":
+                return False
+            answer = await self._ask_image_drop_answer_via_telegram(text_img, drag_img)
+            if answer is None:
+                return False
+
+        try:
+            captcha_sent = (await self.s.post(url, json={"answer": answer})).json()
+        except (httpx.HTTPError, ValueError):
+            raise LobbyChallengeError(
+                "Gameforge returned an unexpected image-drop answer response"
+            ) from None
+        if not isinstance(captcha_sent, dict) or captcha_sent.get("status") != "solved":
+            raise WrongCaptchaAnswer("Gameforge rejected the captcha answer")
+        return True
+
+    async def _solve_lobby_challenge(self, challenge_id, ask_yes_no, lobby_only):
+        """Solve a lobby challenge. False means the login has to use a manual fallback."""
+        try:
+            challenge_type, script = await self._get_lobby_challenge(challenge_id)
+            if challenge_type == "gf-pow-captcha":
+                if not script:
+                    raise LobbyChallengeError(
+                        "Gameforge's browser verification did not provide a script URL"
+                    )
+                print(
+                    "Solving Gameforge browser verification (gf-pow-captcha), please wait..."
+                )
+                await solveLobbyPowCaptcha(self, challenge_id, script)
+                return True
+            if challenge_type == "gf-image-drop-captcha":
+                return await self._solve_image_drop_challenge(
+                    challenge_id, ask_yes_no, lobby_only
+                )
+            raise LobbyChallengeError(
+                f"Unsupported Gameforge verification type: {challenge_type}"
+            )
+        except WrongCaptchaAnswer:
+            raise
+        except Exception as exc:
+            self.logger.error(
+                "Could not solve the Gameforge lobby challenge: %s", type(exc).__name__
+            )
+            print(f"Could not complete the Gameforge verification: {exc}")
+            return False
+
     @classmethod
     async def interactive_login(
         cls,
@@ -2427,6 +2574,34 @@ class AsyncSession:
                             json=payload_data,
                         )
 
+                    async def _resolve_lobby_challenges(response):
+                        def pending_challenge():
+                            if "token" in response.text:
+                                return ""
+                            return response.headers.get("gf-challenge-id", "").split(";")[0].strip()
+
+                        sent_id = None
+                        for _ in range(MAX_LOBBY_CHALLENGE_ROUNDS):
+                            challenge_id = pending_challenge()
+                            if challenge_id and challenge_id == sent_id:
+                                # the solved challenge was not accepted, ask for a new one
+                                response = await _post_mauth(login_data)
+                                challenge_id = pending_challenge()
+                            if not challenge_id:
+                                return response
+                            try:
+                                if not await self._solve_lobby_challenge(
+                                    challenge_id, _ask_yes_no, lobby_only
+                                ):
+                                    return response
+                            except WrongCaptchaAnswer:
+                                print("Failed to solve interactive captcha, trying again!")
+                                # logging in without the challenge id makes Gameforge send a new one
+                                challenge_id = None
+                            sent_id = challenge_id
+                            response = await _post_mauth(login_data, challenge_id=challenge_id)
+                        return response
+
                     login_data = {
                         "identity": self.mail,
                         "password": self.password,
@@ -2449,136 +2624,16 @@ class AsyncSession:
                         login_data["otpCode"] = otp_code.strip()
                         r = await _post_mauth(login_data)
 
-                    # Interactive image-drop captcha challenge
-                    attempts = 0
-                    need_fresh_challenge = False
-                    while (
-                        ("gf-challenge-id" in r.headers or need_fresh_challenge)
-                        and "token" not in r.text
-                        and attempts < 3
-                    ):
-                        attempts += 1
-                        if need_fresh_challenge:
-                            r = await _post_mauth(login_data)
-                            need_fresh_challenge = False
-                            if "token" in r.text or "gf-challenge-id" not in r.headers:
-                                break
-                        challenge_id = r.headers["gf-challenge-id"].split(";")[0]
-                        http.headers.clear()
-                        http.headers.update(
-                            {
-                                "accept": "*/*",
-                                "accept-encoding": _default_accept_encoding(),
-                                "accept-language": self.accept_language,
-                                "dnt": "1",
-                                "origin": "https://lobby.ikariam.gameforge.com",
-                                "referer": "https://lobby.ikariam.gameforge.com/",
-                                "user-agent": self.user_agent,
-                            }
-                        )
-                        await http.get(f"https://challenge.gameforge.com/challenge/{challenge_id}")
-                        await http.get("https://image-drop-challenge.gameforge.com/index.js")
-                        meta = (
-                            await http.get(
-                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB"
-                            )
-                        ).json()
-                        ts = meta["lastUpdated"]
-                        text_img = (
-                            await http.get(
-                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB/text?{ts}"
-                            )
-                        ).content
-                        drag_img = (
-                            await http.get(
-                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB/drag-icons?{ts}"
-                            )
-                        ).content
-                        await http.get(
-                            f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB/drop-target?{ts}"
-                        )
-                        try:
-                            ans = await asyncio.to_thread(
-                                break_interactive_captcha, text_img, drag_img
-                            )
-                            captcha_sent = (
-                                await http.post(
-                                    f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB",
-                                    json={"answer": ans},
-                                )
-                            ).json()
-                            if captcha_sent.get("status") == "solved":
-                                r = await _post_mauth(login_data, challenge_id=challenge_id)
-                                if (
-                                    "token" not in r.text
-                                    and r.headers.get("gf-challenge-id", "").split(";")[0]
-                                    == challenge_id
-                                ):
-                                    need_fresh_challenge = True
-                            else:
-                                need_fresh_challenge = True
-                        except Exception as exc:
-                            print(
-                                "The interactive captcha has been presented. "
-                                f"Automatic captcha resolution failed because: {exc}"
-                            )
-                            if lobby_only:
-                                break
-                            if not telegramDataIsValid(self):
-                                print(
-                                    "Telegram is not configured, cannot solve interactive captcha via Telegram."
-                                )
-                                break
-                            use_tg = await _ask_yes_no(
-                                "Do you want to solve it via Telegram? (Y/n): ",
-                                default="y",
-                            )
-                            if use_tg == "n":
-                                break
-                            await sendToBot(self, "", Photo=text_img)
-                            await sendToBot(
-                                self,
-                                "Please send the number of the correct image (1, 2, 3 or 4)",
-                                Photo=drag_img,
-                            )
-                            print("Check your Telegram and do it fast. The captcha expires quickly")
-                            captcha_start = time.time()
-                            deadline = time.monotonic() + CAPTCHA_TELEGRAM_TIMEOUT
-                            solved_via_tg = False
-                            while time.monotonic() < deadline:
-                                responses = await getUserResponse(self, fullResponse=True)
-                                if responses and responses[-1]["date"] >= captcha_start:
-                                    try:
-                                        ans = int(responses[-1]["text"]) - 1
-                                        captcha_sent = (
-                                            await http.post(
-                                                f"https://image-drop-challenge.gameforge.com/challenge/{challenge_id}/en-GB",
-                                                json={"answer": ans},
-                                            )
-                                        ).json()
-                                        if captcha_sent.get("status") == "solved":
-                                            r = await _post_mauth(
-                                                login_data, challenge_id=challenge_id
-                                            )
-                                            if (
-                                                "token" not in r.text
-                                                and r.headers.get("gf-challenge-id", "").split(";")[0]
-                                                == challenge_id
-                                            ):
-                                                need_fresh_challenge = True
-                                        else:
-                                            need_fresh_challenge = True
-                                        solved_via_tg = True
-                                        break
-                                    except ValueError:
-                                        pass
-                                await asyncio.sleep(5)
-                            if not solved_via_tg:
-                                print("Timed out waiting for Telegram captcha reply.")
-                                break
+                    r = await _resolve_lobby_challenges(r)
 
                     if "token" not in r.text:
-                        print(f"Lobby login failed (HTTP {r.status_code}): {r.text[:200]}")
+                        if "gf-challenge-id" in r.headers:
+                            print(
+                                "Gameforge requested a verification challenge that could "
+                                f"not be completed (HTTP {r.status_code})."
+                            )
+                        else:
+                            print(f"Lobby login failed (HTTP {r.status_code}): {r.text[:200]}")
                         manual_retry = await _ask_text(
                             "Paste manual blackbox payload to retry, or press Enter to use gf-token-production: ",
                             allow_empty=True,
@@ -2593,6 +2648,7 @@ class AsyncSession:
                                 }
                             )
                             r = await _post_mauth(login_data)
+                            r = await _resolve_lobby_challenges(r)
 
                     if "token" not in r.text:
                         print("Falling back to gf-token-production.")
