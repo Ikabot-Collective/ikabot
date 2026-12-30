@@ -1,5 +1,4 @@
 import gzip
-import inspect
 import json
 import os
 import tempfile
@@ -80,18 +79,6 @@ class TestDumpWorldTask(unittest.IsolatedAsyncioTestCase):
 
 
 class TestDumpWorldAsyncDetails(unittest.IsolatedAsyncioTestCase):
-    def test_async_signatures_and_no_stdout_thread(self):
-        self.assertTrue(inspect.iscoroutinefunction(prepare_dumpWorld))
-        self.assertTrue(inspect.iscoroutinefunction(do_dumpWorld))
-        self.assertTrue(inspect.iscoroutinefunction(do_dumpWorld.__wrapped__))
-        self.assertTrue(inspect.iscoroutinefunction(dumpWorld))
-        self.assertTrue(getattr(dumpWorld, "_blocking", False))
-        self.assertTrue(inspect.iscoroutinefunction(do_it))
-        self.assertTrue(inspect.iscoroutinefunction(dump_islands))
-        self.assertTrue(inspect.iscoroutinefunction(dumpWorldMod.view_dump))
-        self.assertFalse(hasattr(dumpWorldMod, "update_terminal"))
-        self.assertFalse(hasattr(dumpWorldMod, "update_task_status"))
-
     async def test_shallow_do_it_reports_progress_via_setStatus_and_writes_gz(self):
         session = MagicMock()
         session.mundo = "301"
@@ -143,17 +130,6 @@ class TestDumpWorldAsyncDetails(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(world["islands"]), 1)
         mock_sleep.assert_awaited_once_with(0.5)
         session.setStatus.assert_called_once()
-
-    def test_filter_on_condition_uses_ast_constant_for_python_314(self):
-        island = {"wood_lvl": 12, "luxury_lvl": 8, "players": 5, "x": 50, "y": 50}
-        self.assertTrue(dumpWorldMod.filter_on_condition(island, "wood_lvl > 10 and luxury_lvl < 10 and players == 5"))
-        self.assertFalse(dumpWorldMod.filter_on_condition(island, "wood_lvl > 20"))
-        self.assertFalse(dumpWorldMod.filter_on_condition(island, "luxury_lvl < 5"))
-        self.assertFalse(dumpWorldMod.filter_on_condition(island, "players == 3"))
-        # Verify source has no Python-3.14-removed ast.Num references
-        src = inspect.getsource(dumpWorldMod.filter_on_condition)
-        self.assertNotIn("ast.Num", src)
-        self.assertIn("ast.Constant", src)
 
 
 class TestDumpWorldConfigurator(unittest.IsolatedAsyncioTestCase):

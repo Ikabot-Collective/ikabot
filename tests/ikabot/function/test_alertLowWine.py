@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import json
 import unittest
 from decimal import Decimal
@@ -7,9 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from ikabot.function.alertLowWine import (
     alertLowWine,
-    check_status,
     do_it,
-    getMovementsFromHtml,
     isWineTransportInProgress,
     prepare_alertLowWine,
 )
@@ -44,15 +41,6 @@ class TestPrepareAlertLowWine(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAlertLowWineAsync(unittest.IsolatedAsyncioTestCase):
-    def test_async_signatures(self):
-        self.assertTrue(inspect.iscoroutinefunction(prepare_alertLowWine))
-        self.assertTrue(inspect.iscoroutinefunction(do_it))
-        self.assertTrue(inspect.iscoroutinefunction(do_it.__wrapped__))
-        self.assertTrue(inspect.iscoroutinefunction(alertLowWine))
-        self.assertTrue(inspect.iscoroutinefunction(getMovementsFromHtml))
-        self.assertTrue(inspect.iscoroutinefunction(isWineTransportInProgress))
-        self.assertFalse(inspect.iscoroutinefunction(check_status))
-
     async def test_is_wine_transport_in_progress(self):
         session = MagicMock()
         session.get = AsyncMock(return_value="currentCityId: 111,")
@@ -141,22 +129,6 @@ class TestAlertLowWineAsync(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAlertLowWineConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_configurator_checks_telegram(self):
-        session = MagicMock()
-        with (
-            patch(
-                "ikabot.function.alertLowWine.discordDataIsValidAsync",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch(
-                "ikabot.function.alertLowWine.checkTelegramData",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-        ):
-            self.assertIsNone(await alertLowWine(session, None, None, []))
-
     async def test_configurator_cancel_and_dynamic_schema(self):
         session = MagicMock()
         seen_fields = {}

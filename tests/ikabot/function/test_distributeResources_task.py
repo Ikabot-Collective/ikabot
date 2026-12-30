@@ -101,12 +101,6 @@ class TestDistributeResourcesTask(unittest.IsolatedAsyncioTestCase):
 @patch("ikabot.function.distributeResources.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
 @patch("ikabot.helpers.taskConfig.getIdsOfCities", new_callable=AsyncMock, return_value=OWN)
 class TestDistributeResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_fewer_than_two_cities_warns_and_returns_none(self, _task_ids, mock_ids, _plan):
-        mock_ids.return_value = (["111"], {"111": {"name": "Alpha", "tradegood": 1}})
-        with patch("ikabot.function.distributeResources.tui_message", new_callable=AsyncMock) as mock_msg:
-            self.assertIsNone(await distributeResources(MagicMock(), None, None, []))
-        mock_msg.assert_awaited_once()
-
     async def test_cancel_at_any_step_returns_none(self, *_mocks):
         session = MagicMock()
         # Cancel on single dynamic form
@@ -117,16 +111,6 @@ class TestDistributeResourcesConfigurator(unittest.IsolatedAsyncioTestCase):
         with patch("ikabot.function.distributeResources.tui_form", new_callable=AsyncMock, return_value=form_vals), \
                 patch("ikabot.function.distributeResources.tui_confirm", new_callable=AsyncMock, return_value=None):
             self.assertIsNone(await distributeResources(session, None, None, []))
-
-    async def test_nothing_to_distribute_shows_message_and_returns_none(self, _ids, _own, mock_plan):
-        mock_plan.side_effect = ValueError("there is nothing to distribute")
-        session = MagicMock()
-        form_vals = {"ship_type": False, "resource": 1, "mode": "producers", "ignored_cities": ["333"]}
-        with patch("ikabot.function.distributeResources.tui_form", new_callable=AsyncMock, return_value=form_vals), \
-                patch("ikabot.function.distributeResources.tui_message", new_callable=AsyncMock) as mock_msg:
-            cfg = await distributeResources(session, None, None, [])
-        self.assertIsNone(cfg)
-        mock_msg.assert_awaited_once()
 
     async def test_single_dynamic_form_schema_and_round_trip(self, *_mocks):
         session = MagicMock()

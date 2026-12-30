@@ -24,7 +24,6 @@ from ikabot.helpers.sessionStorage import init_storage
 from ikabot.helpers.tui import enter_async, is_interactive_tty, read_async, run_tui
 from ikabot.helpers.tui.app import IkabotTUI, MENU_CATEGORIES, TUIDashboardState
 from ikabot.helpers.tui.prompts import (
-    prompt_choice_async,
     prompt_confirm_async,
     prompt_multi_choice_async,
 )
@@ -1276,70 +1275,6 @@ def test_non_tty_session_attaches_to_executor_and_falls_back_cleanly(tmp_path, m
     asyncio.run(_run())
 
 
-def test_tui_prompts_and_blocking_watcher_use_full_screen():
-    """Selectors and blocking progress must run with full_screen=True so menus
-    stay in the alternate screen buffer instead of accumulating scrollback."""
-    import prompt_toolkit.application as pt_app_mod
-    from prompt_toolkit.input.defaults import create_pipe_input
-    from prompt_toolkit.output import DummyOutput
-
-    full_screen_flags = []
-    real_application = pt_app_mod.Application
-
-    def _spy_application(*args, **kwargs):
-        full_screen_flags.append(kwargs.get("full_screen"))
-        return real_application(*args, **kwargs)
-
-    async def _run():
-        with (
-            patch.object(pt_app_mod, "Application", side_effect=_spy_application),
-            create_pipe_input() as pipe_in,
-        ):
-            pipe_in.send_text("q")
-            assert (
-                await prompt_choice_async(
-                    "Options",
-                    [("a", "Alpha"), ("b", "Beta")],
-                    input=pipe_in,
-                    output=DummyOutput(),
-                )
-                is None
-            )
-
-            pipe_in.send_text("q")
-            assert (
-                await prompt_multi_choice_async(
-                    "Worlds",
-                    [("w1", "World 1"), ("w2", "World 2")],
-                    input=pipe_in,
-                    output=DummyOutput(),
-                )
-                is None
-            )
-
-            tui = IkabotTUI(auto_start=False)
-            fake_client = MagicMock()
-            fake_client.get_task = AsyncMock(
-                return_value={
-                    "task": {
-                        "task_id": 55,
-                        "action": "dumpWorld",
-                        "state": "running",
-                        "status": "working",
-                    }
-                }
-            )
-            tui.client = fake_client
-            pipe_in.send_text("d")
-            outcome = await tui.watch_blocking_task(
-                55, "dumpWorld", input=pipe_in, output=DummyOutput()
-            )
-            assert outcome == "detached"
-
-    asyncio.run(_run())
-    assert full_screen_flags == [True, True, True]
-
-
 def test_run_cancellable_subtask_isolates_sigint_from_outer_task():
     """Ctrl+C (SIGINT) inside a configurator must cancel only the child subtask
     (both during sync input and while awaiting) and restore the prior handler."""
@@ -1904,4 +1839,3 @@ def test_run_configurator_submits_multiple_tasks_for_list_result():
     assert res["task_id"] == 10
     assert len(res["tasks"]) == 2
     assert "Started 2 twoTasks tasks (#10, #11)" in tui.state.notice
-

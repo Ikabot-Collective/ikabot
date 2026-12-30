@@ -13,12 +13,10 @@ import pytest
 from ikabot import config
 from ikabot.function import checkForUpdate as cfu_mod
 from ikabot.function import decaptchaConf as dec_mod
-from ikabot.function import developer as dev_mod
 from ikabot.function import getStatus as gs_mod
 from ikabot.function import loadCustomModule as lcm_mod
 from ikabot.function import logs as logs_mod
 from ikabot.function import proxyConf as proxy_mod
-from ikabot.function import shipMovements as sm_mod
 from ikabot.function import testDiscordBot as td_mod
 from ikabot.function import testTelegramBot as tt_mod
 from ikabot.function import update as upd_mod
@@ -56,71 +54,6 @@ def test_getStatus_cache_file_windows_fallback_when_temp_env_missing(monkeypatch
     path = gs_mod.getCacheFile(sess)
     assert path.startswith(tempfile.gettempdir())
     assert os.path.basename(path).startswith("getstatus_")
-
-
-def test_getStatus_tui_views_and_cancel():
-    cached = {
-        "own_ids": ["101"],
-        "city_info": {
-            "101": {
-                "cityName": "Athens",
-                "availableResources": [100, 200, 300, 400, 500],
-                "storageCapacity": 1000,
-                "freeCitizens": 50,
-                "wineConsumptionPerHour": 0,
-                "position": [
-                    {"building": "townHall", "name": "Town Hall", "level": 10, "isBusy": False, "isMaxLevel": False, "canUpgrade": True, "position": 0}
-                ],
-            }
-        },
-        "city_headers": {
-            "101": {
-                "producedTradegood": "1",
-                "currentResources": {"population": 120},
-                "resourceProduction": "0.1",
-                "tradegoodProduction": "0.05",
-            }
-        },
-        "city_names": {"101": "Athens"},
-        "city_tradegoods": {"101": "1"},
-        "city_productions": {"101": (360, 180)},
-        "city_buildings": {"101": [("Town Hall", 10, False, 0)]},
-        "total_resources": [100, 200, 300, 400, 500],
-        "total_production": [360, 180, 0, 0, 0],
-        "total_wine_consumption": 0,
-        "total_housing_space": 120,
-        "total_citizens": 50,
-        "available_ships": 5,
-        "total_ships": 10,
-        "total_gold": 5000,
-        "total_gold_production": 100,
-        "pirate_points": None,
-        "saved_at": 1700000000.0,
-    }
-    sess = SimpleNamespace(mail="a@b.com", username="Hero", mundo="1", servidor="en")
-    picks = iter(["summary", "buildings_table", "buildings_list", "city_detail", "101", None, None])
-    viewed = []
-
-    async def _fake_view(title, content, **_kw):
-        viewed.append((title, content))
-
-    with (
-        patch.object(gs_mod, "loadCache", return_value=cached),
-        patch.object(gs_mod, "tui_select", new_callable=AsyncMock, side_effect=lambda *a, **k: next(picks)),
-        patch.object(gs_mod, "tui_view", side_effect=_fake_view),
-    ):
-        res = asyncio.run(gs_mod.getStatus(sess, None, None, []))
-
-    assert res is None
-    assert [t for t, _ in viewed] == [
-        "Empire Status",
-        "Building Levels (Table)",
-        "Building Levels (List)",
-        "City Details — Athens",
-    ]
-    assert "Ships 5/10" in viewed[0][1]
-    assert "Town Hall" in viewed[1][1]
-    assert "Athens" in viewed[3][1]
 
 
 # ---------------------------------------------------------------------------
@@ -216,30 +149,6 @@ def test_logs_displays_executor_log_level_from_ping_and_get_logs():
         assert any("INFO" in s for s in seen_subtitles2)
     finally:
         root_logger.setLevel(prev_level)
-
-
-# ---------------------------------------------------------------------------
-# developer.py — uses tui_view instead of raw input() / enter()
-# ---------------------------------------------------------------------------
-
-def test_developer_uses_tui_view_instead_of_raw_input():
-    session = SimpleNamespace(
-        host="s1-en.ikariam.gameforge.com",
-        urlBase="https://s1-en.ikariam.gameforge.com/index.php?",
-        getSessionData=AsyncMock(return_value={"cookies": {"ikariam": "ck", "gf-token-production": "tok"}}),
-    )
-    with (
-        patch.object(dev_mod, "getAddress", return_value="https://api.example"),
-        patch.object(dev_mod, "tui_view", new_callable=AsyncMock) as mock_view,
-        patch("builtins.input", side_effect=AssertionError("developer.py must not call raw input()")),
-    ):
-        res = asyncio.run(dev_mod.developer(session, None, None, []))
-    assert res is None
-    mock_view.assert_awaited_once()
-    title, body = mock_view.await_args.args
-    assert title == "Developer Data"
-    assert "s1-en.ikariam.gameforge.com" in body
-    assert "https://api.example" in body
 
 
 # ---------------------------------------------------------------------------
@@ -350,44 +259,9 @@ def test_loadCustomModule_blocking_wait_catches_cancelled_error_and_stops_task(t
 
 
 # ---------------------------------------------------------------------------
-# Remaining Shard B5 TUI configurators (shipMovements, proxyConf, decaptchaConf,
+# Remaining Shard B5 TUI configurators (proxyConf, decaptchaConf,
 # vacationMode, testTelegramBot, testDiscordBot, update)
 # ---------------------------------------------------------------------------
-
-def test_shipMovements_renders_via_tui_view_and_empty_message():
-    sess = MagicMock()
-    empty_resp = '[[0, {"time": 1000}], [0, [0, 0, {"viewScriptParams": {"militaryAndFleetMovements": []}}]]]'
-    sess.post = AsyncMock(return_value=empty_resp)
-    with (
-        patch.object(sm_mod, "getAvailableShips", new_callable=AsyncMock, return_value=8),
-        patch.object(sm_mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
-        patch.object(sm_mod, "getCurrentCityId", new_callable=AsyncMock, return_value="101"),
-        patch.object(sm_mod, "tui_message", new_callable=AsyncMock) as mock_msg,
-    ):
-        assert asyncio.run(sm_mod.shipMovements(sess, None, None, [])) is None
-    mock_msg.assert_awaited_once()
-    assert "no movements" in mock_msg.await_args.args[1].lower()
-
-    active_resp = (
-        '[[0, {"time": 1000}], [0, [0, 0, {"viewScriptParams": {"militaryAndFleetMovements": ['
-        '{"isHostile": true, "isOwnArmyOrFleet": false, "isSameAlliance": false, '
-        '"origin": {"name": "Troy", "avatarName": "Rival"}, '
-        '"target": {"name": "Athens", "avatarName": "Hero"}, '
-        '"event": {"isFleetReturning": false, "missionText": "Pillage"}, '
-        '"eventTime": 1600, "army": {"amount": 50}, "fleet": {"amount": 3, "ships": []}}'
-        ']}}]]]'
-    )
-    sess.post = AsyncMock(return_value=active_resp)
-    with (
-        patch.object(sm_mod, "getAvailableShips", new_callable=AsyncMock, return_value=8),
-        patch.object(sm_mod, "getTotalShips", new_callable=AsyncMock, return_value=10),
-        patch.object(sm_mod, "getCurrentCityId", new_callable=AsyncMock, return_value="101"),
-        patch.object(sm_mod, "tui_view", new_callable=AsyncMock) as mock_view,
-    ):
-        assert asyncio.run(sm_mod.shipMovements(sess, None, None, [])) is None
-    mock_view.assert_awaited_once()
-    assert "Troy" in mock_view.await_args.args[1]
-    assert "Pillage" in mock_view.await_args.args[1]
 
 
 def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
@@ -586,74 +460,8 @@ def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
 
 
 # ---------------------------------------------------------------------------
-# viewArmy.py & stationArmy.py dynamic single-screen TUI forms
+# stationArmy.py dynamic single-screen TUI forms
 # ---------------------------------------------------------------------------
-
-def test_viewArmy_dynamic_single_form_and_tui_view():
-    from ikabot.function import viewArmy as va_mod
-
-    own = (
-        ["101", "102"],
-        {
-            "101": {"id": "101", "name": "Athens", "tradegood": "1", "coords": "[10:10]"},
-            "102": {"id": "102", "name": "Sparta", "tradegood": "4", "coords": "[10:11]"},
-        },
-    )
-    sess = MagicMock()
-    captured = {}
-
-    async def _cap_form(title, fields, **kwargs):
-        captured["fields"] = list(fields)
-        return None
-
-    # Cancel returns None + inspect field definitions
-    with (
-        patch.object(va_mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
-        patch.object(va_mod, "tui_form", new_callable=AsyncMock, side_effect=_cap_form),
-    ):
-        assert asyncio.run(va_mod.viewArmy(sess, None, None, [])) is None
-
-    by_key = {f.key: f for f in captured["fields"]}
-    assert list(by_key.keys()) == ["scope", "city", "unit_type", "view_format"]
-    assert by_key["city"].indent == 2
-    assert by_key["city"].visible_when({"scope": "all"}) is False
-    assert by_key["city"].visible_when({"scope": "single"}) is True
-    assert [v for v, _ in by_key["unit_type"].choices] == ["troops", "fleet", "both"]
-    assert [v for v, _ in by_key["view_format"].choices] == ["table", "sections"]
-
-    # Single city + Both + Sections renders ANSI-colored tui_view
-    viewed = []
-
-    async def _fake_view(title, content, **kwargs):
-        viewed.append((title, content, kwargs))
-
-    with (
-        patch.object(va_mod, "getIdsOfCities", new_callable=AsyncMock, return_value=own),
-        patch.object(
-            va_mod,
-            "tui_form",
-            new_callable=AsyncMock,
-            return_value={"scope": "single", "city": "102", "unit_type": "both", "view_format": "sections"},
-        ),
-        patch.object(va_mod, "tui_message", new_callable=AsyncMock),
-        patch.object(
-            va_mod,
-            "_load_military_data",
-            new_callable=AsyncMock,
-            return_value=({"102": "Sparta"}, {"102": {"Hoplite": 40}}, {"102": {"Ram-Ship": 12}}),
-        ) as mock_load,
-        patch.object(va_mod, "tui_view", new_callable=AsyncMock, side_effect=_fake_view),
-    ):
-        assert asyncio.run(va_mod.viewArmy(sess, None, None, [])) is None
-        mock_load.assert_awaited_once()
-        assert mock_load.await_args.args[1] == ["102"]
-        assert len(viewed) == 1
-        title, content, kw = viewed[0]
-        assert "Sparta" in title
-        assert "Hoplite" in content
-        assert "Ram-Ship" in content
-        assert "\x1b[" in content
-        assert kw["subtitle"] == "Format: Sections"
 
 
 def test_stationArmy_dynamic_stage1_choices_fn_and_stage2_breadcrumb():

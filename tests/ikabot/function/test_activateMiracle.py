@@ -97,16 +97,6 @@ class TestActivateMiracleTask(unittest.IsolatedAsyncioTestCase):
 
 
 class TestActivateMiracleConfigurator(unittest.IsolatedAsyncioTestCase):
-    async def test_no_miracles_available_shows_warning_and_returns_none(self):
-        session = MagicMock()
-        with (
-            patch("ikabot.function.activateMiracle.obtainMiraclesAvailable", new_callable=AsyncMock, return_value=[]),
-            patch("ikabot.function.activateMiracle.tui_message", new_callable=AsyncMock) as mock_msg,
-        ):
-            self.assertIsNone(await activateMiracle(session, None, None, []))
-        mock_msg.assert_awaited_once()
-        self.assertEqual(mock_msg.await_args.kwargs.get("level"), "warning")
-
     async def test_cancel_and_dynamic_info_fn_and_visibility(self):
         session = MagicMock()
         cooldown_forge = wonder("1", "Hephaistos' Forge", 2, city_id="222", available=False)

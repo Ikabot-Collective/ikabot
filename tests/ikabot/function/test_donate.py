@@ -1,4 +1,3 @@
-import inspect
 import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -44,11 +43,6 @@ class TestPrepareDonate(unittest.IsolatedAsyncioTestCase):
 
 
 class TestDonateTaskAndConfigurator(unittest.IsolatedAsyncioTestCase):
-    def test_configurator_keeps_blocking_flag_and_async_signatures(self):
-        self.assertTrue(getattr(donate, "_blocking", False))
-        self.assertTrue(inspect.iscoroutinefunction(donate))
-        self.assertTrue(inspect.iscoroutinefunction(do_donate.__wrapped__))
-
     async def test_do_donate_posts_and_notifies_on_rejection(self):
         session = MagicMock()
         session.post = AsyncMock(

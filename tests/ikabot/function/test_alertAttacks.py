@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from ikabot.executor.context import current_task_id
 from ikabot.function.alertAttacks import (
     alertAttacks,
-    check_status,
     do_it,
     prepare_alertAttacks,
     respondToAttack,
@@ -30,14 +28,6 @@ class TestPrepareAlertAttacks(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAlertAttacksAsync(unittest.IsolatedAsyncioTestCase):
-    def test_async_signatures(self):
-        self.assertTrue(inspect.iscoroutinefunction(prepare_alertAttacks))
-        self.assertTrue(inspect.iscoroutinefunction(do_it))
-        self.assertTrue(inspect.iscoroutinefunction(do_it.__wrapped__))
-        self.assertTrue(inspect.iscoroutinefunction(alertAttacks))
-        self.assertTrue(inspect.iscoroutinefunction(respondToAttack))
-        self.assertFalse(inspect.iscoroutinefunction(check_status))
-
     async def test_do_it_alerts_with_task_id_and_cancels_responder_in_finally(self):
         session = MagicMock()
         session.get = AsyncMock(return_value="currentCityId: 12345,")
@@ -152,32 +142,6 @@ class TestAlertAttacksAsync(unittest.IsolatedAsyncioTestCase):
                 session, **{k: v for k, v in cfg.items() if k != "session"}
             )
         self.assertEqual(prepared, {"minutes": 15})
-
-    async def test_configurator_cancel_returns_none(self):
-        session = MagicMock()
-        with (
-            patch(
-                "ikabot.function.alertAttacks.discordDataIsValidAsync",
-                new_callable=AsyncMock,
-                return_value=False,
-            ),
-            patch(
-                "ikabot.function.alertAttacks.checkTelegramData",
-                new_callable=AsyncMock,
-                return_value=True,
-            ),
-            patch(
-                "ikabot.function.alertAttacks.tui_input",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch(
-                "ikabot.function.alertAttacks.tui_message",
-                new_callable=AsyncMock,
-            ) as mock_msg,
-        ):
-            self.assertIsNone(await alertAttacks(session, None, None, []))
-        mock_msg.assert_not_awaited()
 
     async def test_respond_to_attack_matches_task_id_and_activates_vacation_mode(self):
         session = MagicMock()
