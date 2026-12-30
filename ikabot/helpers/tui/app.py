@@ -849,6 +849,7 @@ class IkabotTUI:
         ``input()``/``read()``) instead of cancelling ``tui.run()``'s outer task.
         """
         loop = asyncio.get_running_loop()
+        outer_task = asyncio.current_task(loop)
         _cancelled_sentinel = object()
 
         async def _guarded():
@@ -883,17 +884,7 @@ class IkabotTUI:
                 installed = False
 
         try:
-            try:
-                # wait() raises CancelledError only when the outer task is the one cancelled
-                await asyncio.wait({subtask})
-            except asyncio.CancelledError:
-                subtask.cancel()
-                await asyncio.gather(subtask, return_exceptions=True)
-                raise
-            if subtask.cancelled():
-                self.state.notice = cancel_notice
-                return True, None
-            value = subtask.result()
+            value = await subtask
             if sigint_triggered or value is _cancelled_sentinel:
                 self.state.notice = cancel_notice
                 return True, None
@@ -902,6 +893,11 @@ class IkabotTUI:
             if not subtask.done():
                 subtask.cancel()
             await asyncio.gather(subtask, return_exceptions=True)
+            self.state.notice = cancel_notice
+            return True, None
+        except asyncio.CancelledError:
+            if outer_task is not None and outer_task.cancelling():
+                raise
             self.state.notice = cancel_notice
             return True, None
         finally:

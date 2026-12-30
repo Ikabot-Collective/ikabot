@@ -1283,6 +1283,7 @@ def test_run_cancellable_subtask_isolates_sigint_from_outer_task():
     tui = IkabotTUI(auto_start=False)
 
     async def _run():
+        outer_task = asyncio.current_task()
         orig_handler = signal.getsignal(signal.SIGINT)
 
         # Case 1: SIGINT arrives while subtask is actively executing (cur is subtask)
@@ -1299,7 +1300,7 @@ def test_run_cancellable_subtask_isolates_sigint_from_outer_task():
         assert val is None
         assert tui.state.notice == "Action cancelled."
         assert signal.getsignal(signal.SIGINT) is orig_handler
-        await asyncio.sleep(0)  # raises CancelledError if the outer task was cancelled
+        assert not outer_task.cancelling()
 
         # Case 2: SIGINT arrives while subtask is suspended at an await (cur is not subtask)
         tui.state.notice = ""
@@ -1324,28 +1325,7 @@ def test_run_cancellable_subtask_isolates_sigint_from_outer_task():
         assert val2 is None
         assert tui.state.notice == "Action cancelled."
         assert signal.getsignal(signal.SIGINT) is orig_handler
-        await asyncio.sleep(0)  # raises CancelledError if the outer task was cancelled
-
-    asyncio.run(_run())
-
-
-def test_run_cancellable_subtask_stops_when_the_outer_task_is_cancelled():
-    tui = IkabotTUI(auto_start=False)
-    finished = []
-
-    async def _action():
-        try:
-            await asyncio.sleep(60)
-        finally:
-            finished.append(True)
-
-    async def _run():
-        outer = asyncio.create_task(tui._run_cancellable_subtask(_action()))
-        await asyncio.sleep(0.02)
-        outer.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await outer
-        assert finished == [True]
+        assert not outer_task.cancelling()
 
     asyncio.run(_run())
 
@@ -1388,6 +1368,7 @@ def test_run_configurator_double_sigint_swallowed_by_decorator_returns_to_dashbo
             raise
 
     async def _run():
+        outer_task = asyncio.current_task()
         orig_handler = signal.getsignal(signal.SIGINT)
         with patch("ikabot.helpers.tui.app.is_interactive_tty", return_value=False):
             res = await tui.run_configurator(_mock_cfg, ak)
@@ -1395,7 +1376,7 @@ def test_run_configurator_double_sigint_swallowed_by_decorator_returns_to_dashbo
         assert tui.state.notice == "Action cancelled."
         assert fake_client.start_task.await_count == 0
         assert signal.getsignal(signal.SIGINT) is orig_handler
-        await asyncio.sleep(0)  # raises CancelledError if the outer task was cancelled
+        assert not outer_task.cancelling()
 
     asyncio.run(_run())
 

@@ -398,9 +398,8 @@ class TestInteractiveLoginAndFromSaved(unittest.IsolatedAsyncioTestCase):
                     side_effect=RuntimeError("solver failed"),
                 ), mock.patch("ikabot.web.session.banner"):
                     # Must NOT hang waiting for Telegram, and must reject invalid gf-token via _test_lobby_cookie
-                    async def login():
-                        # caught here: a SystemExit that leaves a task stops the event loop
-                        with self.assertRaises(SystemExit):
+                    with self.assertRaises(SystemExit):
+                        async with asyncio.timeout(5.0):
                             await AsyncSession.interactive_login(
                                 mail="u@example.com",
                                 password="secret",
@@ -408,8 +407,6 @@ class TestInteractiveLoginAndFromSaved(unittest.IsolatedAsyncioTestCase):
                                 prompt_fn=fake_prompt,
                                 transport=httpx.MockTransport(handler),
                             )
-
-                    await asyncio.wait_for(login(), 5.0)
         self.assertEqual(len(mauth_calls), 1)
 
     async def test_interactive_login_captcha_retries_with_fresh_mauth_challenge(self):
