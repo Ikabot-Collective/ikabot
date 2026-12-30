@@ -1736,6 +1736,26 @@ def test_open_menu_closes_when_the_executor_is_gone():
     asyncio.run(_run())
 
 
+def test_several_accounts_do_not_share_cities_nor_repeat_the_task():
+    """A city of the first account in the config of another one would only fail in the game."""
+    accounts = [("a@x", name, "1", "en") for name in ("One", "Two", "Three")]
+    client = MagicMock()
+    client.start_task = AsyncMock(return_value={"task_id": 9})
+    tui = IkabotTUI(client=client, auto_start=False)
+    tui.refresh = AsyncMock()
+    tui.state.apply_tasks(
+        [{"task_id": 5, "action": "autoPirate", "account_key": list(accounts[0]), "state": "running"}]
+    )
+    tui.run_configurator = AsyncMock(return_value={"pirateCount": 3, "piracyCities": [{"id": 1}]})
+
+    results = asyncio.run(tui._start_with_same_config("autoPirate", MagicMock(), accounts))
+
+    assert [ok for ok, _ in results.values()] == [False, True, True]
+    started = [call.kwargs for call in client.start_task.await_args_list]
+    assert [s["account_key"] for s in started] == accounts[1:]
+    assert all(s["config"] == {"pirateCount": 3} for s in started)
+
+
 @pytest.mark.parametrize("rows,cols", [(24, 80), (15, 60)])
 def test_build_dashboard_app_overflow_indicator_and_pinned_help(rows, cols):
     from prompt_toolkit.data_structures import Size

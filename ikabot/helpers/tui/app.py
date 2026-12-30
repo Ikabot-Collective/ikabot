@@ -72,7 +72,7 @@ TERMINAL_TASK_STATES = frozenset({"finished", "failed", "cancelled"})
 
 
 # ---------------------------------------------------------------------------
-# Menu definition (mirrors all 24 categories & submenus from command_line.py)
+# Menu definition
 # ---------------------------------------------------------------------------
 
 def _load_callable(module_path: str, attr_name: str) -> Callable[..., Any]:
@@ -231,6 +231,34 @@ MENU_ITEMS: Dict[int, Dict[str, Any]] = {
 }
 MENU_COLUMN_WIDTH = 33
 COLLAPSED_TASKS = 8  # tasks in sight before pressing e
+
+# Tasks that can run with the same config in several accounts, with the settings that are
+# left out because each account has its own. None: there is nothing to ask.
+SAME_CONFIG_TASKS: Dict[str, Optional[Tuple[str, ...]]] = {
+    "webServer": None,  # each account gets its own port
+    "alertAttacks": (),
+    "alertLowWine": (),
+    "autoPirate": ("piracyCities",),
+    "activateShrine": (),
+}
+
+
+def background_functions() -> List[Tuple[str, str, Callable[..., Any]]]:
+    """(label, task name, function) of the menu functions that start a background task."""
+    found: List[Tuple[str, str, Callable[..., Any]]] = []
+
+    def add(item: Dict[str, Any], prefix: str = "") -> None:
+        for sub in item.get("submenu", []):
+            add(sub, f"{prefix}{item['label']} > ")
+        if "target" in item:
+            fn = _load_callable(*item["target"])
+            task_name = getattr(fn, "_task_name", None) or fn.__name__
+            if task_name in _TASK_REGISTRY:
+                found.append((prefix + item["label"], task_name, fn))
+
+    for item in MENU_ITEMS.values():
+        add(item)
+    return found
 
 
 def menu_columns(width: int) -> List[List[Union[str, Dict[str, Any]]]]:
@@ -1622,12 +1650,14 @@ class IkabotTUI:
         *,
         predetermined_input: Optional[List[Any]] = None,
         on_blocking: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        configure_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Run a @configurator (or plain config function) directly with ``event=None``.
 
         Passes an ``AsyncProxySession`` to native ``async def`` configurators and a
         ``SyncProxySession`` to sync configurators, strips ``"session"``, submits via
         ``start_task``, and watches live progress when ``blocking=True``.
+        ``configure_only`` returns the config without starting the task.
         """
         ak = (
             normalize_account_key(account_key)
@@ -1788,6 +1818,9 @@ class IkabotTUI:
             if not paused_events:
                 await self.refresh()
             return None
+
+        if configure_only:
+            return {k: v for k, v in configs[0].items() if k != "session"}
 
         if get_tui_output() is not None:
             loading_msg = (
@@ -2214,7 +2247,7 @@ class IkabotTUI:
                 (
                     "class:footer",
                     f"{jump} [q] Exit TUI | [Arrows + Enter or #] Run | [e] {expand} Tasks | "
-                    "[v] Current/All Tasks | [x] Stop Task | [a] Accounts | [s] Switch | "
+                    "[m] Multi-Account Run | [v] Current/All Tasks | [x] Stop Task | [a] Accounts | [s] Switch | "
                     "[R] Re-auth | [r] Refresh ",
                 )
             ]
@@ -2313,6 +2346,10 @@ class IkabotTUI:
         @kb.add("s")
         def _switch(event):
             event.app.exit(result=("switch", None))
+
+        @kb.add("m")
+        def _multi_account(event):
+            event.app.exit(result=("multi_account", None))
 
         @kb.add("x")
         def _stop_task(event):
@@ -2445,6 +2482,123 @@ class IkabotTUI:
         except RPCError as exc:
             self.state.notice = f"Failed to stop task #{picked}: {exc}"
 
+    async def _multi_account_flow(self) -> None:
+        """Pick some accounts and a function, and start its task in all of them."""
+        title = "Multi-Account Run"
+        expired = {ak for ak, _, _ in self.state.expired_accounts()}
+        labels = {
+            ak: format_account_label(sess)
+            for ak, sess in self.state.sessions.items()
+            if ak not in expired
+        }
+        if len(labels) < 2:
+            await tui_message(
+                title,
+                "This needs at least two active accounts. Press [a] in the main menu to add another one.",
+                level="warning",
+            )
+            return
+
+        functions = {name: (label, fn) for label, name, fn in background_functions()}
+        # first the ones that are set up only once
+        names = [n for n in SAME_CONFIG_TASKS if n in functions]
+        names += [n for n in functions if n not in SAME_CONFIG_TASKS]
+        choices = [
+            (n, functions[n][0] + ("  [set up once for all]" if n in SAME_CONFIG_TASKS else ""))
+            for n in names
+        ]
+
+        accounts: List[AccountKey] = []
+        name = None
+        while name is None:
+            picked = await prompt_multi_choice_async(
+                title,
+                [(ak, label, ak in accounts) for ak, label in labels.items()],
+                subtitle="Choose the accounts with [Space], then press [Enter]",
+            )
+            if not picked:
+                return
+            accounts = picked
+            name = await prompt_choice_async(
+                title,
+                choices,
+                subtitle=f"Choose what to run in the {len(accounts)} account(s). "
+                "The ones without a mark are set up in each account, one after another.",
+            )
+
+        label, fn = functions[name]
+        if name in SAME_CONFIG_TASKS:
+            results = await self._start_with_same_config(name, fn, accounts)
+        else:
+            results = await self._start_one_by_one(fn, accounts, labels)
+        if not results or self.state.executor_stopping:
+            return
+        started = sum(1 for ok, _ in results.values() if ok)
+        await tui_message(
+            label,
+            f"Started in {started} of {len(accounts)} account(s):\n\n"
+            + "\n".join(f"  {labels[ak]}: {text}" for ak, (_, text) in results.items()),
+            level="success" if started == len(accounts) else "warning",
+        )
+
+    async def _start_with_same_config(
+        self, name: str, fn: Callable[..., Any], accounts: List[AccountKey]
+    ) -> Dict[AccountKey, Tuple[bool, str]]:
+        """Ask for the config once and start the task in every account that does not run it yet."""
+        await self.refresh()
+        running = {
+            normalize_account_key(rec["account_key"]): tid
+            for tid, rec in self.state.tasks.items()
+            if rec.get("state") == "running" and rec.get("action") == name and rec.get("account_key")
+        }
+        results: Dict[AccountKey, Tuple[bool, str]] = {
+            ak: (False, f"already running (task #{running[ak]})") for ak in accounts if ak in running
+        }
+        pending = [ak for ak in accounts if ak not in running]
+        own_settings = SAME_CONFIG_TASKS[name]
+        task_config: Optional[Dict[str, Any]] = {}
+        if pending and own_settings is not None:
+            task_config = await self.run_configurator(fn, pending[0], configure_only=True)
+            if task_config is None:
+                return {}
+            task_config = {k: v for k, v in task_config.items() if k not in own_settings}
+
+        for i, ak in enumerate(pending, start=1):
+            render_tui_loading(name, f"Starting {name} ({i} of {len(pending)})...")
+            try:
+                # without "prepared": the Executor checks the config with each account
+                task = await self.client.start_task(task=name, config=task_config, account_key=ak)
+                results[ak] = (True, f"task #{task['task_id']}")
+            except (RPCError, ValueError) as exc:
+                results[ak] = (False, f"not started: {exc}")
+        await self.refresh()
+        return {ak: results[ak] for ak in accounts}
+
+    async def _start_one_by_one(
+        self,
+        fn: Callable[..., Any],
+        accounts: List[AccountKey],
+        labels: Dict[AccountKey, str],
+    ) -> Dict[AccountKey, Tuple[bool, str]]:
+        """Open the function in each account, one after another."""
+        results = {ak: (False, "not started") for ak in accounts}
+        for i, ak in enumerate(accounts):
+            # do not wait here for the tasks that the menu normally follows until they end
+            task = await self.run_configurator(fn, ak, on_blocking=lambda _started: None)
+            if self.state.executor_stopping:
+                break
+            if task is not None:
+                ids = [t["task_id"] for t in task.get("tasks", [task])]
+                results[ak] = (True, ", ".join(f"task #{tid}" for tid in ids))
+            elif i + 1 < len(accounts) and not await tui_confirm(
+                "Multi-Account Run",
+                f"Nothing was started in {labels[ak]}.\nContinue with {labels[accounts[i + 1]]}?",
+                yes_label="Continue",
+                no_label="Stop here",
+            ):
+                break
+        return results
+
     async def _close_ikabot_flow(self) -> bool:
         """Ask, then stop the Executor with every account and task. True if it was stopped."""
         await self.refresh()
@@ -2544,6 +2698,8 @@ class IkabotTUI:
                             await self.account_manager_flow(startup=False)
                         elif cmd == "switch":
                             await self._quick_switch_flow()
+                        elif cmd == "multi_account":
+                            await self._multi_account_flow()
                         elif cmd == "stop_task":
                             await self._quick_stop_task_flow()
                         elif cmd == "reauth":
