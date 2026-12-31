@@ -13,6 +13,7 @@ import importlib
 import inspect
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -41,15 +42,18 @@ from ikabot.helpers.gui import bcolors, clear
 from ikabot.helpers.logging import getLogger
 from ikabot.helpers.pedirInfo import clear_city_cache
 from ikabot.helpers.tui.components import (
+    Field,
     TUI_STYLE,
     _format_header_bar,
     get_tui_output,
     render_tui_loading,
     suspend_tui_screen,
     tui_confirm,
+    tui_form,
     tui_input,
     tui_message,
     tui_screen_session,
+    tui_select,
 )
 from ikabot.helpers.tui.prompts import (
     enter_async,
@@ -194,7 +198,7 @@ MENU_GROUPS: List[Tuple[str, List[Dict[str, Any]]]] = [
     (
         "Options",
         [
-            {"id": 21, "label": "Configure proxy", "help": "Use a proxy for the requests to the game", "target": ("ikabot.function.proxyConf", "proxyConf")},
+            {"id": 21, "label": "Proxies", "help": "Choose the proxy of each lobby and account", "command": "proxies"},
             {
                 "id": 25,
                 "label": "Notifications",
@@ -288,14 +292,16 @@ def format_account_label(sess: Dict[str, Any]) -> str:
     return f"{username} @ {world_tag}"
 
 
+def proxy_url(proxy: Optional[Dict[str, Any]]) -> str:
+    """URL of a saved proxy dict, or "" if the account has none."""
+    conf = (proxy or {}).get("conf") or {}
+    return str(conf.get("https") or conf.get("http") or "") if (proxy or {}).get("set") else ""
+
+
 def format_proxy_label(proxy: Optional[Dict[str, Any]]) -> str:
     """Extract a short proxy display label from a session's proxy dict."""
-    if isinstance(proxy, dict) and proxy.get("set"):
-        conf = proxy.get("conf") or {}
-        val = conf.get("https") or conf.get("http") or ""
-        if val:
-            return str(val)
-    return "None"
+    # hide the password
+    return re.sub(r"(://[^:/@]*):.*@", r"\1:***@", proxy_url(proxy)) or "None"
 
 
 # ---------------------------------------------------------------------------
@@ -658,6 +664,7 @@ async def interactive_email_password_login(
     *,
     email: Optional[str] = None,
     password: Optional[str] = None,
+    proxy: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run interactive Gameforge lobby login (email + password, 2FA OTP,
     interactive captcha, blackbox / manual blackbox / gf-token fallback)
@@ -673,6 +680,7 @@ async def interactive_email_password_login(
         password=password,
         lobby_only=True,
         prompt_fn=prompt_text_async,
+        proxy=proxy,
     )
 
 
@@ -845,7 +853,10 @@ class IkabotTUI:
         gf_token: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         allow_cookie_fallback: bool = True,
+        ask_proxy: bool = False,
     ) -> List[Dict[str, Any]]:
+        if ask_proxy and not await self._ask_proxies(worlds):
+            return []
         attached: List[Dict[str, Any]] = []
         meta = metadata or {}
         for acc in worlds:
@@ -1046,8 +1057,16 @@ class IkabotTUI:
             if cancelled or not gf_token or not gf_token.strip():
                 return []
 
+        login_kwargs: Dict[str, Any] = {}
+        if selected_indices is None:
+            proxy = await self._ask_lobby_proxy(email)
+            if proxy is None:
+                return []
+            if proxy or email:  # without the email, blank must not remove the proxy it has
+                login_kwargs["proxy"] = proxy
+
         cancelled, res = await self._run_cancellable_subtask(
-            self.client.login_with_token(gf_token, email=email),
+            self.client.login_with_token(gf_token, email=email, **login_kwargs),
             cancel_notice="Cancelled adding account.",
         )
         if cancelled or res is None:
@@ -1088,6 +1107,7 @@ class IkabotTUI:
             picked,
             gf_token=gf_token,
             allow_cookie_fallback=allow_cookie_fallback,
+            ask_proxy=selected_indices is None,
         )
 
     async def add_account_from_saved(
@@ -1132,6 +1152,11 @@ class IkabotTUI:
                 return []
 
         lob_email = chosen_lobby.get("email") or ""
+        if selected_indices is None and chosen_lobby.get("has_lobby_token"):
+            proxy = await self._ask_lobby_proxy(lob_email)
+            if proxy is None:
+                return []
+            await self.client.set_lobby_proxy(lob_email, proxy or None)
         world_entries: List[Dict[str, Any]] = []
         if chosen_lobby.get("has_lobby_token"):
             try:
@@ -1153,6 +1178,7 @@ class IkabotTUI:
                         "servidor": str(item.get("servidor", "")),
                         "word": f"s{item.get('mundo', '')}-{item.get('servidor', '')}",
                         "attached": bool(item.get("attached")),
+                        "account_key": item["account_key"],
                     }
                 )
 
@@ -1186,6 +1212,7 @@ class IkabotTUI:
             lob_email,
             picked,
             allow_cookie_fallback=allow_cookie_fallback,
+            ask_proxy=selected_indices is None,
         )
 
     async def add_account_with_credentials(
@@ -1197,20 +1224,8 @@ class IkabotTUI:
         allow_cookie_fallback: bool = True,
     ) -> List[Dict[str, Any]]:
         """Flow 1: Interactive Email & Password login -> save token -> attach world(s)."""
-        async def _do_cred_login():
-            with suspend_tui_screen():
-                login_res = await interactive_email_password_login(
-                    email=email, password=password
-                )
-            if not login_res:
-                return None
-            tok_res = await self.client.login_with_token(
-                login_res["gf_token"], email=login_res["email"]
-            )
-            return login_res, tok_res
-
         cancelled, pair = await self._run_cancellable_subtask(
-            _do_cred_login(),
+            self._login_with_password(email, password, ask_proxy=selected_indices is None),
             cancel_notice="Cancelled adding account.",
         )
         if cancelled or not pair:
@@ -1255,21 +1270,169 @@ class IkabotTUI:
             gf_token=gf_token,
             metadata=login_result,
             allow_cookie_fallback=allow_cookie_fallback,
+            ask_proxy=selected_indices is None,
         )
+
+    async def _saved_accounts(self) -> List[Tuple[AccountKey, str, Dict[str, Any]]]:
+        """(account key, label, saved entry) of every account saved on disk, attached or not."""
+        lobbies = (await self.client.list_saved_accounts()).get("lobbies") or []
+        n_lobbies = sum(1 for lobby in lobbies if lobby.get("accounts"))
+        found = []
+        for lobby in lobbies:
+            for acc in lobby.get("accounts") or []:
+                label = format_account_label(acc)
+                if n_lobbies > 1:  # the same player can be saved with two emails
+                    label += f" ({lobby.get('email') or 'default_user'})"
+                found.append((normalize_account_key(acc["account_key"]), label, acc))
+        return found
+
+    async def _save_proxy(self, target: Union[AccountKey, str], value: str) -> Optional[str]:
+        """Test and save the proxy of an account, or of an email (blank: no proxy).
+
+        Returns the error, if any: an address that does not work is not saved, the one that
+        it had stays.
+        """
+        from ikabot.function.proxyConf import LOBBY_URL, proxy_conf, proxy_error
+
+        is_email = isinstance(target, str)
+        conf = proxy_conf(value)
+        if conf:
+            if is_email:
+                name, url = target or "default_user", LOBBY_URL
+            else:
+                name = f"{target[1]} @ s{target[2]}-{target[3]}"
+                url = f"https://s{target[2]}-{target[3]}.ikariam.gameforge.com/"
+            render_tui_loading("Proxies", f"Testing the proxy of {name}...")
+            error = await proxy_error(url, conf["https"])
+            if error:
+                return error
+        if is_email:
+            await self.client.set_lobby_proxy(target, conf)
+        else:
+            await self.client.set_account_proxy(target, conf)
+        return None
+
+    async def _ask_proxies(self, worlds: Sequence[Dict[str, Any]]) -> bool:
+        """Ask for the proxy of the accounts that are about to be attached.
+
+        It is saved before attaching, so that not even their first request to the game goes
+        without it. Returns False if the user cancelled.
+        """
+        from ikabot.function.proxyConf import PROXY_HELP, invalid_proxy_url
+
+        saved = {ak: acc["proxy"] for ak, _, acc in await self._saved_accounts()}
+        accounts = {
+            normalize_account_key(w["account_key"]): f"{w['name']} @ s{w['mundo']}-{w['servidor']}"
+            for w in worlds
+        }
+        values = {ak: proxy_url(saved.get(ak)) for ak in accounts}
+        info = PROXY_HELP
+        while True:
+            form = await tui_form(
+                "Proxy of each account",
+                [
+                    Field(str(i), label, default=values[ak], allow_empty=True, validator=invalid_proxy_url)
+                    for i, (ak, label) in enumerate(accounts.items())
+                ],
+                info=info,
+                submit_label="Attach",
+            )
+            if form is None:
+                return False
+            values = {ak: str(form[str(i)] or "").strip() for i, ak in enumerate(accounts)}
+            errors = []
+            for ak, label in accounts.items():
+                if values[ak] == proxy_url(saved.get(ak)) == "":
+                    continue
+                error = await self._save_proxy(ak, values[ak])
+                if error:
+                    errors.append(f"{label}: the proxy does not work ({error})")
+            if not errors:
+                return True
+            info = "\n".join([*errors, "", PROXY_HELP])
+
+    async def proxies_flow(self) -> None:
+        """List the saved emails and accounts with their proxies and change them, attached or not."""
+        from ikabot.function.proxyConf import LOBBY_PROXY_HELP, PROXY_HELP, invalid_proxy_url
+
+        title = "Proxies"
+        result = ""
+        chosen: Any = self.state.active_account_key
+        while True:
+            accounts: List[Tuple[Any, str, Dict[str, Any]]] = []
+            for lobby in (await self.client.list_saved_accounts()).get("lobbies") or []:
+                email = lobby.get("email") or ""
+                accounts.append((email, f"{email or 'default_user'} (lobby)", lobby))
+                for acc in lobby.get("accounts") or []:
+                    ak = normalize_account_key(acc["account_key"])
+                    accounts.append((ak, "  " + format_account_label(acc), acc))
+            if not accounts:
+                await tui_message(title, "There are no saved accounts yet. Add one first.", level="info")
+                return
+            width = max(len(label) for _, label, _ in accounts)
+            keys = [key for key, _, _ in accounts]
+            lobby_proxy = {}
+            shown = []
+            for key, _, acc in accounts:
+                if isinstance(key, str):
+                    lobby_proxy = acc["proxy"]
+                own = bool(proxy_url(acc["proxy"]))
+                inherited = not own and bool(proxy_url(lobby_proxy))
+                shown.append("the one of the lobby" if inherited else format_proxy_label(acc["proxy"]))
+            chosen = await tui_select(
+                title,
+                [
+                    (key, f"{label:<{width}}  {proxy}")
+                    for (key, label, _), proxy in zip(accounts, shown)
+                ],
+                subtitle="Choose a lobby or an account to set, change or remove its proxy",
+                info=result or None,
+                default_index=keys.index(chosen) if chosen in keys else 0,
+            )
+            if chosen is None:
+                return
+            label, acc = next((lbl.strip(), a) for key, lbl, a in accounts if key == chosen)
+            help_text = LOBBY_PROXY_HELP if isinstance(chosen, str) else PROXY_HELP
+            value, info = proxy_url(acc["proxy"]), help_text
+            while True:
+                value = await tui_input(
+                    f"Proxy of {label}",
+                    "Proxy",
+                    info=info,
+                    default=value,
+                    allow_empty=True,
+                    validator=invalid_proxy_url,
+                )
+                if value is None:
+                    result = ""
+                    break
+                error = await self._save_proxy(chosen, value)
+                if error is None:
+                    result = f"{label}: " + (
+                        "the proxy works and was saved." if value.strip() else "no proxy of its own."
+                    )
+                    await self.refresh()
+                    break
+                info = f"The proxy does not work and was not saved: {error}\n\n{help_text}"
 
     async def add_account_wizard(self) -> List[Dict[str, Any]]:
         """Interactive 3-flow Add Account wizard."""
         try:
-            flow = await prompt_choice_async(
-                "Add Account — Choose authentication method:",
-                [
-                    ("credentials", "Email & Password (supports 2FA / captcha / blackbox)"),
-                    ("token", "gf-token-production token only (no password / lobby blackbox needed)"),
-                    ("saved", "Saved account on disk (~/.ikabot/users/)"),
-                ],
-                allow_cancel=True,
-                cancel_label="Cancel",
-            )
+            while True:
+                flow = await prompt_choice_async(
+                    "Add Account — Choose authentication method:",
+                    [
+                        ("credentials", "Email & Password (supports 2FA / captcha / blackbox)"),
+                        ("token", "gf-token-production token only (no password / lobby blackbox needed)"),
+                        ("saved", "Saved account on disk (~/.ikabot/users/)"),
+                        ("proxies", "Proxies of the saved lobbies and accounts"),
+                    ],
+                    allow_cancel=True,
+                    cancel_label="Cancel",
+                )
+                if flow != "proxies":
+                    break
+                await self.proxies_flow()
             if flow is None:
                 return []
             if flow == "credentials":
@@ -1294,6 +1457,71 @@ class IkabotTUI:
                 print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
                 await enter_async()
         return []
+
+    async def _login_with_password(
+        self, email: Optional[str], password: Optional[str] = None, *, ask_proxy: bool = True
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        """Email & password login, and save its token. Returns both results, or None."""
+        kwargs: Dict[str, Any] = {}
+        if ask_proxy:
+            if not email:
+                email = await tui_input("Email & Password", "Email")
+                if not email:
+                    return None
+            proxy = await self._ask_lobby_proxy(email)
+            if proxy is None:
+                return None
+            kwargs["proxy"] = proxy
+        with suspend_tui_screen():
+            login_res = await interactive_email_password_login(
+                email=email, password=password, **kwargs
+            )
+        if not login_res:
+            return None
+        tok_res = await self.client.login_with_token(
+            login_res["gf_token"], email=login_res["email"], **kwargs
+        )
+        return login_res, tok_res
+
+    async def _ask_lobby_proxy(self, email: Optional[str]) -> Optional[Dict[str, str]]:
+        """Ask for the proxy of an email before logging in.
+
+        Returns it once it works, ``{}`` for no proxy, or None if the user cancelled.
+        """
+        from ikabot.function.proxyConf import (
+            LOBBY_PROXY_HELP,
+            LOBBY_URL,
+            invalid_proxy_url,
+            proxy_conf,
+            proxy_error,
+        )
+
+        value = ""
+        if email is not None:
+            for lobby in (await self.client.list_saved_accounts()).get("lobbies") or []:
+                if (lobby.get("email") or "").lower() == email.strip().lower():
+                    value = proxy_url(lobby.get("proxy"))
+        title = f"Proxy of {email or 'default_user'}" if email is not None else "Proxy of the email"
+        info = LOBBY_PROXY_HELP
+        while True:
+            value = await tui_input(
+                title,
+                "Proxy",
+                info=info,
+                default=value,
+                allow_empty=True,
+                validator=invalid_proxy_url,
+            )
+            if value is None:
+                return None
+            conf = proxy_conf(value)
+            if conf is None:
+                return {}
+            render_tui_loading(title, "Testing the proxy...")
+            error = await proxy_error(LOBBY_URL, conf["https"])
+            if error is None:
+                return conf
+            info = f"The proxy does not work: {error}\n\n{LOBBY_PROXY_HELP}"
 
     async def reauth_account(
         self,
@@ -1385,7 +1613,15 @@ class IkabotTUI:
                     return False
 
                 async def _reauth_tok():
-                    tok_res = await self.client.login_with_token(gf_token, email=email or None)
+                    login_kwargs: Dict[str, Any] = {}
+                    if not email:
+                        # the token can be saved under its email: keep the proxy of this one
+                        for lobby in (await self.client.list_saved_accounts())["lobbies"]:
+                            if not lobby["email"] and lobby["proxy"]["set"]:
+                                login_kwargs["proxy"] = lobby["proxy"]["conf"]
+                    tok_res = await self.client.login_with_token(
+                        gf_token, email=email or None, **login_kwargs
+                    )
                     resolved_email = tok_res.get("email") or email
                     await self.client.attach_session(
                         email=resolved_email or None,
@@ -1408,13 +1644,10 @@ class IkabotTUI:
 
             if mode == "credentials":
                 async def _reauth_creds():
-                    with suspend_tui_screen():
-                        login_res = await interactive_email_password_login(email=email or None)
-                    if not login_res:
+                    logged = await self._login_with_password(email or None)
+                    if not logged:
                         return False
-                    await self.client.login_with_token(
-                        login_res["gf_token"], email=login_res["email"]
-                    )
+                    login_res = logged[0]
                     await self.client.attach_session(
                         email=login_res["email"],
                         world=world_spec,
@@ -1515,6 +1748,7 @@ class IkabotTUI:
                 choices.append((("add", None), "+ Add Account (Email/Password, gf-token, or Saved)"))
                 if sessions:
                     choices.append((("detach", None), "- Detach an Account"))
+                choices.append((("proxies", None), "Proxies of each account"))
                 if self.state.expired_accounts():
                     choices.append((("reauth", None), "! Re-authenticate Expired Account"))
 
@@ -1540,6 +1774,8 @@ class IkabotTUI:
                     attached = await self.add_account_wizard()
                     if attached and startup:
                         return True
+                elif kind == "proxies":
+                    await self.proxies_flow()
                 elif kind == "detach":
                     det_choices = [
                         (ak, f"{format_account_label(sess)} ({sess.get('task_count', 0)} task(s))")
@@ -2716,6 +2952,8 @@ class IkabotTUI:
                         elif cmd == "menu" and payload.get("command") == "close_ikabot":
                             if await self._close_ikabot_flow():
                                 break
+                        elif cmd == "menu" and payload.get("command") == "proxies":
+                            await self.proxies_flow()
                         elif cmd == "menu":
                             fn = await self._resolve_menu_selection(payload)
                             if fn is not None:

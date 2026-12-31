@@ -38,6 +38,7 @@ from ikabot.helpers.varios import *
 from ikabot.helpers.decorators import configurator, task
 from ikabot.helpers.taskConfig import asBool, asInt, getCityById, requireOwnCity
 from ikabot.function.sendResources import RESOURCE_KEYS
+from ikabot.web.session import _build_async_client, _extract_proxy_conf
 
 
 # seconds of each unit of a duration of the game
@@ -573,7 +574,7 @@ async def level_table(session, city, building_type):
         level_costs = [0] * len(materials_names)
         for i in range(len(costs)):
             # get hash from CDN images to identify the resource type
-            resource_type = await checkhash("https:" + resources_types[i] + ".png")
+            resource_type = await checkhash("https:" + resources_types[i] + ".png", session)
             resource_index = materials_names_tec.index(resource_type)
             cost = costs[i].replace(",", "").replace(".", "")
             level_costs[resource_index] += 0 if cost == "" else int(cost)
@@ -715,15 +716,17 @@ async def sendResourcesNeeded(session, destination_city_id, city_origins, missin
 _hash_cache = {}
 
 
-async def checkhash(url):
+async def checkhash(url, session=None):
     if url in _hash_cache:
         return _hash_cache[url]
+    data = session.getSessionData() if session is not None else None
+    if inspect.isawaitable(data):
+        data = await data
     m = hashlib.md5()
     material = None
-    async with httpx.AsyncClient(
-        verify=config.do_ssl_verify,
-        timeout=httpx.Timeout(60.0, connect=30.0),
-        follow_redirects=True,
+    # the images are in the servers of Gameforge too
+    async with _build_async_client(
+        proxy_conf=_extract_proxy_conf(data), timeout=httpx.Timeout(60.0, connect=30.0)
     ) as client:
         async with client.stream("GET", url) as r:
             async for data in r.aiter_bytes(8192):

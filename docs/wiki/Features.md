@@ -8,7 +8,7 @@ Ikabot provides educational examples for account maintenance, city management, r
 |---|---|
 | Daily login | Logs into the account regularly and collects daily bonuses when available, including ambrosia fountain rewards. |
 | Vacation mode | Enables vacation mode and closes Ikabot. |
-| Ikabot Web Server | Starts a local web interface so you can play the game through Ikabot's active session. |
+| Ikabot Web Server | Starts a local web interface so you can play the game through Ikabot's active session. The images, styles and scripts of the game are downloaded by Ikabot, with the proxy of the account if it has one, and Gameforge's tracking script is removed from the pages. |
 | Import / export cookie | Lets you reuse Ikabot cookies in your browser or another Ikabot instance. |
 | Manage running tasks | Lists the running Ikabot tasks, stops them, and shows or saves their config to start them again from the [command line](Command-Line-Tasks). |
 | Logs | Shows Ikabot logs and can upload them for troubleshooting. |
@@ -75,7 +75,7 @@ Ikabot provides educational examples for account maintenance, city management, r
 |---|---|
 | Dump & search world | Creates a world dump and lets you search it later for players, cities, islands, miracles, and resource levels. |
 | Monitor islands | Watches selected islands and reports city changes. |
-| Configure proxy | Configures a proxy for Ikabot requests, except lobby login requests. |
+| Proxies | Lists all the saved emails and accounts, logged in or not, and sets the proxy of each one. The proxy of an email is used in the lobby, where it logs in, and by its accounts that do not have their own. It is also in the account manager (`a`) and in the screen to add an account, and Ikabot asks for the proxy of the email before logging in and for the one of each account before attaching it. A proxy is tested before it is saved. If it stops working, the account does not connect without it: it tries again every 5 minutes until the proxy is back, changed or removed. If only the account has a proxy, attaching it also uses that proxy in the lobby, but the login and the list of accounts do not. The blackbox token and the captcha of the login are requested to the Ikabot API without the proxy. |
 
 ## Telegram & Utilities
 

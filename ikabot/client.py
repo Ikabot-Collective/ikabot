@@ -406,11 +406,16 @@ class AsyncExecutorClient:
         return await self.call("list_saved_accounts")
 
     async def login_with_token(
-        self, gf_token: str, email: Optional[str] = None
+        self,
+        gf_token: str,
+        email: Optional[str] = None,
+        proxy: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"gf_token": gf_token}
         if email is not None:
             params["email"] = email
+        if proxy is not None:
+            params["proxy"] = proxy
         return await self.call("login_with_token", params)
 
     async def list_lobby_accounts(self, email: str) -> Dict[str, Any]:
@@ -466,6 +471,21 @@ class AsyncExecutorClient:
                 "allow_redirects": bool(allow_redirects),
             },
         )
+
+    async def set_account_proxy(
+        self, account_key: Any, conf: Optional[Dict[str, str]]
+    ) -> Dict[str, Any]:
+        """Set the proxy of an account (``None``: no proxy), attached or not."""
+        return await self.call(
+            "set_account_proxy",
+            {"account_key": account_key_to_list(account_key), "conf": conf},
+        )
+
+    async def set_lobby_proxy(
+        self, email: str, conf: Optional[Dict[str, str]]
+    ) -> Dict[str, Any]:
+        """Set the proxy of an email (``None``: no proxy)."""
+        return await self.call("set_lobby_proxy", {"email": email, "conf": conf})
 
     async def session_data_get(self, account_key: Any) -> Dict[str, Any]:
         return await self.call(
@@ -908,11 +928,16 @@ class ExecutorClient:
         return self.call("list_saved_accounts")
 
     def login_with_token(
-        self, gf_token: str, email: Optional[str] = None
+        self,
+        gf_token: str,
+        email: Optional[str] = None,
+        proxy: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"gf_token": gf_token}
         if email is not None:
             params["email"] = email
+        if proxy is not None:
+            params["proxy"] = proxy
         return self.call("login_with_token", params)
 
     def list_lobby_accounts(self, email: str) -> Dict[str, Any]:
@@ -968,6 +993,21 @@ class ExecutorClient:
                 "allow_redirects": bool(allow_redirects),
             },
         )
+
+    def set_account_proxy(
+        self, account_key: Any, conf: Optional[Dict[str, str]]
+    ) -> Dict[str, Any]:
+        """Set the proxy of an account (``None``: no proxy), attached or not."""
+        return self.call(
+            "set_account_proxy",
+            {"account_key": account_key_to_list(account_key), "conf": conf},
+        )
+
+    def set_lobby_proxy(
+        self, email: str, conf: Optional[Dict[str, str]]
+    ) -> Dict[str, Any]:
+        """Set the proxy of an email (``None``: no proxy)."""
+        return self.call("set_lobby_proxy", {"email": email, "conf": conf})
 
     def session_data_get(self, account_key: Any) -> Dict[str, Any]:
         return self.call(
@@ -1416,6 +1456,10 @@ class AsyncProxySession:
             keep_process_list=keep_process_list,
         )
 
+    async def setProxy(self, conf: Optional[Dict[str, str]]) -> None:
+        self._proxy_info = {"set": bool(conf), "conf": conf or {}}
+        await self._executor_client.set_account_proxy(self.account_key, conf)
+
     async def deleteSessionData(self) -> None:
         await self.setSessionData({}, keep_process_list=False)
 
@@ -1581,6 +1625,10 @@ class SyncProxySession:
             shared=shared,
             keep_process_list=keep_process_list,
         )
+
+    def setProxy(self, conf: Optional[Dict[str, str]]) -> None:
+        self._proxy_info = {"set": bool(conf), "conf": conf or {}}
+        self._executor_client.set_account_proxy(self.account_key, conf)
 
     def deleteSessionData(self) -> None:
         self.setSessionData({}, keep_process_list=False)

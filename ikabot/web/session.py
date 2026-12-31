@@ -47,9 +47,12 @@ from ikabot.helpers.sessionStorage import (
     get_task_pids_by_account,
     get_user_file_path,
     get_users_dir,
+    get_lobby_proxy,
     migrate_legacy_account,
     read_json_file,
     session_data_lock,
+    set_account_proxy,
+    set_lobby_proxy,
     set_session_data,
 )
 from ikabot.helpers.varios import lastloginTimetoString
@@ -1563,6 +1566,10 @@ class AsyncSession:
             self, sessionData, shared=shared, keep_process_list=keep_process_list
         )
 
+    def setProxy(self, conf):
+        """Sets the proxy of this account (``None``: no proxy). The next request already uses it."""
+        set_account_proxy(self.mail, self.username, self.mundo, self.servidor, conf)
+
     def getSessionData(self):
         return get_session_data(self)
 
@@ -1815,7 +1822,14 @@ class AsyncSession:
         gf_token = (
             user_data.get("shared", {}).get("lobby", {}).get("gf-token-production")
         )
-        lobby_client = _build_async_client(transport=transport)
+        lobby_proxy = _extract_proxy_conf(user_data)
+        if lobby_proxy is None:
+            # better the proxy of the account than the address of the user
+            for name, worlds in (user_data.get("players") or {}).items():
+                if want_player == name.strip().lower():
+                    saved = (worlds.get(want_mundo) or {}).get(want_servidor)
+                    lobby_proxy = _extract_proxy_conf(saved)
+        lobby_client = _build_async_client(proxy_conf=lobby_proxy, transport=transport)
         try:
             lobby_ok = False
             if gf_token:
@@ -2112,6 +2126,7 @@ class AsyncSession:
         password=None,
         lobby_only=False,
         prompt_fn=None,
+        proxy=None,
         transport=None,
     ):
         """Client-side async interactive login (Email & Password, 2FA OTP,
@@ -2121,6 +2136,9 @@ class AsyncSession:
         and returns ``{"gf_token", "email", "user_agent", "locale", "gf_lang", "timezone_id"}``
         (or ``None`` if cancelled). Otherwise completes world selection and returns
         an authenticated ``AsyncSession``.
+
+        ``proxy`` is the ``{"http": url, "https": url}`` to use in the lobby, ``{}`` for none.
+        By default it is the one saved for the email.
         """
         self = cls(transport=transport)
         self.padre = True
@@ -2202,7 +2220,12 @@ class AsyncSession:
         if not lobby_only:
             migrate_legacy_account(self.mail, self.password, self.logger)
 
-        http = _build_async_client(transport=transport)
+        lobby_proxy = (
+            get_lobby_proxy(self.mail) if proxy is None else {"set": True, "conf": proxy}
+        )
+        http = _build_async_client(
+            proxy_conf=_extract_proxy_conf({"proxy": lobby_proxy}), transport=transport
+        )
         self.s = http
         completed = False
 
@@ -2252,12 +2275,10 @@ class AsyncSession:
             ans = await _ask_yes_no("Do you want to disable the proxy? [Y/n] ", default="y")
             if ans == "n":
                 sys.exit("Proxy connection failed.")
-            with session_data_lock():
-                fresh = self.getSessionData()
-                fresh.pop("shared", None)
-                if isinstance(fresh.get("proxy"), dict):
-                    fresh["proxy"]["set"] = False
-                    self.setSessionData(fresh)
+            if proxy_data.get("lobby"):
+                set_lobby_proxy(self.mail, None)
+            else:
+                self.setProxy(None)
             print("Proxy disabled, try again.")
             if prompt_fn is None:
                 enter()
@@ -3028,6 +3049,7 @@ async def validate_lobby_token(
     locale=None,
     gf_lang=None,
     timeout=30.0,
+    proxy_conf=None,
     transport=None,
 ):
     """Validate a ``gf-token-production`` token against the Gameforge lobby API.
@@ -3061,6 +3083,7 @@ async def validate_lobby_token(
         headers=headers,
         cookies=cookies,
         timeout=httpx.Timeout(float(timeout), connect=min(float(timeout), 30.0)),
+        proxy_conf=proxy_conf,
         transport=transport,
     ) as client:
         me_resp = await client.get("https://lobby.ikariam.gameforge.com/api/users/me")

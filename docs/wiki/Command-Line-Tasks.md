@@ -32,7 +32,7 @@ One Executor hosts any number of Ikariam accounts concurrently — across differ
 | Command | Description |
 |---|---|
 | `ikabot accounts list [--data-dir DIR] [--json]` | List currently attached Executor sessions and saved accounts on disk. (`ikabot sessions list` is an alias.) |
-| `ikabot accounts add --token=<gf-token> [--email=...] [--world=...] [--server=...] [--player=...] [--attach-all] [--data-dir DIR] [--json]` | Validate and persist a `gf-token-production` lobby token, list its game accounts, and optionally attach one matching account or `--attach-all` worlds at once. |
+| `ikabot accounts add --token=<gf-token> [--email=...] [--proxy=...] [--world=...] [--server=...] [--player=...] [--attach-all] [--data-dir DIR] [--json]` | Validate and persist a `gf-token-production` lobby token, list its game accounts, and optionally attach one matching account or `--attach-all` worlds at once. `--proxy` is used from the first request and saved for the email; without it, the one saved for `--email` is used. |
 | `ikabot accounts attach [--email=...] [--world=...] [--server=...] [--player=...] [--account-id=...] [--data-dir DIR] [--json]` | Attach a saved account into the running Executor without starting a task yet. |
 | `ikabot accounts detach --world=... --player=... [--email=...] [--server=...] [--stop-tasks] [--data-dir DIR] [--json]` | Detach an account from the Executor (optionally stopping only that account's tasks; all other accounts keep running untouched). |
 

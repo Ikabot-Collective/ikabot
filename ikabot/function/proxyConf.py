@@ -9,6 +9,34 @@ import httpx
 import ikabot.config as config
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.tui import Field, tui_form, tui_message
+from ikabot.web.session import _normalize_proxy_url
+
+LOBBY_URL = "https://lobby.ikariam.gameforge.com/"
+_FORMAT = (
+    "Format: protocol://username:password@address:port\n"
+    "Example: socks5://127.0.0.1:9050\n"
+)
+PROXY_HELP = _FORMAT + "Blank: the account uses the proxy of its email, if it has one."
+LOBBY_PROXY_HELP = _FORMAT + (
+    "It is used to log in, and by the accounts without their own. Blank: no proxy."
+)
+
+
+def invalid_proxy_url(value):
+    """Returns what is wrong with a proxy typed by the user, or None. Blank is valid: no proxy."""
+    try:
+        url = _normalize_proxy_url(value)
+        if url and not httpx.Proxy(url).url.host:
+            return "The address of the proxy is missing."
+    except (ValueError, httpx.InvalidURL) as e:
+        return str(e)
+    return None
+
+
+def proxy_conf(value):
+    """The proxy typed by the user as it is saved, or None if it is blank."""
+    url = _normalize_proxy_url(value)
+    return {"http": url, "https": url} if url else None
 
 
 def _extract_proxy_url(proxy_dict):
@@ -41,8 +69,9 @@ def show_proxy(session):
     if "proxy" in session_data and session_data["proxy"]["set"] is True:
         curr_proxy = session_data["proxy"]["conf"]["https"]
         if _test_proxy_sync(session, session_data["proxy"]["conf"]) is False:
-            session_data["proxy"]["set"] = False
-            session.setSessionData(session_data)
+            if session_data["proxy"].get("lobby"):
+                sys.exit("the {} proxy of the email does not work".format(curr_proxy))
+            session.setProxy(None)
             sys.exit(
                 "the {} proxy does not work, it has been removed".format(curr_proxy)
             )
@@ -63,22 +92,26 @@ def show_proxy(session):
         )
 
 
-async def test_proxy(session, proxy_dict):
+async def proxy_error(url, proxy_url):
+    """Loads ``url`` through the proxy. Returns why it could not, or None if the proxy works."""
     try:
-        proxy_url = _extract_proxy_url(proxy_dict)
-        client_kwargs = {
-            "verify": config.do_ssl_verify,
-            "timeout": 10.0,
-            "follow_redirects": True,
-        }
-        if proxy_url:
-            client_kwargs["proxy"] = proxy_url
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            await client.get(session.urlBase)
+        async with httpx.AsyncClient(
+            verify=config.do_ssl_verify,
+            timeout=10.0,
+            follow_redirects=True,
+            proxy=_normalize_proxy_url(proxy_url),
+        ) as client:
+            await client.get(url)
     except Exception as e:
-        print("Proxy test failure. Error: " + str(e))
-        return False
-    return True
+        return str(e) or type(e).__name__
+    return None
+
+
+async def test_proxy(session, proxy_dict):
+    error = await proxy_error(session.urlBase, _extract_proxy_url(proxy_dict))
+    if error:
+        print("Proxy test failure. Error: " + error)
+    return error is None
 
 
 @configurator
@@ -95,6 +128,8 @@ async def proxyConf(session, event, stdin_fd, predetermined_input):
         session_data = session.getSessionData()
         if inspect.isawaitable(session_data):
             session_data = await session_data
+        if (session_data.get("proxy") or {}).get("lobby"):
+            del session_data["proxy"]  # it is the one of the email, this is for the account's
 
         has_proxy = (
             isinstance(session_data.get("proxy"), dict)
@@ -119,7 +154,7 @@ async def proxyConf(session, event, stdin_fd, predetermined_input):
 
         info_text = (
             f"{status_line}\n"
-            "Warning: The proxy does not apply to requests sent to the lobby!\n"
+            "The lobby uses the proxy of the email, not this one!\n"
             "Format: protocol://username:password@address:port "
             "(e.g. socks5://127.0.0.1:9050)"
         )
@@ -197,8 +232,7 @@ async def proxyConf(session, event, stdin_fd, predetermined_input):
                 )
                 event.set()
                 return None
-            session_data["proxy"] = {"conf": proxy_dict, "set": True}
-            set_res = session.setSessionData(session_data)
+            set_res = session.setProxy(proxy_dict)
             if inspect.isawaitable(set_res):
                 await set_res
             await tui_message(
@@ -230,8 +264,7 @@ async def proxyConf(session, event, stdin_fd, predetermined_input):
                 )
                 event.set()
                 return None
-            session_data["proxy"]["set"] = False
-            set_res = session.setSessionData(session_data)
+            set_res = session.setProxy(None)
             if inspect.isawaitable(set_res):
                 await set_res
             await tui_message(

@@ -26,14 +26,18 @@ from ikabot.executor.tasks import EventBus, TaskManager
 from ikabot.helpers.logging import getLogger
 from ikabot.helpers.sessionStorage import (
     find_user_file_for_email,
+    get_lobby_proxy,
     get_user_file_path,
     get_users_dir,
     init_storage,
     read_json_file,
     session_data_lock,
+    set_account_proxy,
+    set_lobby_proxy,
     write_json_file,
 )
 from ikabot.web.session import (
+    _extract_proxy_conf,
     Session,
     SessionExpiredError,
     clean_gf_token,
@@ -44,16 +48,20 @@ from ikabot.web.session import (
 logger = getLogger(__name__)
 
 
-def _extract_proxy_info(session: Any) -> Dict[str, Any]:
-    """Return a clean, JSON-serializable proxy summary for a session."""
-    try:
-        data = session.getSessionData()
-        proxy = data.get("proxy") if isinstance(data, dict) else None
-        if isinstance(proxy, dict) and proxy.get("set"):
-            return {"set": True, "conf": proxy.get("conf", {})}
-    except Exception:
-        pass
+def _proxy_summary(data: Any) -> Dict[str, Any]:
+    """Return a clean, JSON-serializable proxy summary of the saved data of an account."""
+    proxy = data.get("proxy") if isinstance(data, dict) else None
+    if isinstance(proxy, dict) and proxy.get("set"):
+        return {"set": True, "conf": proxy.get("conf", {})}
     return {"set": False, "conf": {}}
+
+
+def _extract_proxy_info(session: Any) -> Dict[str, Any]:
+    """Return the proxy summary of a session."""
+    try:
+        return _proxy_summary(session.getSessionData())
+    except Exception:
+        return _proxy_summary(None)
 
 
 def _format_lobby_accounts(
@@ -401,7 +409,7 @@ class SessionManager:
                     for mundo, srvs in sorted(mundos.items()):
                         if not isinstance(srvs, dict):
                             continue
-                        for servidor in sorted(srvs.keys()):
+                        for servidor, data in sorted(srvs.items()):
                             ak = make_account_key(email, username, mundo, servidor)
                             accounts_list.append(
                                 {
@@ -410,26 +418,55 @@ class SessionManager:
                                     "mundo": str(mundo),
                                     "servidor": str(servidor),
                                     "attached": ak in active_keys,
+                                    "proxy": _proxy_summary(data),
                                 }
                             )
             lobbies.append(
                 {
                     "email": str(email),
                     "has_lobby_token": has_token,
+                    "proxy": _proxy_summary(user_data),
                     "accounts": accounts_list,
                 }
             )
         return {"lobbies": lobbies}
 
+    def set_account_proxy(self, account_key: Any, conf: Optional[Dict[str, str]]) -> None:
+        """Set the proxy of an account (``None``: no proxy), attached or not."""
+        ak = normalize_account_key(account_key)
+        with self._lock:
+            entry = self._sessions.get(ak)
+        if entry is not None:
+            entry.session.setProxy(conf)
+        else:
+            set_account_proxy(*ak, conf)
+
+    async def _validate_lobby_token(self, gf_token: str, proxy: Dict[str, Any]) -> Any:
+        proxy_conf = _extract_proxy_conf({"proxy": proxy})
+        res = validate_lobby_token(gf_token, **({"proxy_conf": proxy_conf} if proxy_conf else {}))
+        return await res if inspect.isawaitable(res) else res
+
     async def login_with_token(
-        self, gf_token: str, email: Optional[str] = None
+        self,
+        gf_token: str,
+        email: Optional[str] = None,
+        proxy: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
+        """Save a lobby token.
+
+        ``proxy`` is saved for its email and used from the first request (``{}``: no proxy).
+        By default it is the one that ``email`` already has.
+        """
         cleaned = clean_gf_token(gf_token)
         if not cleaned:
             raise ValueError("gf-token-production token cannot be empty.")
 
-        res = validate_lobby_token(cleaned)
-        me_json, accounts, servers = await res if inspect.isawaitable(res) else res
+        me_json, accounts, servers = await self._validate_lobby_token(
+            cleaned,
+            {"set": True, "conf": proxy}
+            if proxy is not None
+            else await asyncio.to_thread(get_lobby_proxy, email) if email else {},
+        )
 
         lobby_user_id = me_json.get("id")
         resolved_email = (
@@ -438,6 +475,8 @@ class SessionManager:
             or (f"lobby_{lobby_user_id}" if lobby_user_id is not None else "lobby_unknown")
         )
 
+        if proxy is not None:
+            await asyncio.to_thread(set_lobby_proxy, resolved_email, proxy)
         await asyncio.to_thread(_persist_lobby_token, resolved_email, cleaned)
 
         formatted = _format_lobby_accounts(
@@ -470,8 +509,9 @@ class SessionManager:
         if not gf_token:
             raise ValueError(f"No saved gf-token-production found for '{resolved_email or 'default_user'}'.")
 
-        res = validate_lobby_token(gf_token)
-        me_json, accounts, servers = await res if inspect.isawaitable(res) else res
+        me_json, accounts, servers = await self._validate_lobby_token(
+            gf_token, user_data.get("proxy") or {}
+        )
         formatted = _format_lobby_accounts(
             resolved_email, accounts, servers, self._active_keys()
         )

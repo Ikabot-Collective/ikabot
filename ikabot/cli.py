@@ -428,6 +428,12 @@ def _build_subcommand_parser() -> _CliArgumentParser:
         help="Gameforge lobby gf-token-production cookie value",
     )
     p_acc_add.add_argument("--email", default=None, help="Optional fallback email label")
+    p_acc_add.add_argument(
+        "--proxy",
+        default=None,
+        help="Proxy of this email, for the lobby and the accounts without their own "
+        "(protocol://username:password@address:port, or '' for none)",
+    )
     p_acc_add.add_argument("--world", default=None, help="Attach matching world (e.g. s301-en)")
     p_acc_add.add_argument("--server", default=None, help="Optional server language filter (e.g. en)")
     p_acc_add.add_argument("--player", default=None, help="Attach matching in-game player name")
@@ -877,7 +883,17 @@ def _handle_accounts(args: argparse.Namespace, data_dir: Optional[str], use_json
             return 0
 
         if sub == "add":
-            tok_res = client.login_with_token(gf_token=args.token, email=args.email)
+            proxy = None
+            if args.proxy is not None:
+                from ikabot.function.proxyConf import invalid_proxy_url, proxy_conf
+
+                error = invalid_proxy_url(args.proxy)
+                if error:
+                    raise ValueError(f"--proxy: {error}")
+                proxy = proxy_conf(args.proxy) or {}
+            tok_res = client.login_with_token(
+                gf_token=args.token, email=args.email, **({} if proxy is None else {"proxy": proxy})
+            )
             resolved_email = tok_res.get("email", "")
             accounts = list(tok_res.get("accounts") or [])
 
