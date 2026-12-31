@@ -15,6 +15,7 @@ Ikabot provides educational examples for account maintenance, city management, r
 | Update Ikabot | Shows how to update Ikabot. |
 | Exit TUI (`q`) | Closes the main menu while configured background tasks continue running. |
 | Multi-Account Run (`m`) | Starts a background task in the accounts you choose. The web server, the alerts, Auto-Pirate and the shrine are set up once for all of them, and skip the accounts that already run them; each web server gets its own port. The other functions open in each account, one after another. |
+| Stop Tasks (`x`) | Lists the running tasks shown in the main menu and stops the highlighted one, or all the ones you mark with the space bar. The list stays open until you leave it with `q`, `Esc` or `Ctrl+C`. |
 | Close Ikabot completely | Stops all running tasks and accounts and closes every open Ikabot menu, after asking for confirmation. |
 
 ## City & Resources

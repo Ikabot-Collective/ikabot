@@ -52,6 +52,7 @@ from ikabot.helpers.tui.components import (
     tui_form,
     tui_input,
     tui_message,
+    tui_multi_select,
     tui_screen_session,
     tui_select,
 )
@@ -2483,7 +2484,7 @@ class IkabotTUI:
                 (
                     "class:footer",
                     f"{jump} [q] Exit TUI | [Arrows + Enter or #] Run | [e] {expand} Tasks | "
-                    "[m] Multi-Account Run | [v] Current/All Tasks | [x] Stop Task | [a] Accounts | [s] Switch | "
+                    "[m] Multi-Account Run | [v] Current/All Tasks | [x] Stop Tasks | [a] Accounts | [s] Switch | "
                     "[R] Re-auth | [r] Refresh ",
                 )
             ]
@@ -2688,35 +2689,52 @@ class IkabotTUI:
             self.select_account(picked)
 
     async def _quick_stop_task_flow(self) -> None:
-        tasks = self.state.visible_tasks(include_finished=False)
-        if not tasks:
-            self.state.notice = "No running tasks to stop."
-            return
-        choices: List[Tuple[Any, str]] = []
-        for t in tasks:
-            ak = t.get("account_key") or ["", "", "", ""]
-            acct_tag = f" [{ak[1]}@s{ak[2]}-{ak[3]}]" if len(ak) == 4 else ""
-            choices.append(
-                (int(t["task_id"]), f"#{t['task_id']} {t['action']}{acct_tag} — {t.get('status', '')}")
-            )
-        try:
-            picked = await prompt_choice_async(
-                "Select a running task to stop:", choices, allow_cancel=True
-            )
-        except KeyboardInterrupt:
-            return
-        if picked is None:
-            return
-        try:
-            res = await self.client.stop_task(task_id=int(picked))
-            stopped = res.get("stopped") or []
-            if stopped:
-                self.state.notice = f"Stopped task #{picked}."
-            else:
-                self.state.notice = f"Task #{picked} was already finished."
+        """Stop the marked tasks, or the highlighted one. The screen stays open until the user leaves it."""
+        title = "Stop Tasks"
+        outcome = None
+        while not self.state.executor_stopping:
             await self.refresh()
-        except RPCError as exc:
-            self.state.notice = f"Failed to stop task #{picked}: {exc}"
+            tasks = self.state.visible_tasks(include_finished=False)
+            if not tasks:
+                if outcome is None:
+                    self.state.notice = "No running tasks to stop."
+                else:
+                    await tui_message(title, f"{outcome}\n\nThere are no tasks left in this list.")
+                return
+            choices: List[Tuple[int, str]] = []
+            for t in tasks:
+                ak = t.get("account_key") or ["", "", "", ""]
+                acct_tag = f" [{ak[1]}@s{ak[2]}-{ak[3]}]" if len(ak) == 4 else ""
+                choices.append(
+                    (int(t["task_id"]), f"#{t['task_id']} {t['action']}{acct_tag} — {t.get('status', '')}")
+                )
+            picked = await tui_multi_select(
+                title,
+                choices,
+                subtitle="Press [Enter] to stop the highlighted task, or mark several with [Space] first",
+                info=outcome,
+                require_one=True,
+                confirm_label="Stop",
+            )
+            if picked is None or self.state.executor_stopping:
+                return
+            render_tui_loading(title, f"Stopping {len(picked)} task(s)...")
+            results = await asyncio.gather(
+                *(self.client.stop_task(task_id=tid) for tid in picked), return_exceptions=True
+            )
+            stopped, lines = [], []
+            for tid, res in zip(picked, results):
+                if isinstance(res, RPCError):
+                    lines.append(f"Failed to stop task #{tid}: {res}")
+                elif isinstance(res, BaseException):
+                    raise res
+                elif res.get("stopped"):
+                    stopped.append(f"#{tid}")
+                else:
+                    lines.append(f"Task #{tid} was already finished.")
+            if stopped:
+                lines.insert(0, f"Stopped {len(stopped)} task(s): {', '.join(stopped)}")
+            outcome = "\n".join(lines)
 
     async def _multi_account_flow(self) -> None:
         """Pick some accounts and a function, and start its task in all of them."""
