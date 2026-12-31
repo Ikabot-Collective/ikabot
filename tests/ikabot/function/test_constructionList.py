@@ -204,17 +204,37 @@ class TestFreeBuildingSpeedup(unittest.IsolatedAsyncioTestCase):
 
 
 class TestConstructionSpeedupOptIn(unittest.IsolatedAsyncioTestCase):
-    async def test_wait_and_total_follow_real_duration_and_speedup_opt_in(self):
-        for enabled, remaining, speedup_result, expected_calls, expected_wait, total in (
-            (False, 600, True, 0, 610, 1200),
-            (False, 300, True, 0, 310, 900),
-            (False, 200, True, 0, 210, 800),
-            (True, 600, True, 0, 300, 1200),
-            (True, 301, True, 0, 5, 901),
-            (True, 300, True, 1, 5, 900),
-            (True, 200, True, 1, 5, 800),
-            (True, 200, False, 1, 5, 800),
-            (True, 0, True, 0, 5, 600),
+    def test_expected_time_takes_the_free_speedup_off_each_level(self):
+        for enabled, random_wait, seconds, expected in (
+            (False, 30, 3600, 3600),
+            (True, 30, 3600, 3320),
+            (True, 30, 300, 20),
+            # it ends by itself before the speedup
+            (True, 30, 10, 10),
+            (True, 2000, 3600, 3600),
+            # nothing left, or a time the game did not show
+            (True, 30, -50, 0),
+            (True, 30, None, 0),
+        ):
+            with (
+                self.subTest(enabled=enabled, random_wait=random_wait, seconds=seconds),
+                patch.object(construction, "CONSTRUCTION_FREE_SPEEDUP", enabled),
+                patch.object(construction, "SPEEDUP_RANDOMWAIT", random_wait),
+            ):
+                self.assertEqual(construction.expected_time(seconds), expected)
+
+    async def test_wait_and_total_follow_the_speedup_opt_in(self):
+        # the first status, and the last one: the full time if the game does not offer the speedup
+        for enabled, remaining, speedup_result, expected_calls, expected_wait, first, last in (
+            (False, 600, True, 0, 610, (600, 1200), (600, 1200)),
+            (False, 300, True, 0, 310, (300, 900), (300, 900)),
+            (False, 200, True, 0, 210, (200, 800), (200, 800)),
+            (True, 600, True, 0, 300, (320, 640), (320, 640)),
+            (True, 301, True, 0, 5, (21, 341), (21, 341)),
+            (True, 300, True, 1, 5, (20, 340), (5, 325)),
+            (True, 200, True, 1, 5, (20, 340), (5, 325)),
+            (True, 200, False, 1, 5, (20, 340), (200, 520)),
+            (True, 0, True, 0, 5, (0, 320), (0, 320)),
         ):
             with self.subTest(enabled=enabled, remaining=remaining, speedup_result=speedup_result):
                 session = Mock()
@@ -224,6 +244,8 @@ class TestConstructionSpeedupOptIn(unittest.IsolatedAsyncioTestCase):
                 finished = {"cityName": "Athens", "position": []}
                 with (
                     patch.object(construction, "CONSTRUCTION_FREE_SPEEDUP", enabled),
+                    patch.object(construction, "SPEEDUP_RANDOMWAIT", 30),
+                    patch.object(construction, "_formatEndTime", side_effect=lambda end: str(int(end) - 1000)),
                     patch.object(construction.time, "time", return_value=1000),
                     patch.object(construction, "getCity", side_effect=[active, finished, finished]),
                     patch.object(construction, "tryFreeBuildingSpeedup", new_callable=AsyncMock, return_value=speedup_result) as speedup,
@@ -235,12 +257,9 @@ class TestConstructionSpeedupOptIn(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(result, finished)
                 self.assertEqual(speedup.call_count, expected_calls)
                 wait.assert_called_once_with(expected_wait)
-                self.assertTrue(session.setStatus.call_args_list[0].args[0].endswith(
-                    ", ends {}, all done {}".format(
-                        construction._formatEndTime(1000 + remaining),
-                        construction._formatEndTime(1000 + total),
-                    )
-                ))
+                statuses = [call.args[0] + "," for call in session.setStatus.call_args_list]
+                self.assertIn(", ends {}, all done {},".format(*first), statuses[0])
+                self.assertIn(", ends {}, all done {},".format(*last), statuses[-1])
                 if not enabled:
                     self.assertFalse(any(
                         "speedup" in call.args[0]

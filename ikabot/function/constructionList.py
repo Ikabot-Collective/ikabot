@@ -60,6 +60,11 @@ _DEFAULT_TIME_UNITS = {
     "S": 1, "s": 1,
 }
 
+# the game finishes a level for free when it has this time or less left
+_FREE_SPEEDUP_SECONDS = 5 * 60
+# what the task waits after asking for the free speedup, before it goes on
+_AFTER_SPEEDUP_SECONDS = 5
+
 # by server: the sessions of one process may play in different languages
 _time_units = {}
 
@@ -112,6 +117,33 @@ def _parseConstructionTime(row, units=_DEFAULT_TIME_UNITS):
 def _formatEndTime(timestamp):
     # an absolute date stays correct while the task sleeps until the construction ends
     return time.strftime("%b %d %H:%M", time.localtime(timestamp))
+
+
+def expected_time(seconds):
+    """How long a level takes with the free speedup, if it is on: the task asks for it when 5 minutes
+    are left, after a random wait. That wait is not known yet, so its average is used.
+    Parameters
+    ----------
+    seconds : int or None
+        what the level takes, or has left, in the game
+
+    Returns
+    -------
+    seconds : int
+    """
+    seconds = max(0, seconds or 0)
+    if not CONSTRUCTION_FREE_SPEEDUP:
+        return seconds
+    until_free = max(0, seconds - _FREE_SPEEDUP_SECONDS)
+    average_wait = (1 + SPEEDUP_RANDOMWAIT) // 2 + _AFTER_SPEEDUP_SECONDS
+    return until_free + min(seconds - until_free, average_wait)
+
+
+def _time_text(times):
+    """The time some levels take one after the other, for the menu"""
+    total = sum(expected_time(seconds) for seconds in times)
+    text = daysHoursMinutes(total) or "less than 1M"
+    return text + (" with the free speedups" if CONSTRUCTION_FREE_SPEEDUP and total else "")
 
 
 def _findHtml(value, element_id):
@@ -219,6 +251,7 @@ async def waitForConstruction(session, city_id, final_lvl, construction_queue=No
     -------
     city : dict
     """
+    not_offered = None  # the end of the level the game did not offer the free speedup for
     while True:
 
         html = await session.get(city_url + city_id)
@@ -236,27 +269,33 @@ async def waitForConstruction(session, city_id, final_lvl, construction_queue=No
         current_time = int(time.time())
         final_time = int(construction_time)
         seconds_to_wait = final_time - current_time
-        current_end = max(final_time, current_time)
-        total_end = current_end + sum(construction_queue or [])
-        status = "{}: {} -> level {}, ends {}, all done {}".format(
-            city["cityName"],
-            construction_building["name"],
-            construction_building["level"] + 1,
-            _formatEndTime(current_end),
-            _formatEndTime(total_end),
-        )
-        session.setStatus(status)
 
-        if CONSTRUCTION_FREE_SPEEDUP and 0 < seconds_to_wait <= 300:
+        def status_text(level_end):
+            return "{}: {} -> level {}, ends {}, all done {}".format(
+                city["cityName"],
+                construction_building["name"],
+                construction_building["level"] + 1,
+                _formatEndTime(level_end),
+                _formatEndTime(level_end + sum(expected_time(seconds) for seconds in construction_queue or [])),
+            )
+
+        full_end = max(final_time, current_time)
+        if not_offered == final_time:
+            session.setStatus(status_text(full_end))
+        else:
+            session.setStatus(status_text(current_time + expected_time(seconds_to_wait)))
+
+        if CONSTRUCTION_FREE_SPEEDUP and 0 < seconds_to_wait <= _FREE_SPEEDUP_SECONDS:
             if await tryFreeBuildingSpeedup(session, city_id, construction_building):
-                session.setStatus(status + ", free speedup sent")
+                session.setStatus(status_text(int(time.time()) + _AFTER_SPEEDUP_SECONDS) + ", free speedup sent")
                 msg = "{}: Finished {} for 0 Ambrosia".format(
                     city["cityName"], construction_building["name"]
                 )
                 await sendToBotDebug(session, msg, debugON_constructionList)
             else:
-                session.setStatus(status + ", waiting for zero-cost speedup")
-            await wait(5)
+                not_offered = final_time
+                session.setStatus(status_text(full_end) + ", waiting for zero-cost speedup")
+            await wait(_AFTER_SPEEDUP_SECONDS)
             continue
 
         msg = "{}: I wait {:d} seconds so that {} gets to the level {:d}".format(
@@ -267,7 +306,7 @@ async def waitForConstruction(session, city_id, final_lvl, construction_queue=No
         )
         await sendToBotDebug(session, msg, debugON_constructionList)
         if CONSTRUCTION_FREE_SPEEDUP:
-            await wait(max(5, seconds_to_wait - 300))
+            await wait(max(5, seconds_to_wait - _FREE_SPEEDUP_SECONDS))
         else:
             await wait(max(5, seconds_to_wait + 10))
 
@@ -1186,7 +1225,7 @@ async def plan_steps(session, city, targets, order="priority", time_reduction=0.
         for lv in wanted:
             level_time = levels[lv]["time"]
             if level_time is not None:
-                # Keep full durations: optional speedups may be unavailable or rejected.
+                # the full duration: expected_time takes the free speedup off where it is shown
                 level_time = int(round(level_time * (1 - time_reduction)))
             steps.append({"target": index, "level": lv, "time": level_time, "table_costs": levels[lv]["costs"]})
 
@@ -1414,7 +1453,8 @@ async def do_it(session, city_id=None, buildings=None, transport=None, expand=Tr
         plan = await plan_steps(session, city, targets, order, time_reduction or 0.0)
 
     construction_queue = [step["time"] or 0 for step in plan["steps"]]
-    total_time = sum(construction_queue) + max(0, int(city.get("endUpgradeTime", 0)) - int(time.time()))
+    active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
+    total_time = sum(expected_time(seconds) for seconds in [active_time] + construction_queue)
     session.setStatus(
         "{}: queued {} upgrades | all done {}".format(
             city["name"], len(construction_queue), _formatEndTime(time.time() + total_time)
@@ -1566,7 +1606,7 @@ def _format_compact_upgrade_lines(resourcesNeeded, times, missing=None, chronos_
     if cost_parts:
         summary_parts.append(("Costs (ESTIMATED): " if estimated else "Costs: ") + ", ".join(cost_parts))
     if times:
-        summary_parts.append("Time: " + daysHoursMinutes(sum(times)))
+        summary_parts.append("Time: " + _time_text(times))
     if summary_parts:
         lines.append(" | ".join(summary_parts))
     if chronos_note:
@@ -2322,9 +2362,8 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
             continue
 
         plan = await plan_steps(session, city, confirmed_buildings, order, time_reduction, cache)
-        total_time = sum(step["time"] or 0 for step in plan["steps"])
         active_time = int(city.get("endUpgradeTime", 0)) - int(time.time())
-        total_time += max(0, active_time)
+        total_time = _time_text([active_time] + [step["time"] for step in plan["steps"]])
         estimated = any(summary.get("estimated") for summary in plan["targets"])
 
         queued_lines = [
@@ -2335,7 +2374,7 @@ async def constructionList(session, event, stdin_fd, predetermined_input):
             f"City: {_city_label(city)}\n"
             f"Order: {order}\n"
             f"Expand buildings: {'Yes' if expand_overall else 'No (transport only)'}\n"
-            f"Total construction time: {daysHoursMinutes(total_time)}{' (estimated)' if estimated else ''}\n"
+            f"Total construction time: {total_time}{' (estimated)' if estimated else ''}\n"
             + "\n".join(queued_lines)
         )
 
