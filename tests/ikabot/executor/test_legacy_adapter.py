@@ -603,7 +603,7 @@ def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monk
                 await asyncio.to_thread(started_ev.wait, 2.0)
 
                 # New killTasks flow:
-                # 1) ("save_all", None) -> save all task configs
+                # 1) ("save_all", None) -> save the task configs, with all of them marked
                 # 2) ("task", 0) -> open task 0 config/detail view:
                 #      action 1: "save" (saves single task config and stays in detail view)
                 #      action 2: "kill" (stops task 0 immediately via RPC with no confirm)
@@ -625,6 +625,12 @@ def test_killTasks_uses_stop_task_rpc_and_preserves_config_export(tmp_path, monk
                             "tui_select",
                             new_callable=AsyncMock,
                             side_effect=lambda *a, **kw: next(select_answers),
+                        ),
+                        patch.object(
+                            killTasks,
+                            "tui_multi_select",
+                            new_callable=AsyncMock,
+                            side_effect=lambda _title, options, **kw: [o[0] for o in options],
                         ),
                         patch.object(killTasks, "tui_view", side_effect=_fake_view),
                         patch.object(killTasks, "tui_message", new_callable=AsyncMock),

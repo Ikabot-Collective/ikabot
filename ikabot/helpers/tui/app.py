@@ -2954,7 +2954,7 @@ class IkabotTUI:
         running = {
             normalize_account_key(rec["account_key"])
             for rec in self.state.tasks.values()
-            if rec.get("state") == "running" and rec.get("action") == f"lcm_{name}" and rec.get("account_key")
+            if rec.get("state") == "running" and rec.get("action") in (name, f"lcm_{name}") and rec.get("account_key")
         }
         lines = [f"Started in {labels[first]}. Accounts left: {len(others)}"]
         repeated = [labels[ak] for ak in others if ak in running]

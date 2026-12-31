@@ -10,7 +10,7 @@ from ikabot.executor.protocol import session_account_key
 from ikabot.helpers.decorators import configurator
 from ikabot.helpers.ipc import build_task_command, save_batch_file, save_task_config
 from ikabot.helpers.process import run, updateProcessList
-from ikabot.helpers.tui import tui_message, tui_select, tui_view
+from ikabot.helpers.tui import tui_message, tui_multi_select, tui_select, tui_view
 
 
 def _get_executor_client(session):
@@ -36,6 +36,70 @@ async def _list_running_tasks(session):
         )
 
     return updateProcessList(session)
+
+
+async def _running_tasks_by_account(session, own_tasks):
+    """{account: tasks} of every account in the Executor, first the one of the session"""
+    own_account = tuple(session_account_key(session))
+    accounts = {own_account: own_tasks}
+    client = _get_executor_client(session)
+    if client is None or not hasattr(client, "list_tasks"):
+        return accounts
+    res = client.list_tasks(include_finished=False)
+    if inspect.isawaitable(res):
+        res = await res
+    for process in res.get("tasks", []):
+        account = tuple(process.get("account_key") or ())
+        if account and account != own_account:
+            accounts.setdefault(account, []).append(process)
+    return accounts
+
+
+async def _choose_tasks_to_save(session, own_tasks):
+    """(tasks, True if every account was chosen), or None if cancelled"""
+    title = "Save Task Configs"
+    accounts = await _running_tasks_by_account(session, own_tasks)
+    chosen = list(accounts)
+    if len(accounts) > 1:
+        chosen = await tui_multi_select(
+            title,
+            [
+                (account, "{} @ s{}-{} ({} task(s))".format(*account[1:], len(tasks)), i == 0)
+                for i, (account, tasks) in enumerate(accounts.items())
+            ],
+            subtitle="Choose the accounts with [Space], then press [Enter]",
+            require_one=True,
+        )
+        if not chosen:
+            return None
+
+    can_save = []
+    without_config = []
+    for account in chosen:
+        for process in accounts[account]:
+            label = _format_task_label(process)
+            if len(chosen) > 1:
+                label = "{}@s{}-{} | {}".format(*account[1:], label)
+            if process.get("config") is None:
+                without_config.append(label)
+            else:
+                can_save.append((process, label, True))
+    if not can_save:
+        await tui_message(title, "None of these tasks has a config to save.", level="warning")
+        return None
+    info = "A task that runs only once, like sending resources, starts again from the beginning."
+    if without_config:
+        info += "\n{} task(s) can not be saved, they have no config.".format(len(without_config))
+    picked = await tui_multi_select(
+        title,
+        can_save,
+        subtitle="Unmark with [Space] the tasks that you do not want to save, then press [Enter]",
+        info=info,
+        confirm_label="Save",
+    )
+    if not picked:
+        return None
+    return picked, len(accounts) > 1 and len(chosen) == len(accounts)
 
 
 async def _stop_running_task(session, process):
@@ -67,23 +131,21 @@ def _save_one_config(session, process):
     )
 
 
-def _save_all_configs(session, processes):
-    path, saved, skipped = save_batch_file(session, processes, "all")
-    lines = []
-    if skipped:
-        lines.append("Skipped (no config available): {}".format(", ".join(skipped)))
-    if path is None:
-        lines.append("Nothing to save.")
-        return "\n".join(lines), False
-    lines.append("Saved {} task config(s) to:\n{}".format(saved, path))
-    lines.append("")
-    lines.append("Relaunch them all with:")
+def _save_all_configs(session, processes, every_account):
+    path, saved, _skipped = save_batch_file(
+        session, processes, "all", every_account=every_account
+    )
+    accounts = {tuple(process.get("account_key") or ()) for process in processes}
+    lines = ["Saved {} task config(s) to:\n{}".format(saved, path), ""]
+    lines.append("Relaunch them all, each one in its account, with:")
     lines.append('ikabot --batch="@{}"'.format(path))
     lines.append("")
-    lines.append(
-        "Add --player=<name> (or --world / --email) to launch them on another account."
-    )
-    return "\n".join(lines), True
+    lines.append("Run it when these tasks are stopped, or some of them will be running twice.")
+    if len(accounts) == 1:
+        lines.append(
+            "Add --player=<name> (or --world / --email) to launch them on another account."
+        )
+    return "\n".join(lines)
 
 
 def _format_task_label(process):
@@ -126,12 +188,12 @@ async def killTasks(session, event, stdin_fd, predetermined_input):
                 (("task", idx), _format_task_label(process))
                 for idx, process in enumerate(process_list)
             ]
-            choices.append((("save_all", None), "(a) Save all task configs to a file"))
+            choices.append((("save_all", None), "(a) Save task configs to a file, of one or more accounts"))
 
             picked = await tui_select(
                 "Manage Running Tasks",
                 choices,
-                subtitle="Select a running task to view its config or kill it, or press (a) to save all configs.",
+                subtitle="Select a running task to view its config or kill it, or press (a) to save the configs of one or more accounts.",
                 allow_cancel=True,
                 cancel_label="Exit",
                 shortcuts=[None] * len(process_list) + ["a"],
@@ -142,12 +204,13 @@ async def killTasks(session, event, stdin_fd, predetermined_input):
 
             kind, idx = picked
             if kind == "save_all":
-                msg, ok = _save_all_configs(session, process_list)
-                await tui_message(
-                    "Save All Task Configs",
-                    msg,
-                    level="success" if ok else "warning",
-                )
+                to_save = await _choose_tasks_to_save(session, process_list)
+                if to_save is not None:
+                    await tui_message(
+                        "Task Configs Saved",
+                        _save_all_configs(session, *to_save),
+                        level="success",
+                    )
             else:
                 target = process_list[idx]
                 tid = target.get("task_id", target.get("pid"))

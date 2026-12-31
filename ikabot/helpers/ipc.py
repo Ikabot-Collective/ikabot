@@ -58,22 +58,36 @@ def get_tasks_dir():
 # Task config export helpers (used by killTasks.py)
 # ---------------------------------------------------------------------------
 
+def _task_account(session, process):
+    """(email, player, world, lang) of the account that runs ``process``, by default the one
+    of the session."""
+    return tuple(
+        process.get("account_key")
+        or (getattr(session, "mail", ""), session.username, session.mundo, session.servidor)
+    )
+
+
 def build_batch_entry(session, process):
-    """Build a --batch entry that relaunches a running task on this session's account."""
+    """Build a --batch entry that relaunches a running task on the account that runs it."""
+    mail, username, mundo, servidor = _task_account(session, process)
     entry = {
         "task": process["action"],
-        "world": f"s{session.mundo}-{session.servidor}",
-        "player": session.username,
+        "world": f"s{mundo}-{servidor}",
+        "player": username,
         "config": process["config"],
     }
-    if getattr(session, "mail", ""):
-        entry = {"email": session.mail, **entry}
+    if mail:
+        entry = {"email": mail, **entry}
     return entry
 
 
-def _write_tasks_file(session, name, data):
-    """Write ``data`` to ~/.ikabot/tasks/<player>_s<world>-<lang>_<name>.json and return the path."""
-    stem = f"{session.username}_s{session.mundo}-{session.servidor}_{name}"
+def _account_file_name(account, name):
+    _, username, mundo, servidor = account
+    return f"{username}_s{mundo}-{servidor}_{name}"
+
+
+def _write_tasks_file(stem, data):
+    """Write ``data`` to ~/.ikabot/tasks/<stem>.json and return the path."""
     stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem)
     path = os.path.join(get_tasks_dir(), stem + ".json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -88,7 +102,8 @@ def save_task_config(session, process):
     """
     if process.get("config") is None:
         return None
-    return _write_tasks_file(session, process["action"], process["config"])
+    stem = _account_file_name(_task_account(session, process), process["action"])
+    return _write_tasks_file(stem, process["config"])
 
 
 def build_task_command(session, process, config_path):
@@ -106,16 +121,28 @@ def build_task_command(session, process, config_path):
     return "ikabot " + " ".join(args)
 
 
-def save_batch_file(session, processes, name):
-    """Write the configs of ``processes`` to ~/.ikabot/tasks/<player>_s<world>-<lang>_<name>.json
-    as a --batch file. Rows without a config are skipped.
+def save_batch_file(session, processes, name, every_account=False):
+    """Write the configs of ``processes`` to a --batch file in ~/.ikabot/tasks:
+    <player>_s<world>-<lang>_<name>.json if they are of one account, <players>_accounts.json if
+    they are of several, or all_accounts.json with ``every_account``.
+    Rows without a config are skipped.
     Returns (path, saved_count, skipped_actions).
     """
     entries = [build_batch_entry(session, p) for p in processes if p.get("config") is not None]
     skipped = [p["action"] for p in processes if p.get("config") is None]
     if not entries:
         return None, 0, skipped
-    return _write_tasks_file(session, name, entries), len(entries), skipped
+    accounts = list(
+        dict.fromkeys(_task_account(session, p) for p in processes if p.get("config") is not None)
+    )
+    if every_account:
+        stem = "all_accounts"
+    elif len(accounts) > 1:
+        # short: the command to relaunch them is copied from the terminal
+        stem = "_".join(username for _, username, _, _ in accounts)[:60] + "_accounts"
+    else:
+        stem = _account_file_name(accounts[0], name)
+    return _write_tasks_file(stem, entries), len(entries), skipped
 
 
 # ---------------------------------------------------------------------------

@@ -148,10 +148,12 @@ In the menu (**Options > Manage running tasks**):
 
 | Option | What it does |
 |---|---|
-| `(c)` -> pick a task | Shows the task's config. `(s)` saves it as a `--config` file and prints the command to relaunch it. |
-| `(a)` | Saves all running task configs for the active account as one `--batch` file. |
+| Pick a task | Shows the task's config. **Save config** saves it as a `--config` file and shows the command to relaunch it. |
+| `(a)` | Saves the configs of several tasks as one `--batch` file. If other accounts have tasks too, choose the accounts first, then unmark the tasks that you do not want to save. |
 
-Files are saved under `~/.ikabot/tasks/` (Linux/macOS) or `C:\Users\<user>\.ikabot\tasks\` (Windows).
+The `--batch` file starts each task again in the account that was running it, for example after restarting the computer. Run it when those tasks are stopped, or some of them will be running twice. A task that runs only once, like sending resources, starts again from the beginning. The custom modules without `@configurator` and `@task` have no config, so they can not be saved.
+
+Files are saved under `~/.ikabot/tasks/` (Linux/macOS) or `C:\Users\<user>\.ikabot\tasks\` (Windows). If all the accounts are chosen the file is `all_accounts.json`, and saving again replaces it.
 
 ---
 

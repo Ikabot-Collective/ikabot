@@ -164,8 +164,8 @@ class TestIPCCompat(unittest.TestCase):
         with patch("sys.stdout", io.StringIO()):
             # New flow:
             # Menu items: 1-3 tasks (open config/actions), 4 = (a) save all, 0 = exit
-            # Pick 2 (webServer) -> action 2 (Save config) -> action 1 (Back) -> 4 (save all) -> 0 (exit)
-            asyncio.run(killTasks(session, threading.Event(), None, [2, 2, 1, 4, 0]))
+            # Pick 2 (webServer) -> action 2 (Save config) -> action 1 (Back) -> 4 (save all) -> "" (all the tasks) -> 0 (exit)
+            asyncio.run(killTasks(session, threading.Event(), None, [2, 2, 1, 4, "", 0]))
 
         # a single task is saved as a plain --config file
         self.assertEqual(
@@ -201,7 +201,7 @@ class TestIPCCompat(unittest.TestCase):
         out = buf.getvalue()
         self.assertNotIn("Stop:", out)
         self.assertNotIn("(c) View", out)
-        self.assertIn("(a) Save all", out)
+        self.assertIn("(a) Save task configs", out)
         self.assertIn("(1) Back", out)
         self.assertIn("(2) Kill task", out)
         self.assertNotIn("Save config", out)
@@ -227,6 +227,27 @@ class TestIPCCompat(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(skipped, ["noCfg"])
         self.assertTrue(os.path.isfile(batch_path))
+
+    def test_batch_of_several_accounts_relaunches_each_task_in_its_own(self):
+        """The accounts have the same task: only the account of the entry tells them apart."""
+        session = self._player_session()
+        accounts = [["a@b.com", "PlayerOne", "74", "es"], ["c@d.com", "PlayerTwo", "301", "en"]]
+        processes = [
+            {"action": "alertAttacks", "account_key": ak, "config": {"minutes": minutes}}
+            for ak, minutes in zip(accounts, (20, 30))
+        ]
+        path, count, _ = save_batch_file(session, processes, "all")
+        self.assertEqual(count, 2)
+        requests = parse_batch_arg("@" + path)
+        self.assertEqual(
+            [(r["email"], r["player"], r["world"], r["config"]) for r in requests],
+            [
+                ("a@b.com", "PlayerOne", "s74-es", {"minutes": 20}),
+                ("c@d.com", "PlayerTwo", "s301-en", {"minutes": 30}),
+            ],
+        )
+        # it does not overwrite the file of only one of them
+        self.assertNotEqual(path, save_batch_file(session, processes[:1], "all")[0])
 
     def test_parse_batch_arg(self):
         batch = (
