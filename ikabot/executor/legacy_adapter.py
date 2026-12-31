@@ -771,18 +771,20 @@ async def run_modern_custom_module_async(
             raise ValueError(f"Custom module '{mod_name}' has no registered @task.")
         clean_cfg = {}
 
-    resp = client.start_task(
-        task=task_name,
-        config=clean_cfg,
-        account_key=ak,
-        custom_path=abs_path,
-        action_label=action_label,
-    )
+    # what the menu needs to start it again in another account
+    request = {
+        "task": task_name,
+        "config": clean_cfg,
+        "custom_path": abs_path,
+        "action_label": action_label,
+    }
+    resp = client.start_task(account_key=ak, **request)
     if inspect.isawaitable(resp):
         resp = await resp
     return {
         "mode": "modern_task",
         "blocking": bool(getattr(fn, "_blocking", False)),
+        "request": request,
         **resp,
     }
 

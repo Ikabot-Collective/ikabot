@@ -14,7 +14,9 @@ import inspect
 import json
 import os
 import re
+import shutil
 import signal
+import textwrap
 import threading
 import time
 from types import SimpleNamespace
@@ -28,6 +30,7 @@ from ikabot.client import (
     SyncProxySession,
 )
 from ikabot.executor.context import AccountKey
+from ikabot.executor.legacy_adapter import run_custom_module_async
 from ikabot.executor.protocol import (
     RPCError,
     account_key_to_list,
@@ -246,6 +249,7 @@ SAME_CONFIG_TASKS: Dict[str, Optional[Tuple[str, ...]]] = {
     "autoPirate": ("piracyCities",),
     "activateShrine": (),
 }
+CUSTOM_MODULE = "custom_module"  # in the list of Multi-Account Run
 
 
 def background_functions() -> List[Tuple[str, str, Callable[..., Any]]]:
@@ -2761,9 +2765,10 @@ class IkabotTUI:
             (n, functions[n][0] + ("  [set up once for all]" if n in SAME_CONFIG_TASKS else ""))
             for n in names
         ]
+        choices.append((CUSTOM_MODULE, "Custom module ..."))
 
         accounts: List[AccountKey] = []
-        name = None
+        name = module = None
         while name is None:
             picked = await prompt_multi_choice_async(
                 title,
@@ -2779,12 +2784,20 @@ class IkabotTUI:
                 subtitle=f"Choose what to run in the {len(accounts)} account(s). "
                 "The ones without a mark are set up in each account, one after another.",
             )
+            if name == CUSTOM_MODULE:
+                module = await self._choose_custom_module(accounts[0])
+                if module is None:
+                    name = None
 
-        label, fn = functions[name]
-        if name in SAME_CONFIG_TASKS:
-            results = await self._start_with_same_config(name, fn, accounts)
+        if module is not None:
+            label = os.path.splitext(os.path.basename(module))[0]
+            results = await self._start_custom_module(module, label, accounts, labels)
         else:
-            results = await self._start_one_by_one(fn, accounts, labels)
+            label, fn = functions[name]
+            if name in SAME_CONFIG_TASKS:
+                results = await self._start_with_same_config(name, fn, accounts)
+            else:
+                results = await self._start_one_by_one(fn, accounts, labels)
         if not results or self.state.executor_stopping:
             return
         started = sum(1 for ok, _ in results.values() if ok)
@@ -2844,14 +2857,122 @@ class IkabotTUI:
             if task is not None:
                 ids = [t["task_id"] for t in task.get("tasks", [task])]
                 results[ak] = (True, ", ".join(f"task #{tid}" for tid in ids))
-            elif i + 1 < len(accounts) and not await tui_confirm(
-                "Multi-Account Run",
-                f"Nothing was started in {labels[ak]}.\nContinue with {labels[accounts[i + 1]]}?",
-                yes_label="Continue",
-                no_label="Stop here",
+            elif i + 1 < len(accounts) and not await self._continue_with_next(
+                labels[ak], labels[accounts[i + 1]]
             ):
                 break
         return results
+
+    async def _continue_with_next(self, label: str, next_label: str) -> bool:
+        return bool(
+            await tui_confirm(
+                "Multi-Account Run",
+                f"Nothing was started in {label}.\nContinue with {next_label}?",
+                yes_label="Continue",
+                no_label="Stop here",
+            )
+        )
+
+    async def _choose_custom_module(self, account_key: AccountKey) -> Optional[str]:
+        """Path of one of the modules saved in "Load custom module"."""
+        data = await self.make_async_proxy_session(account_key).getSessionData()
+        saved = (data.get("shared") or {}).get("customModules") or []
+        modules = [path for path in saved if os.path.exists(path)]
+        if not modules:
+            await tui_message(
+                "Multi-Account Run",
+                "There are no custom modules. Add them first in Options > Load custom module.",
+                level="warning",
+            )
+            return None
+        return await prompt_choice_async(
+            "Multi-Account Run",
+            [(path, f"{os.path.basename(path)} ({path})") for path in modules],
+            subtitle="Choose the custom module",
+        )
+
+    async def _start_custom_module(
+        self,
+        path: str,
+        name: str,
+        accounts: List[AccountKey],
+        labels: Dict[AccountKey, str],
+    ) -> Dict[AccountKey, Tuple[bool, str]]:
+        """Open the module in the first account and offer to start it with the same options in
+        the others. The modules without a ``@task`` can only be opened in each account."""
+        started: Dict[str, Any] = {}
+
+        async def run_module(session, _event, _stdin_fd, _predetermined_input):
+            started.update(await run_custom_module_async(session, path, name=name))
+
+        run_module.__name__ = name
+        run_module._tui_native = True  # it hides the menu itself when the module needs it
+
+        results = {ak: (False, "not started") for ak in accounts}
+        request = None
+        asked = False
+        for i, ak in enumerate(accounts):
+            rest = accounts[i + 1 :]
+            if request is not None:
+                render_tui_loading(name, f"Starting {name} ({i + 1} of {len(accounts)})...")
+                try:
+                    task = await self.client.start_task(account_key=ak, **request)
+                    results[ak] = (True, f"task #{task['task_id']}")
+                except (RPCError, ValueError) as exc:
+                    results[ak] = (False, f"not started: {exc}")
+                continue
+
+            started.clear()
+            await self.run_configurator(run_module, ak)
+            if self.state.executor_stopping:
+                break
+            if started.get("task_id") is None:
+                if rest and not await self._continue_with_next(labels[ak], labels[rest[0]]):
+                    break
+                continue
+            results[ak] = (True, f"task #{started['task_id']}")
+            if rest and not asked and started.get("request"):
+                asked = True
+                same = await self._ask_same_options(name, started["request"]["config"], ak, rest, labels)
+                if same is None:
+                    break
+                if same:
+                    request = started["request"]
+        await self.refresh()
+        return results
+
+    async def _ask_same_options(
+        self,
+        name: str,
+        options: Dict[str, Any],
+        first: AccountKey,
+        others: List[AccountKey],
+        labels: Dict[AccountKey, str],
+    ) -> Optional[bool]:
+        """Use the options of the first account in the others? None: do not start it in them."""
+        await self.refresh()
+        running = {
+            normalize_account_key(rec["account_key"])
+            for rec in self.state.tasks.values()
+            if rec.get("state") == "running" and rec.get("action") == f"lcm_{name}" and rec.get("account_key")
+        }
+        lines = [f"Started in {labels[first]}. Accounts left: {len(others)}"]
+        repeated = [labels[ak] for ak in others if ak in running]
+        if repeated:
+            lines.append(f"Already running it: {', '.join(repeated)}")
+        lines.append("Do not repeat the options if they have cities: each account has its own.")
+        width = max(40, shutil.get_terminal_size().columns - 4)
+        lines += textwrap.wrap(f"Options: {json.dumps(options, ensure_ascii=False)}", width)[:5]
+        return await tui_select(
+            name,
+            [
+                (False, "Set it up in each account"),
+                (True, "Start it with the same options in all of them"),
+            ],
+            subtitle="How to start it in the other accounts",
+            info="\n".join(lines),
+            cancel_label="Do not start it in the others",
+        )
 
     async def _close_ikabot_flow(self) -> bool:
         """Ask, then stop the Executor with every account and task. True if it was stopped."""
