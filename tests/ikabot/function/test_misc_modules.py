@@ -270,7 +270,7 @@ def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
     sess = SimpleNamespace(
         urlBase="https://s1-en.ikariam.gameforge.com/",
         getSessionData=AsyncMock(return_value={"proxy": {"set": True, "conf": {"http": "http://1.2.3.4:8080", "https": "http://1.2.3.4:8080"}}}),
-        setSessionData=AsyncMock(side_effect=lambda d: saved.update(d)),
+        setProxy=AsyncMock(side_effect=lambda conf: saved.update(proxy=conf)),
     )
     captured_proxy = {}
 
@@ -303,10 +303,7 @@ def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
         patch.object(proxy_mod, "tui_message", new_callable=AsyncMock),
     ):
         assert asyncio.run(proxy_mod.proxyConf(sess, None, None, [])) is None
-        assert saved["proxy"] == {
-            "conf": {"http": "http://5.6.7.8:8080", "https": "socks5://127.0.0.1:9050"},
-            "set": True,
-        }
+        assert saved["proxy"] == {"http": "http://5.6.7.8:8080", "https": "socks5://127.0.0.1:9050"}
 
     # proxyConf remove action disables proxy
     with (
@@ -314,7 +311,7 @@ def test_proxyConf_decaptchaConf_vacationMode_bots_and_update_tui_and_cancel():
         patch.object(proxy_mod, "tui_message", new_callable=AsyncMock),
     ):
         assert asyncio.run(proxy_mod.proxyConf(sess, None, None, [])) is None
-        assert saved["proxy"]["set"] is False
+        assert saved["proxy"] is None
 
     # sync show_proxy(session) stays intact
     prev_upd_msg = config.update_msg

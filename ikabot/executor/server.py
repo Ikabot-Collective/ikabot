@@ -45,6 +45,7 @@ from ikabot.executor.protocol import (
 from ikabot.executor.sessions import SessionManager
 from ikabot.executor.tasks import EventBus, TaskManager
 from ikabot.helpers.logging import ExecutorLogHandler, getLogger, set_root_log_level
+from ikabot.helpers.sessionStorage import set_lobby_proxy
 from ikabot.web.session import SessionExpiredError
 
 logger = getLogger(__name__)
@@ -463,7 +464,7 @@ class ExecutorServer:
             if not gf_token:
                 raise ValueError("'gf_token' is required.")
             return await self.session_manager.login_with_token(
-                gf_token, email=params.get("email")
+                gf_token, email=params.get("email"), proxy=params.get("proxy")
             )
 
         if action == "list_lobby_accounts":
@@ -524,6 +525,21 @@ class ExecutorServer:
                 data,
                 shared=bool(params.get("shared", False)),
                 keep_process_list=bool(params.get("keep_process_list", True)),
+            )
+            return {"ok": True}
+
+        if action == "set_account_proxy":
+            ak = params.get("account_key")
+            if ak is None:
+                raise ValueError("'account_key' is required.")
+            await asyncio.to_thread(
+                self.session_manager.set_account_proxy, ak, params.get("conf")
+            )
+            return {"ok": True}
+
+        if action == "set_lobby_proxy":
+            await asyncio.to_thread(
+                set_lobby_proxy, params.get("email") or "", params.get("conf")
             )
             return {"ok": True}
 

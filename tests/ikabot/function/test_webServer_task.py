@@ -164,6 +164,89 @@ class TestWebServerTask(unittest.IsolatedAsyncioTestCase):
             f"Expected _save_web_cache to run in worker thread, saw tids={save_tids} vs main={main_tid}",
         )
 
+    async def test_the_browser_never_asks_gameforge_for_the_files_of_the_game(self, _mock_send):
+        import asyncio
+        import urllib.error
+        import urllib.request
+
+        import httpx
+
+        from ikabot.function import webServer as ws_mod
+
+        proxy = {"set": True, "conf": {"http": "http://one:1", "https": "http://one:1"}}
+        page = (
+            '<script id="pixelzirkus" src="https://pixelzirkus.gameforge.com/static/js/pz.js"></script>'
+            '<img src="//gf1.geo.gfsrv.net/cdn1/a.png"><img src="https://gf12.geo.gfsrv.net/cdn1/b.png">'
+            r'<script>x = "\/\/gf3.geo.gfsrv.net\/cdn1\/c.png"</script>'
+        )
+        seen = []
+
+        class Transport(httpx.AsyncBaseTransport):
+            def __init__(self, proxy=None, **_kwargs):
+                self.proxy = proxy and str(proxy.url)
+
+            async def handle_async_request(self, request):
+                seen.append((str(request.url), self.proxy, request.headers["Referer"]))
+                if "dead" in str(self.proxy):
+                    raise httpx.ConnectError("refused")
+                return httpx.Response(200, content=b"a{background:url(//gf2.geo.gfsrv.net/cdn1/d.png)}\xff")
+
+        session = MagicMock()
+        session.host = "s1-en.ikariam.gameforge.com"
+        session.headers = {"User-Agent": "UA", "Accept-Language": "en", "Host": session.host}
+        session.getSessionData = lambda: {"proxy": proxy}
+        session.get = AsyncMock(return_value=httpx.Response(200, text=page))
+        self.listener.close()
+
+        def fetch(path):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/{path}", timeout=5) as r:
+                    return r.status, r.read(), r.headers
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, b"", e.headers
+
+        with (
+            patch.object(ws_mod, "_load_web_cache", return_value={}),
+            patch.object(ws_mod, "_save_web_cache"),
+            patch("httpx._client.AsyncHTTPTransport", Transport),
+        ):
+            task = asyncio.create_task(
+                do_webServer.__wrapped__(session, port=self.port, local_network_ip="")
+            )
+            try:
+                for _ in range(100):
+                    if session.setStatus.called:
+                        break
+                    await asyncio.sleep(0.05)
+                _, body, headers = await asyncio.to_thread(fetch, "?view=city")
+                self.assertNotIn(b"pixelzirkus", body)
+                self.assertNotIn(b"gfsrv.net", body)
+                for path in (b'"/gfsrv/gf1/cdn1/a.png"', b'"/gfsrv/gf12/cdn1/b.png"', rb'"\/gfsrv\/gf3\/cdn1\/c.png"'):
+                    self.assertIn(path, body)
+                self.assertEqual(headers["Referrer-Policy"], "same-origin")
+
+                for _ in range(2):  # the second one is in the cache
+                    _, body, headers = await asyncio.to_thread(fetch, "gfsrv/gf1/cdn1/s.css")
+                    self.assertEqual(body, b"a{background:url(/gfsrv/gf2/cdn1/d.png)}\xff")
+                    self.assertEqual(headers["Content-Type"], "text/css")
+                referer = "https://s1-en.ikariam.gameforge.com/"
+                self.assertEqual(
+                    seen, [("https://gf1.geo.gfsrv.net/cdn1/s.css", "http://one:1", referer)]
+                )
+
+                # a change of proxy is used at once, and a dead one never means going without it
+                proxy["conf"] = {"http": "http://dead:1", "https": "http://dead:1"}
+                status, _, _ = await asyncio.to_thread(fetch, "gfsrv/gf1/cdn1/e.png")
+                self.assertEqual((status, seen[-1][1]), (502, "http://dead:1"))
+                self.assertEqual(len(seen), 2)
+
+                status, _, _ = await asyncio.to_thread(fetch, "gfsrv/evil.com/x.png")
+                self.assertEqual((status, len(seen)), (404, 2))
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
 
 if __name__ == "__main__":
     unittest.main()

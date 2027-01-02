@@ -460,6 +460,11 @@ def get_session_data(session, all_data=False):
         except (KeyError, TypeError):
             session_data = {}
 
+    lobby_proxy = user_data.get("proxy")
+    if (lobby_proxy or {}).get("set") and not (session_data.get("proxy") or {}).get("set"):
+        # never saved in the account: _set_session_data() ignores the proxy it is given
+        session_data["proxy"] = dict(lobby_proxy, lobby=True)
+
     session_data["shared"] = shared_data
     return session_data
 
@@ -525,14 +530,70 @@ def _set_session_data(session, data, shared, keep_process_list):
                 user_data["players"][username] = {}
             if mundo not in user_data["players"][username]:
                 user_data["players"][username][mundo] = {}
-            if keep_process_list:
-                # tasks write back stale copies of the whole dict; don't let them
-                # drop processes that were registered in the meantime
-                current = user_data["players"][username][mundo].get(servidor, {})
-                if "processList" in current:
-                    data = dict(data, processList=current["processList"])
+            # tasks write back stale copies of the whole dict; don't let them
+            # drop processes that were registered in the meantime
+            current = user_data["players"][username][mundo].get(servidor, {})
+            if keep_process_list and "processList" in current:
+                data = dict(data, processList=current["processList"])
+            # nor undo a change of proxy: only set_account_proxy() writes it
+            data = {k: v for k, v in data.items() if k != "proxy"}
+            if "proxy" in current:
+                data["proxy"] = current["proxy"]
             user_data["players"][username][mundo][servidor] = data
 
+        write_json_file(user_path, user_data)
+
+
+def set_account_proxy(mail, username, mundo, servidor, conf):
+    """
+    Sets the proxy of one account: ``{"http": url, "https": url}``, or ``None`` to turn it
+    off. The account does not need to be logged in, nor to be saved yet.
+    """
+    with session_data_lock():
+        user_path, user_data = _user_data_by_email(mail)
+        servers = user_data.setdefault("players", {}).setdefault(username, {}).setdefault(str(mundo), {})
+        if conf:
+            proxy = {"set": True, "conf": conf}
+        elif (servers.get(servidor) or {}).get("proxy"):
+            proxy = dict(servers[servidor]["proxy"], set=False)
+        else:
+            return
+        servers.setdefault(servidor, {})["proxy"] = proxy
+        write_json_file(user_path, user_data)
+
+
+def _user_data_by_email(mail):
+    mail = "" if not mail or mail == "default_user" else mail
+    saved_path = find_user_file_for_email(mail)[0] if mail else None
+    if saved_path:
+        # the sessions of the account look for the file by the email as it was saved
+        mail = read_json_file(saved_path, {}).get("email") or mail
+    user_path = get_user_file_path(mail)
+    user_data = read_json_file(user_path, {})
+    user_data.setdefault("email", mail)
+    user_data.setdefault("shared", {})
+    user_data.setdefault("players", {})
+    return user_path, user_data
+
+
+def get_lobby_proxy(mail):
+    """The proxy of an email, as it is saved: ``{"set": bool, "conf": {...}}``, or ``{}``."""
+    return _user_data_by_email(mail)[1].get("proxy") or {}
+
+
+def set_lobby_proxy(mail, conf):
+    """
+    Sets the proxy of an email: the one of the lobby, where its accounts log in, and of the
+    accounts that do not have their own. ``None`` turns it off.
+    """
+    with session_data_lock():
+        user_path, user_data = _user_data_by_email(mail)
+        if conf:
+            user_data["proxy"] = {"set": True, "conf": conf}
+        elif user_data.get("proxy"):
+            user_data["proxy"]["set"] = False
+        else:
+            return
         write_json_file(user_path, user_data)
 
 

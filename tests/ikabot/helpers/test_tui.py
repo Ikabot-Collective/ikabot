@@ -22,7 +22,7 @@ from ikabot.helpers import gui, pedirInfo
 from ikabot.helpers.decorators import _TASK_REGISTRY, configurator, task
 from ikabot.helpers.sessionStorage import init_storage
 from ikabot.helpers.tui import enter_async, is_interactive_tty, read_async, run_tui
-from ikabot.helpers.tui.app import IkabotTUI, MENU_CATEGORIES, TUIDashboardState
+from ikabot.helpers.tui.app import IkabotTUI, MENU_GROUPS, TUIDashboardState
 from ikabot.helpers.tui.prompts import (
     prompt_confirm_async,
     prompt_multi_choice_async,
@@ -679,8 +679,9 @@ def test_dashboard_prompt_toolkit_app_keybindings_and_menu_coverage():
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    # Ensure all 24 menu categories are defined
-    assert [c["id"] for c in MENU_CATEGORIES] == list(range(1, 25))
+    # Every number of the menu is there once
+    ids = [item["id"] for _, items in MENU_GROUPS for item in items]
+    assert len(ids) == len(set(ids)) == 31
 
     tui = IkabotTUI(auto_start=False)
     tui.state.executor_pid = 12345
@@ -1067,6 +1068,8 @@ def test_tui_reauth_account_passes_force_refresh_true():
 
         fake_client.attach_session.reset_mock()
         with patch.object(
+            tui, "_ask_lobby_proxy", new_callable=AsyncMock, return_value={}
+        ), patch.object(
             tui_app,
             "interactive_email_password_login",
             new_callable=AsyncMock,
@@ -1085,6 +1088,62 @@ def test_tui_reauth_account_passes_force_refresh_true():
         assert kw.get("user_agent") == "UA-X"
 
     asyncio.run(_run())
+
+
+def test_tui_asks_for_the_proxy_of_the_email_before_logging_in():
+    from ikabot.helpers.tui import app as tui_app
+
+    working = {"http": "http://good:1", "https": "http://good:1"}
+    client = MagicMock()
+    client.list_saved_accounts = AsyncMock(
+        return_value={
+            "lobbies": [
+                {"email": "a@b.com", "has_lobby_token": True, "accounts": [],
+                 "proxy": {"set": True, "conf": {"https": "http://old:1"}}}
+            ]
+        }
+    )
+    client.login_with_token = AsyncMock(return_value={"email": "a@b.com", "accounts": []})
+    client.set_lobby_proxy = AsyncMock()
+    client.list_lobby_accounts = AsyncMock(return_value={"accounts": []})
+    tui = IkabotTUI(client=client, auto_start=False)
+
+    async def _proxy_error(_url, proxy_url):
+        return None if "good" in proxy_url else "dead"
+
+    async def _run(flow, answers, **kwargs):
+        with (
+            patch.object(tui_app, "tui_input", new_callable=AsyncMock, side_effect=answers) as ask,
+            patch.object(tui_app, "tui_message", new_callable=AsyncMock),
+            patch("ikabot.function.proxyConf.proxy_error", side_effect=_proxy_error),
+            patch.object(
+                tui_app, "interactive_email_password_login", new_callable=AsyncMock,
+                return_value={"gf_token": "tok", "email": "a@b.com"},
+            ) as login,
+        ):
+            assert await flow(**kwargs) == []
+        return ask, login
+
+    # the saved one is offered, and one that does not work is asked again
+    ask, login = asyncio.run(
+        _run(tui.add_account_with_credentials, ["a@b.com", "http://old:1", "http://good:1"])
+    )
+    assert ask.await_args_list[1].kwargs["default"] == "http://old:1"
+    assert login.await_args.kwargs["proxy"] == working
+    assert client.login_with_token.await_args.kwargs["proxy"] == working
+
+    # cancelling sends nothing to Gameforge
+    client.login_with_token.reset_mock()
+    _, login = asyncio.run(_run(tui.add_account_with_credentials, ["a@b.com", None]))
+    login.assert_not_awaited()
+    asyncio.run(_run(tui.add_account_with_token, [None], gf_token="tok"))
+    client.login_with_token.assert_not_awaited()
+    asyncio.run(_run(tui.add_account_from_saved, [None]))
+    client.list_lobby_accounts.assert_not_awaited()
+
+    # with only the token the email is not known: blank must not remove the proxy it has
+    asyncio.run(_run(tui.add_account_with_token, [""], gf_token="tok"))
+    assert "proxy" not in client.login_with_token.await_args.kwargs
 
 
 def test_tui_connect_launches_non_blocking_update_check_and_surfaces_notice(monkeypatch):
@@ -1192,8 +1251,7 @@ def test_tui_dashboard_r_keybind_handles_refresh_error_and_tasks_window_has_max_
             # Verify the Tasks Window enforces a Dimension max height and no green notice bar exists
             hsplit = app.layout.container
             tasks_win = hsplit.children[2]
-            assert tasks_win.height is not None
-            assert tasks_win.height.max is not None and tasks_win.height.max <= 10
+            assert tasks_win.height().max is not None and tasks_win.height().max <= 11
             assert not any(
                 getattr(getattr(ch, "content", None), "style", None) == "class:notice"
                 for ch in hsplit.children
@@ -1641,8 +1699,58 @@ def test_watch_blocking_task_and_run_loop_catch_rpc_error():
     asyncio.run(_run())
 
 
+def test_open_menu_closes_when_the_executor_is_gone():
+    """Left open, its next request would start a new Executor without accounts."""
+    from ikabot.helpers.tui import app as tui_app
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    class _LostConnection:
+        connected = False
+
+        async def events(self):
+            return
+            yield
+
+    tui = IkabotTUI(client=_LostConnection(), auto_start=False)
+    tui.state.executor_pid = 999
+
+    async def _run():
+        with create_pipe_input() as pipe_in, patch.object(
+            tui_app, "is_pid_alive", return_value=False
+        ):
+            app = tui.build_dashboard_app(input=pipe_in, output=DummyOutput())
+            tui._active_app = app
+            running = asyncio.create_task(app.run_async())
+            assert await _wait_until(lambda: app.is_running, timeout=2.0)
+            await tui._consume_events()
+            assert await asyncio.wait_for(running, timeout=2.0) is None
+
+    asyncio.run(_run())
+
+
+def test_several_accounts_do_not_share_cities_nor_repeat_the_task():
+    """A city of the first account in the config of another one would only fail in the game."""
+    accounts = [("a@x", name, "1", "en") for name in ("One", "Two", "Three")]
+    client = MagicMock()
+    client.start_task = AsyncMock(return_value={"task_id": 9})
+    tui = IkabotTUI(client=client, auto_start=False)
+    tui.refresh = AsyncMock()
+    tui.state.apply_tasks(
+        [{"task_id": 5, "action": "autoPirate", "account_key": list(accounts[0]), "state": "running"}]
+    )
+    tui.run_configurator = AsyncMock(return_value={"pirateCount": 3, "piracyCities": [{"id": 1}]})
+
+    results = asyncio.run(tui._start_with_same_config("autoPirate", MagicMock(), accounts))
+
+    assert [ok for ok, _ in results.values()] == [False, True, True]
+    started = [call.kwargs for call in client.start_task.await_args_list]
+    assert [s["account_key"] for s in started] == accounts[1:]
+    assert all(s["config"] == {"pirateCount": 3} for s in started)
+
+
 @pytest.mark.parametrize("rows,cols", [(24, 80), (15, 60)])
-def test_build_dashboard_app_overflow_indicator_and_pinned_actions_header(rows, cols):
+def test_build_dashboard_app_overflow_indicator_and_pinned_help(rows, cols):
     from prompt_toolkit.data_structures import Size
     from prompt_toolkit.input.defaults import create_pipe_input
     from prompt_toolkit.output.vt100 import Vt100_Output
@@ -1686,19 +1794,19 @@ def test_build_dashboard_app_overflow_indicator_and_pinned_actions_header(rows, 
         vt = Vt100_Output(buf, get_size=lambda: Size(rows=rows, columns=cols))
         with create_pipe_input() as pi:
             app = tui.build_dashboard_app(input=pi, output=vt)
-            # Scroll to bottom item 24, then back to item 1, then quit
-            pi.send_text("24")
+            # Scroll to bottom item 32, then back to item 1, then quit
+            pi.send_text("32")
             await asyncio.sleep(0.05)
             pi.send_text("\x1b1")
             await asyncio.sleep(0.05)
             pi.send_text("q")
             await asyncio.wait_for(app.run_async(), timeout=3.0)
         rendered = buf.getvalue()
-        assert "more)" in rendered
-        assert "Actions" in rendered
-        # Actions header is in its own height=1 Window above the scrollable menu
+        assert "more, press e to expand)" in rendered
+        assert "Construction list: " in rendered
+        # The help of the selected function keeps its line under the scrollable menu
         hsplit = app.layout.container
-        assert hsplit.children[4].height == 1
+        assert hsplit.children[6].height == 1
 
     asyncio.run(_run())
 
@@ -1757,6 +1865,8 @@ def test_sync_configurator_runs_inside_suspend_tui_screen_and_credentials_suspen
                 patch.object(tui_app, "tui_message", new_callable=AsyncMock),
                 patch.object(tui, "make_sync_proxy_session", return_value=(fake_sync_client, fake_sync_proxy)),
                 patch.object(tui_app, "interactive_email_password_login", side_effect=_fake_login),
+                patch.object(tui, "_ask_lobby_proxy", new_callable=AsyncMock, return_value={}),
+                patch.object(tui_app, "tui_input", new_callable=AsyncMock, return_value="a@example.com"),
             ):
                 await tui.run_configurator(_sync_cfg, ak)
                 assert get_tui_output() is active_proxy

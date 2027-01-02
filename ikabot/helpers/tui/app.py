@@ -13,7 +13,10 @@ import importlib
 import inspect
 import json
 import os
+import re
+import shutil
 import signal
+import textwrap
 import threading
 import time
 from types import SimpleNamespace
@@ -27,9 +30,11 @@ from ikabot.client import (
     SyncProxySession,
 )
 from ikabot.executor.context import AccountKey
+from ikabot.executor.legacy_adapter import run_custom_module_async
 from ikabot.executor.protocol import (
     RPCError,
     account_key_to_list,
+    is_pid_alive,
     normalize_account_key,
 )
 from ikabot.executor.tasks import validate_task_config
@@ -40,15 +45,19 @@ from ikabot.helpers.gui import bcolors, clear
 from ikabot.helpers.logging import getLogger
 from ikabot.helpers.pedirInfo import clear_city_cache
 from ikabot.helpers.tui.components import (
+    Field,
     TUI_STYLE,
     _format_header_bar,
     get_tui_output,
     render_tui_loading,
     suspend_tui_screen,
     tui_confirm,
+    tui_form,
     tui_input,
     tui_message,
+    tui_multi_select,
     tui_screen_session,
+    tui_select,
 )
 from ikabot.helpers.tui.prompts import (
     enter_async,
@@ -71,7 +80,7 @@ TERMINAL_TASK_STATES = frozenset({"finished", "failed", "cancelled"})
 
 
 # ---------------------------------------------------------------------------
-# Menu definition (mirrors all 24 categories & submenus from command_line.py)
+# Menu definition
 # ---------------------------------------------------------------------------
 
 def _load_callable(module_path: str, attr_name: str) -> Callable[..., Any]:
@@ -79,79 +88,125 @@ def _load_callable(module_path: str, attr_name: str) -> Callable[..., Any]:
     return getattr(mod, attr_name)
 
 
-MENU_CATEGORIES: List[Dict[str, Any]] = [
-    {"id": 1, "label": "Construction list", "target": ("ikabot.function.constructionList", "constructionList")},
-    {"id": 2, "label": "Send resources", "target": ("ikabot.function.sendResources", "sendResources")},
-    {"id": 3, "label": "Distribute resources", "target": ("ikabot.function.distributeResources", "distributeResources")},
-    {"id": 4, "label": "Account status", "target": ("ikabot.function.getStatus", "getStatus")},
-    {"id": 5, "label": "Activate Shrine", "target": ("ikabot.function.activateShrine", "activateShrine")},
-    {"id": 6, "label": "Login daily", "target": ("ikabot.function.loginDaily", "loginDaily")},
-    {
-        "id": 7,
-        "label": "Alerts / Notifications",
-        "submenu": [
-            {"label": "Alert attacks", "target": ("ikabot.function.alertAttacks", "alertAttacks")},
-            {"label": "Alert wine running out", "target": ("ikabot.function.alertLowWine", "alertLowWine")},
-        ],
-    },
-    {
-        "id": 8,
-        "label": "Marketplace",
-        "submenu": [
-            {"label": "Buy resources", "target": ("ikabot.function.buyResources", "buyResources")},
-            {"label": "Sell resources", "target": ("ikabot.function.sellResources", "sellResources")},
-        ],
-    },
-    {
-        "id": 9,
-        "label": "Donate",
-        "submenu": [
-            {"label": "Donate once", "target": ("ikabot.function.donate", "donate")},
-            {"label": "Donate automatically", "target": ("ikabot.function.donationBot", "donationBot")},
-        ],
-    },
-    {"id": 10, "label": "Activate vacation mode", "target": ("ikabot.function.vacationMode", "vacationMode")},
-    {"id": 11, "label": "Activate miracle", "target": ("ikabot.function.activateMiracle", "activateMiracle")},
-    {
-        "id": 12,
-        "label": "Military actions",
-        "submenu": [
-            {"label": "Train Army", "target": ("ikabot.function.trainArmy", "trainArmy")},
-            {"label": "Send Troops/Ships", "target": ("ikabot.function.stationArmy", "stationArmy")},
-            {"label": "Upgrade Army", "target": ("ikabot.function.UpgradeUnits", "UpgradeUnits")},
-            {"label": "View Army", "target": ("ikabot.function.viewArmy", "viewArmy")},
-            {"label": "Train Spies", "target": ("ikabot.function.trainSpies", "trainSpies")},
-        ],
-    },
-    {"id": 13, "label": "See movements", "target": ("ikabot.function.shipMovements", "shipMovements")},
-    {"id": 14, "label": "Construct building", "target": ("ikabot.function.constructionList", "constructionList")},
-    {"id": 15, "label": "Update Ikabot", "target": ("ikabot.function.update", "update")},
-    {"id": 16, "label": "Ikabot Web Server", "target": ("ikabot.function.webServer", "webServer")},
-    {"id": 17, "label": "Auto-Pirate", "target": ("ikabot.function.autoPirate", "autoPirate")},
-    {"id": 18, "label": "Research", "target": ("ikabot.function.research", "research")},
-    {
-        "id": 19,
-        "label": "Attack / Grind barbarians",
-        "submenu": [
-            {"label": "Simple Attack", "target": ("ikabot.function.attackBarbarians", "attackBarbarians")},
-            {"label": "Auto Grind", "target": ("ikabot.function.autoBarbarians", "autoBarbarians")},
-        ],
-    },
-    {
-        "id": 20,
-        "label": "Dump / Monitor world",
-        "submenu": [
-            {"label": "Monitor islands", "target": ("ikabot.function.searchForIslandSpaces", "searchForIslandSpaces")},
-            {"label": "Dump & Search world", "target": ("ikabot.function.dumpWorld", "dumpWorld")},
-        ],
-    },
-    {
-        "id": 21,
-        "label": "Options / Settings",
-        "submenu": [
-            {"label": "Configure Proxy", "target": ("ikabot.function.proxyConf", "proxyConf")},
+# Main menu, by topic. The numbers are what the user types: a new function takes the next
+# free one, so the others do not change. Labels must fit in MENU_COLUMN_WIDTH.
+MENU_GROUPS: List[Tuple[str, List[Dict[str, Any]]]] = [
+    (
+        "Cities",
+        [
+            {"id": 1, "label": "Construction list", "help": "Upgrade buildings and build new ones, in order", "target": ("ikabot.function.constructionList", "constructionList")},
+            {"id": 24, "label": "Reorganize buildings", "help": "Change the places of the buildings of a city", "target": ("ikabot.function.reorganizeCityBuildings", "reorganizeCityBuildings")},
             {
-                "label": "Notifications (Telegram / Discord)",
+                "id": 23,
+                "label": "Set Workers",
+                "help": "Set the workers of the production, academy, tavern and temple",
+                "submenu": [
+                    {"label": "Production", "target": ("ikabot.function.modifyProduction", "modifyProduction")},
+                    {"label": "Academy", "target": ("ikabot.function.modifyProduction", "modifyAcademyWorkers")},
+                    {"label": "Tavern", "target": ("ikabot.function.tavernManager", "tavernManager")},
+                    {"label": "Temple", "target": ("ikabot.function.modifyProduction", "modifyTempleWorkers")},
+                ],
+            },
+            {"id": 18, "label": "Research", "help": "Start an available research", "target": ("ikabot.function.research", "research")},
+        ],
+    ),
+    (
+        "Resources",
+        [
+            {"id": 2, "label": "Send resources", "help": "Send resources from one city to another", "target": ("ikabot.function.sendResources", "sendResources")},
+            {"id": 3, "label": "Distribute resources", "help": "Balance the resources between cities", "target": ("ikabot.function.distributeResources", "distributeResources")},
+            {"id": 22, "label": "Consolidate resources", "help": "Gather the resources of several cities in one", "target": ("ikabot.function.consolidateResources", "consolidateResources")},
+            {
+                "id": 8,
+                "label": "Marketplace",
+                "help": "Buy or sell resources",
+                "submenu": [
+                    {"label": "Buy resources", "target": ("ikabot.function.buyResources", "buyResources")},
+                    {"label": "Sell resources", "target": ("ikabot.function.sellResources", "sellResources")},
+                ],
+            },
+            {
+                "id": 9,
+                "label": "Donate",
+                "help": "Donate to the forest and the mines, once or automatically",
+                "submenu": [
+                    {"label": "Donate once", "target": ("ikabot.function.donate", "donate")},
+                    {"label": "Donate automatically", "target": ("ikabot.function.donationBot", "donationBot")},
+                ],
+            },
+        ],
+    ),
+    (
+        "Military",
+        [
+            {
+                "id": 12,
+                "label": "Military actions",
+                "help": "Train, send, upgrade and view the army, train spies",
+                "submenu": [
+                    {"label": "Train Army", "target": ("ikabot.function.trainArmy", "trainArmy")},
+                    {"label": "Send Troops/Ships", "target": ("ikabot.function.stationArmy", "stationArmy")},
+                    {"label": "Upgrade Army", "target": ("ikabot.function.UpgradeUnits", "UpgradeUnits")},
+                    {"label": "View Army", "target": ("ikabot.function.viewArmy", "viewArmy")},
+                    {"label": "Train Spies", "target": ("ikabot.function.trainSpies", "trainSpies")},
+                ],
+            },
+            {
+                "id": 19,
+                "label": "Attack barbarians",
+                "help": "Send one attack or keep attacking barbarian villages",
+                "submenu": [
+                    {"label": "Simple Attack", "target": ("ikabot.function.attackBarbarians", "attackBarbarians")},
+                    {"label": "Auto Grind", "target": ("ikabot.function.autoBarbarians", "autoBarbarians")},
+                ],
+            },
+            {"id": 17, "label": "Auto-Pirate", "help": "Run pirate missions automatically", "target": ("ikabot.function.autoPirate", "autoPirate")},
+            {"id": 13, "label": "See movements", "help": "Show the fleets and troops on the move", "target": ("ikabot.function.shipMovements", "shipMovements")},
+        ],
+    ),
+    (
+        "Account",
+        [
+            {"id": 4, "label": "Account status", "help": "Show the cities, buildings, resources and wine", "target": ("ikabot.function.getStatus", "getStatus")},
+            {"id": 6, "label": "Login daily", "help": "Collect the daily bonuses", "target": ("ikabot.function.loginDaily", "loginDaily")},
+            {"id": 5, "label": "Activate Shrine", "help": "Activate the gods of the shrine", "target": ("ikabot.function.activateShrine", "activateShrine")},
+            {"id": 11, "label": "Activate miracle", "help": "Activate the miracle of an island", "target": ("ikabot.function.activateMiracle", "activateMiracle")},
+            {"id": 10, "label": "Activate vacation mode", "help": "Put the account in vacation mode", "target": ("ikabot.function.vacationMode", "vacationMode")},
+        ],
+    ),
+    (
+        "Tools",
+        [
+            {
+                "id": 7,
+                "label": "Alerts",
+                "help": "Warn about attacks or wine running out",
+                "submenu": [
+                    {"label": "Alert attacks", "target": ("ikabot.function.alertAttacks", "alertAttacks")},
+                    {"label": "Alert wine running out", "target": ("ikabot.function.alertLowWine", "alertLowWine")},
+                ],
+            },
+            {
+                "id": 20,
+                "label": "Dump / Monitor world",
+                "help": "Save and search the world, or watch islands for changes",
+                "submenu": [
+                    {"label": "Monitor islands", "target": ("ikabot.function.searchForIslandSpaces", "searchForIslandSpaces")},
+                    {"label": "Dump & Search world", "target": ("ikabot.function.dumpWorld", "dumpWorld")},
+                ],
+            },
+            {"id": 16, "label": "Ikabot Web Server", "help": "Play Ikariam in the browser without logging ikabot out", "target": ("ikabot.function.webServer", "webServer")},
+            {"id": 15, "label": "Update Ikabot", "help": "Show how to update", "target": ("ikabot.function.update", "update")},
+        ],
+    ),
+    (
+        "Options",
+        [
+            {"id": 21, "label": "Proxies", "help": "Choose the proxy of each lobby and account", "command": "proxies"},
+            {
+                "id": 25,
+                "label": "Notifications",
+                "help": "Set up and test the Telegram or Discord messages",
                 "submenu": [
                     {
                         "label": "Telegram",
@@ -169,27 +224,65 @@ MENU_CATEGORIES: List[Dict[str, Any]] = [
                     },
                 ],
             },
-            {"label": "Manage running tasks (kill / view / save)", "target": ("ikabot.function.killTasks", "killTasks")},
-            {"label": "Configure captcha resolver", "target": ("ikabot.function.decaptchaConf", "decaptchaConf")},
-            {"label": "Logs", "target": ("ikabot.function.logs", "logs")},
-            {"label": "Import / Export cookie", "target": ("ikabot.function.importExportCookie", "importExportCookie")},
-            {"label": "Load custom ikabot module", "target": ("ikabot.function.loadCustomModule", "loadCustomModule")},
-            {"label": "Developer Data", "target": ("ikabot.function.developer", "developer")},
+            {"id": 26, "label": "Manage running tasks", "help": "Stop tasks, view or save their config", "target": ("ikabot.function.killTasks", "killTasks")},
+            {"id": 27, "label": "Captcha resolver", "help": "Choose how the captchas are solved", "target": ("ikabot.function.decaptchaConf", "decaptchaConf")},
+            {"id": 28, "label": "Logs", "help": "Read the logs", "target": ("ikabot.function.logs", "logs")},
+            {"id": 29, "label": "Import / Export cookie", "help": "Share the session with the browser or another ikabot", "target": ("ikabot.function.importExportCookie", "importExportCookie")},
+            {"id": 30, "label": "Load custom module", "help": "Add, remove and run your own modules", "target": ("ikabot.function.loadCustomModule", "loadCustomModule")},
+            {"id": 31, "label": "Developer data", "help": "Show information for troubleshooting", "target": ("ikabot.function.developer", "developer")},
+            {"id": 32, "label": "Close Ikabot completely", "help": "Stop all accounts and tasks. To leave them running, exit with q", "command": "close_ikabot"},
         ],
-    },
-    {"id": 22, "label": "Consolidate resources", "target": ("ikabot.function.consolidateResources", "consolidateResources")},
-    {
-        "id": 23,
-        "label": "Set Workers (Production-Academy-Tavern-Temple)",
-        "submenu": [
-            {"label": "Production", "target": ("ikabot.function.modifyProduction", "modifyProduction")},
-            {"label": "Academy", "target": ("ikabot.function.modifyProduction", "modifyAcademyWorkers")},
-            {"label": "Tavern", "target": ("ikabot.function.tavernManager", "tavernManager")},
-            {"label": "Temple", "target": ("ikabot.function.modifyProduction", "modifyTempleWorkers")},
-        ],
-    },
-    {"id": 24, "label": "Reorganize city buildings", "target": ("ikabot.function.reorganizeCityBuildings", "reorganizeCityBuildings")},
+    ),
 ]
+MENU_ITEMS: Dict[int, Dict[str, Any]] = {
+    item["id"]: item for _, items in MENU_GROUPS for item in items
+}
+MENU_COLUMN_WIDTH = 33
+COLLAPSED_TASKS = 8  # tasks in sight before pressing e
+
+# Tasks that can run with the same config in several accounts, with the settings that are
+# left out because each account has its own. None: there is nothing to ask.
+SAME_CONFIG_TASKS: Dict[str, Optional[Tuple[str, ...]]] = {
+    "webServer": None,  # each account gets its own port
+    "alertAttacks": (),
+    "alertLowWine": (),
+    "autoPirate": ("piracyCities",),
+    "activateShrine": (),
+}
+CUSTOM_MODULE = "custom_module"  # in the list of Multi-Account Run
+
+
+def background_functions() -> List[Tuple[str, str, Callable[..., Any]]]:
+    """(label, task name, function) of the menu functions that start a background task."""
+    found: List[Tuple[str, str, Callable[..., Any]]] = []
+
+    def add(item: Dict[str, Any], prefix: str = "") -> None:
+        for sub in item.get("submenu", []):
+            add(sub, f"{prefix}{item['label']} > ")
+        if "target" in item:
+            fn = _load_callable(*item["target"])
+            task_name = getattr(fn, "_task_name", None) or fn.__name__
+            if task_name in _TASK_REGISTRY:
+                found.append((prefix + item["label"], task_name, fn))
+
+    for item in MENU_ITEMS.values():
+        add(item)
+    return found
+
+
+def menu_columns(width: int) -> List[List[Union[str, Dict[str, Any]]]]:
+    """Columns of the main menu for a terminal ``width``: group names, items and "" as gap."""
+    n_columns = max(1, min(3, width // MENU_COLUMN_WIDTH))
+    per_column = -(-len(MENU_GROUPS) // n_columns)
+    columns: List[List[Union[str, Dict[str, Any]]]] = []
+    for start in range(0, len(MENU_GROUPS), per_column):
+        column: List[Union[str, Dict[str, Any]]] = []
+        for name, items in MENU_GROUPS[start : start + per_column]:
+            if column:
+                column.append("")
+            column += [name, *items]
+        columns.append(column)
+    return columns
 
 
 def format_account_label(sess: Dict[str, Any]) -> str:
@@ -204,14 +297,16 @@ def format_account_label(sess: Dict[str, Any]) -> str:
     return f"{username} @ {world_tag}"
 
 
+def proxy_url(proxy: Optional[Dict[str, Any]]) -> str:
+    """URL of a saved proxy dict, or "" if the account has none."""
+    conf = (proxy or {}).get("conf") or {}
+    return str(conf.get("https") or conf.get("http") or "") if (proxy or {}).get("set") else ""
+
+
 def format_proxy_label(proxy: Optional[Dict[str, Any]]) -> str:
     """Extract a short proxy display label from a session's proxy dict."""
-    if isinstance(proxy, dict) and proxy.get("set"):
-        conf = proxy.get("conf") or {}
-        val = conf.get("https") or conf.get("http") or ""
-        if val:
-            return str(val)
-    return "None"
+    # hide the password
+    return re.sub(r"(://[^:/@]*):.*@", r"\1:***@", proxy_url(proxy)) or "None"
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +326,7 @@ class TUIDashboardState:
         self.view_mode: str = "all"  # "current" | "all"
         self.notice: str = ""
         self.executor_stopping: bool = False
+        self.tasks_expanded: bool = False
 
     def apply_ping(self, ping_info: Dict[str, Any]) -> None:
         if ping_info.get("executor_pid") is not None:
@@ -560,7 +656,8 @@ class TUIDashboardState:
         for r in display_rows:
             lines.append("   " + sep.join(r[i].ljust(widths[i]) for i in range(len(headers))))
         if hidden_count > 0:
-            lines.append(f"   (+{hidden_count} more)")
+            hint = "" if self.tasks_expanded else ", press e to expand"
+            lines.append(f"   (+{hidden_count} more{hint})")
         return "\n".join(lines)
 
 
@@ -572,6 +669,7 @@ async def interactive_email_password_login(
     *,
     email: Optional[str] = None,
     password: Optional[str] = None,
+    proxy: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run interactive Gameforge lobby login (email + password, 2FA OTP,
     interactive captcha, blackbox / manual blackbox / gf-token fallback)
@@ -587,6 +685,7 @@ async def interactive_email_password_login(
         password=password,
         lobby_only=True,
         prompt_fn=prompt_text_async,
+        proxy=proxy,
     )
 
 
@@ -708,10 +807,24 @@ class IkabotTUI:
         try:
             async for envelope in self.client.events():
                 self.handle_event(envelope)
+            if not self.client.connected:
+                await self._leave_if_executor_is_gone()
         except asyncio.CancelledError:
             return
         except Exception:
             logger.debug("TUI event consumer ended", exc_info=True)
+
+    async def _leave_if_executor_is_gone(self) -> None:
+        """Connection lost: left open, this menu would start a new empty Executor."""
+        deadline = time.monotonic() + 15
+        while is_pid_alive(self.state.executor_pid):
+            if time.monotonic() > deadline:
+                return
+            await asyncio.sleep(0.1)
+        self.state.executor_stopping = True
+        app = self._active_app
+        if app is not None and app.is_running and not app.future.done():
+            app.exit(result=None)
 
     # --- Account actions ---
 
@@ -745,7 +858,10 @@ class IkabotTUI:
         gf_token: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         allow_cookie_fallback: bool = True,
+        ask_proxy: bool = False,
     ) -> List[Dict[str, Any]]:
+        if ask_proxy and not await self._ask_proxies(worlds):
+            return []
         attached: List[Dict[str, Any]] = []
         meta = metadata or {}
         for acc in worlds:
@@ -946,8 +1062,16 @@ class IkabotTUI:
             if cancelled or not gf_token or not gf_token.strip():
                 return []
 
+        login_kwargs: Dict[str, Any] = {}
+        if selected_indices is None:
+            proxy = await self._ask_lobby_proxy(email)
+            if proxy is None:
+                return []
+            if proxy or email:  # without the email, blank must not remove the proxy it has
+                login_kwargs["proxy"] = proxy
+
         cancelled, res = await self._run_cancellable_subtask(
-            self.client.login_with_token(gf_token, email=email),
+            self.client.login_with_token(gf_token, email=email, **login_kwargs),
             cancel_notice="Cancelled adding account.",
         )
         if cancelled or res is None:
@@ -988,6 +1112,7 @@ class IkabotTUI:
             picked,
             gf_token=gf_token,
             allow_cookie_fallback=allow_cookie_fallback,
+            ask_proxy=selected_indices is None,
         )
 
     async def add_account_from_saved(
@@ -1032,6 +1157,11 @@ class IkabotTUI:
                 return []
 
         lob_email = chosen_lobby.get("email") or ""
+        if selected_indices is None and chosen_lobby.get("has_lobby_token"):
+            proxy = await self._ask_lobby_proxy(lob_email)
+            if proxy is None:
+                return []
+            await self.client.set_lobby_proxy(lob_email, proxy or None)
         world_entries: List[Dict[str, Any]] = []
         if chosen_lobby.get("has_lobby_token"):
             try:
@@ -1053,6 +1183,7 @@ class IkabotTUI:
                         "servidor": str(item.get("servidor", "")),
                         "word": f"s{item.get('mundo', '')}-{item.get('servidor', '')}",
                         "attached": bool(item.get("attached")),
+                        "account_key": item["account_key"],
                     }
                 )
 
@@ -1086,6 +1217,7 @@ class IkabotTUI:
             lob_email,
             picked,
             allow_cookie_fallback=allow_cookie_fallback,
+            ask_proxy=selected_indices is None,
         )
 
     async def add_account_with_credentials(
@@ -1097,20 +1229,8 @@ class IkabotTUI:
         allow_cookie_fallback: bool = True,
     ) -> List[Dict[str, Any]]:
         """Flow 1: Interactive Email & Password login -> save token -> attach world(s)."""
-        async def _do_cred_login():
-            with suspend_tui_screen():
-                login_res = await interactive_email_password_login(
-                    email=email, password=password
-                )
-            if not login_res:
-                return None
-            tok_res = await self.client.login_with_token(
-                login_res["gf_token"], email=login_res["email"]
-            )
-            return login_res, tok_res
-
         cancelled, pair = await self._run_cancellable_subtask(
-            _do_cred_login(),
+            self._login_with_password(email, password, ask_proxy=selected_indices is None),
             cancel_notice="Cancelled adding account.",
         )
         if cancelled or not pair:
@@ -1155,21 +1275,169 @@ class IkabotTUI:
             gf_token=gf_token,
             metadata=login_result,
             allow_cookie_fallback=allow_cookie_fallback,
+            ask_proxy=selected_indices is None,
         )
+
+    async def _saved_accounts(self) -> List[Tuple[AccountKey, str, Dict[str, Any]]]:
+        """(account key, label, saved entry) of every account saved on disk, attached or not."""
+        lobbies = (await self.client.list_saved_accounts()).get("lobbies") or []
+        n_lobbies = sum(1 for lobby in lobbies if lobby.get("accounts"))
+        found = []
+        for lobby in lobbies:
+            for acc in lobby.get("accounts") or []:
+                label = format_account_label(acc)
+                if n_lobbies > 1:  # the same player can be saved with two emails
+                    label += f" ({lobby.get('email') or 'default_user'})"
+                found.append((normalize_account_key(acc["account_key"]), label, acc))
+        return found
+
+    async def _save_proxy(self, target: Union[AccountKey, str], value: str) -> Optional[str]:
+        """Test and save the proxy of an account, or of an email (blank: no proxy).
+
+        Returns the error, if any: an address that does not work is not saved, the one that
+        it had stays.
+        """
+        from ikabot.function.proxyConf import LOBBY_URL, proxy_conf, proxy_error
+
+        is_email = isinstance(target, str)
+        conf = proxy_conf(value)
+        if conf:
+            if is_email:
+                name, url = target or "default_user", LOBBY_URL
+            else:
+                name = f"{target[1]} @ s{target[2]}-{target[3]}"
+                url = f"https://s{target[2]}-{target[3]}.ikariam.gameforge.com/"
+            render_tui_loading("Proxies", f"Testing the proxy of {name}...")
+            error = await proxy_error(url, conf["https"])
+            if error:
+                return error
+        if is_email:
+            await self.client.set_lobby_proxy(target, conf)
+        else:
+            await self.client.set_account_proxy(target, conf)
+        return None
+
+    async def _ask_proxies(self, worlds: Sequence[Dict[str, Any]]) -> bool:
+        """Ask for the proxy of the accounts that are about to be attached.
+
+        It is saved before attaching, so that not even their first request to the game goes
+        without it. Returns False if the user cancelled.
+        """
+        from ikabot.function.proxyConf import PROXY_HELP, invalid_proxy_url
+
+        saved = {ak: acc["proxy"] for ak, _, acc in await self._saved_accounts()}
+        accounts = {
+            normalize_account_key(w["account_key"]): f"{w['name']} @ s{w['mundo']}-{w['servidor']}"
+            for w in worlds
+        }
+        values = {ak: proxy_url(saved.get(ak)) for ak in accounts}
+        info = PROXY_HELP
+        while True:
+            form = await tui_form(
+                "Proxy of each account",
+                [
+                    Field(str(i), label, default=values[ak], allow_empty=True, validator=invalid_proxy_url)
+                    for i, (ak, label) in enumerate(accounts.items())
+                ],
+                info=info,
+                submit_label="Attach",
+            )
+            if form is None:
+                return False
+            values = {ak: str(form[str(i)] or "").strip() for i, ak in enumerate(accounts)}
+            errors = []
+            for ak, label in accounts.items():
+                if values[ak] == proxy_url(saved.get(ak)) == "":
+                    continue
+                error = await self._save_proxy(ak, values[ak])
+                if error:
+                    errors.append(f"{label}: the proxy does not work ({error})")
+            if not errors:
+                return True
+            info = "\n".join([*errors, "", PROXY_HELP])
+
+    async def proxies_flow(self) -> None:
+        """List the saved emails and accounts with their proxies and change them, attached or not."""
+        from ikabot.function.proxyConf import LOBBY_PROXY_HELP, PROXY_HELP, invalid_proxy_url
+
+        title = "Proxies"
+        result = ""
+        chosen: Any = self.state.active_account_key
+        while True:
+            accounts: List[Tuple[Any, str, Dict[str, Any]]] = []
+            for lobby in (await self.client.list_saved_accounts()).get("lobbies") or []:
+                email = lobby.get("email") or ""
+                accounts.append((email, f"{email or 'default_user'} (lobby)", lobby))
+                for acc in lobby.get("accounts") or []:
+                    ak = normalize_account_key(acc["account_key"])
+                    accounts.append((ak, "  " + format_account_label(acc), acc))
+            if not accounts:
+                await tui_message(title, "There are no saved accounts yet. Add one first.", level="info")
+                return
+            width = max(len(label) for _, label, _ in accounts)
+            keys = [key for key, _, _ in accounts]
+            lobby_proxy = {}
+            shown = []
+            for key, _, acc in accounts:
+                if isinstance(key, str):
+                    lobby_proxy = acc["proxy"]
+                own = bool(proxy_url(acc["proxy"]))
+                inherited = not own and bool(proxy_url(lobby_proxy))
+                shown.append("the one of the lobby" if inherited else format_proxy_label(acc["proxy"]))
+            chosen = await tui_select(
+                title,
+                [
+                    (key, f"{label:<{width}}  {proxy}")
+                    for (key, label, _), proxy in zip(accounts, shown)
+                ],
+                subtitle="Choose a lobby or an account to set, change or remove its proxy",
+                info=result or None,
+                default_index=keys.index(chosen) if chosen in keys else 0,
+            )
+            if chosen is None:
+                return
+            label, acc = next((lbl.strip(), a) for key, lbl, a in accounts if key == chosen)
+            help_text = LOBBY_PROXY_HELP if isinstance(chosen, str) else PROXY_HELP
+            value, info = proxy_url(acc["proxy"]), help_text
+            while True:
+                value = await tui_input(
+                    f"Proxy of {label}",
+                    "Proxy",
+                    info=info,
+                    default=value,
+                    allow_empty=True,
+                    validator=invalid_proxy_url,
+                )
+                if value is None:
+                    result = ""
+                    break
+                error = await self._save_proxy(chosen, value)
+                if error is None:
+                    result = f"{label}: " + (
+                        "the proxy works and was saved." if value.strip() else "no proxy of its own."
+                    )
+                    await self.refresh()
+                    break
+                info = f"The proxy does not work and was not saved: {error}\n\n{help_text}"
 
     async def add_account_wizard(self) -> List[Dict[str, Any]]:
         """Interactive 3-flow Add Account wizard."""
         try:
-            flow = await prompt_choice_async(
-                "Add Account — Choose authentication method:",
-                [
-                    ("credentials", "Email & Password (supports 2FA / captcha / blackbox)"),
-                    ("token", "gf-token-production token only (no password / lobby blackbox needed)"),
-                    ("saved", "Saved account on disk (~/.ikabot/users/)"),
-                ],
-                allow_cancel=True,
-                cancel_label="Cancel",
-            )
+            while True:
+                flow = await prompt_choice_async(
+                    "Add Account — Choose authentication method:",
+                    [
+                        ("credentials", "Email & Password (supports 2FA / captcha / blackbox)"),
+                        ("token", "gf-token-production token only (no password / lobby blackbox needed)"),
+                        ("saved", "Saved account on disk (~/.ikabot/users/)"),
+                        ("proxies", "Proxies of the saved lobbies and accounts"),
+                    ],
+                    allow_cancel=True,
+                    cancel_label="Cancel",
+                )
+                if flow != "proxies":
+                    break
+                await self.proxies_flow()
             if flow is None:
                 return []
             if flow == "credentials":
@@ -1194,6 +1462,71 @@ class IkabotTUI:
                 print(f"\n{bcolors.RED}[ERROR]{bcolors.ENDC} {exc}")
                 await enter_async()
         return []
+
+    async def _login_with_password(
+        self, email: Optional[str], password: Optional[str] = None, *, ask_proxy: bool = True
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        """Email & password login, and save its token. Returns both results, or None."""
+        kwargs: Dict[str, Any] = {}
+        if ask_proxy:
+            if not email:
+                email = await tui_input("Email & Password", "Email")
+                if not email:
+                    return None
+            proxy = await self._ask_lobby_proxy(email)
+            if proxy is None:
+                return None
+            kwargs["proxy"] = proxy
+        with suspend_tui_screen():
+            login_res = await interactive_email_password_login(
+                email=email, password=password, **kwargs
+            )
+        if not login_res:
+            return None
+        tok_res = await self.client.login_with_token(
+            login_res["gf_token"], email=login_res["email"], **kwargs
+        )
+        return login_res, tok_res
+
+    async def _ask_lobby_proxy(self, email: Optional[str]) -> Optional[Dict[str, str]]:
+        """Ask for the proxy of an email before logging in.
+
+        Returns it once it works, ``{}`` for no proxy, or None if the user cancelled.
+        """
+        from ikabot.function.proxyConf import (
+            LOBBY_PROXY_HELP,
+            LOBBY_URL,
+            invalid_proxy_url,
+            proxy_conf,
+            proxy_error,
+        )
+
+        value = ""
+        if email is not None:
+            for lobby in (await self.client.list_saved_accounts()).get("lobbies") or []:
+                if (lobby.get("email") or "").lower() == email.strip().lower():
+                    value = proxy_url(lobby.get("proxy"))
+        title = f"Proxy of {email or 'default_user'}" if email is not None else "Proxy of the email"
+        info = LOBBY_PROXY_HELP
+        while True:
+            value = await tui_input(
+                title,
+                "Proxy",
+                info=info,
+                default=value,
+                allow_empty=True,
+                validator=invalid_proxy_url,
+            )
+            if value is None:
+                return None
+            conf = proxy_conf(value)
+            if conf is None:
+                return {}
+            render_tui_loading(title, "Testing the proxy...")
+            error = await proxy_error(LOBBY_URL, conf["https"])
+            if error is None:
+                return conf
+            info = f"The proxy does not work: {error}\n\n{LOBBY_PROXY_HELP}"
 
     async def reauth_account(
         self,
@@ -1285,7 +1618,15 @@ class IkabotTUI:
                     return False
 
                 async def _reauth_tok():
-                    tok_res = await self.client.login_with_token(gf_token, email=email or None)
+                    login_kwargs: Dict[str, Any] = {}
+                    if not email:
+                        # the token can be saved under its email: keep the proxy of this one
+                        for lobby in (await self.client.list_saved_accounts())["lobbies"]:
+                            if not lobby["email"] and lobby["proxy"]["set"]:
+                                login_kwargs["proxy"] = lobby["proxy"]["conf"]
+                    tok_res = await self.client.login_with_token(
+                        gf_token, email=email or None, **login_kwargs
+                    )
                     resolved_email = tok_res.get("email") or email
                     await self.client.attach_session(
                         email=resolved_email or None,
@@ -1308,13 +1649,10 @@ class IkabotTUI:
 
             if mode == "credentials":
                 async def _reauth_creds():
-                    with suspend_tui_screen():
-                        login_res = await interactive_email_password_login(email=email or None)
-                    if not login_res:
+                    logged = await self._login_with_password(email or None)
+                    if not logged:
                         return False
-                    await self.client.login_with_token(
-                        login_res["gf_token"], email=login_res["email"]
-                    )
+                    login_res = logged[0]
                     await self.client.attach_session(
                         email=login_res["email"],
                         world=world_spec,
@@ -1415,6 +1753,7 @@ class IkabotTUI:
                 choices.append((("add", None), "+ Add Account (Email/Password, gf-token, or Saved)"))
                 if sessions:
                     choices.append((("detach", None), "- Detach an Account"))
+                choices.append((("proxies", None), "Proxies of each account"))
                 if self.state.expired_accounts():
                     choices.append((("reauth", None), "! Re-authenticate Expired Account"))
 
@@ -1440,6 +1779,8 @@ class IkabotTUI:
                     attached = await self.add_account_wizard()
                     if attached and startup:
                         return True
+                elif kind == "proxies":
+                    await self.proxies_flow()
                 elif kind == "detach":
                     det_choices = [
                         (ak, f"{format_account_label(sess)} ({sess.get('task_count', 0)} task(s))")
@@ -1550,12 +1891,14 @@ class IkabotTUI:
         *,
         predetermined_input: Optional[List[Any]] = None,
         on_blocking: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        configure_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Run a @configurator (or plain config function) directly with ``event=None``.
 
         Passes an ``AsyncProxySession`` to native ``async def`` configurators and a
         ``SyncProxySession`` to sync configurators, strips ``"session"``, submits via
         ``start_task``, and watches live progress when ``blocking=True``.
+        ``configure_only`` returns the config without starting the task.
         """
         ak = (
             normalize_account_key(account_key)
@@ -1702,6 +2045,9 @@ class IkabotTUI:
                 except Exception:
                     logger.debug("Failed to refresh state after configurator", exc_info=True)
 
+        if self.state.executor_stopping:
+            return None
+
         if isinstance(result, list):
             configs = [c for c in result if isinstance(c, dict)]
         elif isinstance(result, dict):
@@ -1713,6 +2059,9 @@ class IkabotTUI:
             if not paused_events:
                 await self.refresh()
             return None
+
+        if configure_only:
+            return {k: v for k, v in configs[0].items() if k != "session"}
 
         if get_tui_output() is not None:
             loading_msg = (
@@ -2057,11 +2406,12 @@ class IkabotTUI:
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
+        from prompt_toolkit.layout.containers import ScrollOffsets
         from prompt_toolkit.layout.controls import FormattedTextControl
         from prompt_toolkit.layout.dimension import Dimension
         from prompt_toolkit.styles import Style
 
-        selected_idx = 0
+        selected_id = 1
         number_buf = ""
         app_ref: List[Any] = [None]
 
@@ -2072,62 +2422,119 @@ class IkabotTUI:
             msg = self.state.format_expired_banner()
             return [("class:expired", msg)] if msg else []
 
+        def _terminal_size() -> Tuple[int, int]:
+            try:
+                size = app_ref[0].output.get_size()
+                return int(size.rows), int(size.columns)
+            except Exception:
+                return 24, 80
+
+        def _tasks_table():
+            chrome = (
+                1  # status
+                + (1 if self.state.format_expired_banner() else 0)
+                + 1  # divider
+                + 1  # divider
+                + 1  # help of the selected function
+                + 1  # footer
+            )
+            rows, columns = _terminal_size()
+            free = rows - chrome
+            # Leave at least 4 rows for menu when terminal is short (e.g. 15x60)
+            max_task_rows = max(4, free - 4)
+            if not self.state.tasks_expanded:
+                # the tasks, 2 rows of header and "(+N more)"; fewer if they would hide the menu
+                menu_rows = max(len(c) for c in menu_columns(columns))
+                collapsed = min(COLLAPSED_TASKS + 3, max(6, free - menu_rows))
+                max_task_rows = min(collapsed, max_task_rows)
+            return self.state.format_tasks_table(max_rows=max_task_rows)
+
         def _render_tasks():
-            max_task_rows = 6
-            app_obj = app_ref[0]
-            if app_obj is not None:
-                try:
-                    rows = int(app_obj.output.get_size().rows)
-                    chrome = (
-                        1  # status
-                        + (1 if self.state.format_expired_banner() else 0)
-                        + 1  # divider
-                        + 1  # " Actions" header
-                        + 1  # footer
-                    )
-                    # Leave at least 4 rows for menu when terminal is short (e.g. 15x60)
-                    max_task_rows = max(4, min(6, rows - chrome - 4))
-                except Exception:
-                    max_task_rows = 6
-            return [("class:tasks", self.state.format_tasks_table(max_rows=max_task_rows))]
+            return [("class:tasks", _tasks_table())]
+
+        def _tasks_height():
+            return Dimension.exact(_tasks_table().count("\n") + 1)
 
         def _render_menu():
+            columns = menu_columns(_terminal_size()[1])
             frags: List[Tuple[str, str]] = []
-            for idx, item in enumerate(MENU_CATEGORIES):
-                prefix = " > " if idx == selected_idx else "   "
-                suffix = " ..." if "submenu" in item else ""
-                style = "class:selected" if idx == selected_idx else ""
-                if idx == selected_idx:
-                    frags.append(("[SetCursorPosition]", ""))
-                frags.append((style, f"{prefix}({item['id']:>2}) {item['label']}{suffix}\n"))
+            for row in range(max(len(c) for c in columns)):
+                for column in columns:
+                    cell = column[row] if row < len(column) else ""
+                    if isinstance(cell, str):
+                        frags.append(("class:section", f" {cell}".ljust(MENU_COLUMN_WIDTH)))
+                        continue
+                    selected = cell["id"] == selected_id
+                    if selected:
+                        frags.append(("[SetCursorPosition]", ""))
+                    text = f"{' > ' if selected else '   '}({cell['id']:>2}) {cell['label']}"
+                    if "submenu" in cell:
+                        text += " ..."
+                    frags.append(
+                        ("class:selected" if selected else "", text.ljust(MENU_COLUMN_WIDTH))
+                    )
+                frags.append(("", "\n"))
+            frags.pop()
             return frags
 
+        def _render_help():
+            item = MENU_ITEMS[selected_id]
+            return [("class:section", f" {item['label']}: "), ("", item["help"])]
+
         def _render_footer():
-            jump = f" | Jump: {number_buf}" if number_buf else ""
+            jump = f" Jump: {number_buf} |" if number_buf else ""
+            expand = "Collapse" if self.state.tasks_expanded else "Expand"
             return [
                 (
                     "class:footer",
-                    " [↑/↓ + Enter or #] Run | [a] Accounts | [s] Switch | "
-                    "[v] Current/All Tasks | [x] Stop Task | [R] Re-auth | "
-                    f"[r] Refresh | [q] Quit TUI{jump} ",
+                    f"{jump} [q] Exit TUI | [Arrows + Enter or #] Run | [e] {expand} Tasks | "
+                    "[m] Multi-Account Run | [v] Current/All Tasks | [x] Stop Tasks | [a] Accounts | [s] Switch | "
+                    "[R] Re-auth | [r] Refresh ",
                 )
             ]
+
+        def _move(step: int = 0, side: int = 0) -> None:
+            nonlocal selected_id, number_buf
+            number_buf = ""
+            columns = menu_columns(_terminal_size()[1])
+            # (column, row, id) in reading order
+            cells = [
+                (c, r, cell["id"])
+                for c, column in enumerate(columns)
+                for r, cell in enumerate(column)
+                if not isinstance(cell, str)
+            ]
+            pos = next(i for i, cell in enumerate(cells) if cell[2] == selected_id)
+            if side:
+                target = (cells[pos][0] + side) % len(columns)
+                row = cells[pos][1]
+                selected_id = min(
+                    (c for c in cells if c[0] == target), key=lambda c: abs(c[1] - row)
+                )[2]
+            else:
+                selected_id = cells[(pos + step) % len(cells)][2]
 
         kb = KeyBindings()
 
         @kb.add("up")
         @kb.add("k")
         def _up(event):
-            nonlocal selected_idx, number_buf
-            number_buf = ""
-            selected_idx = (selected_idx - 1) % len(MENU_CATEGORIES)
+            _move(step=-1)
 
         @kb.add("down")
         @kb.add("j")
         def _down(event):
-            nonlocal selected_idx, number_buf
-            number_buf = ""
-            selected_idx = (selected_idx + 1) % len(MENU_CATEGORIES)
+            _move(step=1)
+
+        @kb.add("left")
+        @kb.add("h")
+        def _left(event):
+            _move(side=-1)
+
+        @kb.add("right")
+        @kb.add("l")
+        def _right(event):
+            _move(side=1)
 
         @kb.add("backspace")
         def _bs(event):
@@ -2142,25 +2549,28 @@ class IkabotTUI:
         for ch in "0123456789":
             @kb.add(ch)
             def _digit(event, d=ch):
-                nonlocal selected_idx, number_buf
+                nonlocal selected_id, number_buf
                 number_buf = (number_buf + d)[-2:]
-                val = int(number_buf)
-                if 1 <= val <= len(MENU_CATEGORIES):
-                    selected_idx = val - 1
-                elif len(number_buf) == 2 and 1 <= int(d) <= len(MENU_CATEGORIES):
+                if int(number_buf) in MENU_ITEMS:
+                    selected_id = int(number_buf)
+                elif len(number_buf) == 2 and int(d) in MENU_ITEMS:
                     number_buf = d
-                    selected_idx = int(d) - 1
+                    selected_id = int(d)
 
         @kb.add("enter")
         def _enter(event):
             nonlocal number_buf
             number_buf = ""
-            event.app.exit(result=("menu", MENU_CATEGORIES[selected_idx]))
+            event.app.exit(result=("menu", MENU_ITEMS[selected_id]))
 
         @kb.add("v")
         def _toggle_view(event):
             self.toggle_view_mode()
             event.app.invalidate()
+
+        @kb.add("e")
+        def _toggle_expanded(event):
+            self.state.tasks_expanded = not self.state.tasks_expanded
 
         @kb.add("r")
         def _refresh(event):
@@ -2178,6 +2588,10 @@ class IkabotTUI:
         def _switch(event):
             event.app.exit(result=("switch", None))
 
+        @kb.add("m")
+        def _multi_account(event):
+            event.app.exit(result=("multi_account", None))
+
         @kb.add("x")
         def _stop_task(event):
             event.app.exit(result=("stop_task", None))
@@ -2187,6 +2601,7 @@ class IkabotTUI:
             event.app.exit(result=("reauth", None))
 
         @kb.add("q")
+        @kb.add("Q")
         @kb.add("c-c")
         def _quit(event):
             event.app.exit(result=("quit", None))
@@ -2201,16 +2616,18 @@ class IkabotTUI:
                     ),
                     Window(
                         FormattedTextControl(_render_tasks),
-                        height=Dimension(max=6),
+                        height=_tasks_height,
                         dont_extend_height=True,
                     ),
                     Window(height=1, char="-", style="class:divider"),
                     Window(
-                        FormattedTextControl(lambda: [("class:section", " Actions")]),
-                        height=1,
-                        dont_extend_height=True,
+                        FormattedTextControl(_render_menu),
+                        always_hide_cursor=True,
+                        # keeps the name of the group in sight when the menu scrolls
+                        scroll_offsets=ScrollOffsets(top=1, bottom=1),
                     ),
-                    Window(FormattedTextControl(_render_menu), always_hide_cursor=True),
+                    Window(height=1, char="-", style="class:divider"),
+                    Window(FormattedTextControl(_render_help), height=1),
                     Window(FormattedTextControl(_render_footer), height=1, style="class:footer"),
                 ]
             )
@@ -2276,35 +2693,320 @@ class IkabotTUI:
             self.select_account(picked)
 
     async def _quick_stop_task_flow(self) -> None:
-        tasks = self.state.visible_tasks(include_finished=False)
-        if not tasks:
-            self.state.notice = "No running tasks to stop."
-            return
-        choices: List[Tuple[Any, str]] = []
-        for t in tasks:
-            ak = t.get("account_key") or ["", "", "", ""]
-            acct_tag = f" [{ak[1]}@s{ak[2]}-{ak[3]}]" if len(ak) == 4 else ""
-            choices.append(
-                (int(t["task_id"]), f"#{t['task_id']} {t['action']}{acct_tag} — {t.get('status', '')}")
-            )
-        try:
-            picked = await prompt_choice_async(
-                "Select a running task to stop:", choices, allow_cancel=True
-            )
-        except KeyboardInterrupt:
-            return
-        if picked is None:
-            return
-        try:
-            res = await self.client.stop_task(task_id=int(picked))
-            stopped = res.get("stopped") or []
-            if stopped:
-                self.state.notice = f"Stopped task #{picked}."
-            else:
-                self.state.notice = f"Task #{picked} was already finished."
+        """Stop the marked tasks, or the highlighted one. The screen stays open until the user leaves it."""
+        title = "Stop Tasks"
+        outcome = None
+        while not self.state.executor_stopping:
             await self.refresh()
-        except RPCError as exc:
-            self.state.notice = f"Failed to stop task #{picked}: {exc}"
+            tasks = self.state.visible_tasks(include_finished=False)
+            if not tasks:
+                if outcome is None:
+                    self.state.notice = "No running tasks to stop."
+                else:
+                    await tui_message(title, f"{outcome}\n\nThere are no tasks left in this list.")
+                return
+            choices: List[Tuple[int, str]] = []
+            for t in tasks:
+                ak = t.get("account_key") or ["", "", "", ""]
+                acct_tag = f" [{ak[1]}@s{ak[2]}-{ak[3]}]" if len(ak) == 4 else ""
+                choices.append(
+                    (int(t["task_id"]), f"#{t['task_id']} {t['action']}{acct_tag} — {t.get('status', '')}")
+                )
+            picked = await tui_multi_select(
+                title,
+                choices,
+                subtitle="Press [Enter] to stop the highlighted task, or mark several with [Space] first",
+                info=outcome,
+                require_one=True,
+                confirm_label="Stop",
+            )
+            if picked is None or self.state.executor_stopping:
+                return
+            render_tui_loading(title, f"Stopping {len(picked)} task(s)...")
+            results = await asyncio.gather(
+                *(self.client.stop_task(task_id=tid) for tid in picked), return_exceptions=True
+            )
+            stopped, lines = [], []
+            for tid, res in zip(picked, results):
+                if isinstance(res, RPCError):
+                    lines.append(f"Failed to stop task #{tid}: {res}")
+                elif isinstance(res, BaseException):
+                    raise res
+                elif res.get("stopped"):
+                    stopped.append(f"#{tid}")
+                else:
+                    lines.append(f"Task #{tid} was already finished.")
+            if stopped:
+                lines.insert(0, f"Stopped {len(stopped)} task(s): {', '.join(stopped)}")
+            outcome = "\n".join(lines)
+
+    async def _multi_account_flow(self) -> None:
+        """Pick some accounts and a function, and start its task in all of them."""
+        title = "Multi-Account Run"
+        expired = {ak for ak, _, _ in self.state.expired_accounts()}
+        labels = {
+            ak: format_account_label(sess)
+            for ak, sess in self.state.sessions.items()
+            if ak not in expired
+        }
+        if len(labels) < 2:
+            await tui_message(
+                title,
+                "This needs at least two active accounts. Press [a] in the main menu to add another one.",
+                level="warning",
+            )
+            return
+
+        functions = {name: (label, fn) for label, name, fn in background_functions()}
+        # first the ones that are set up only once
+        names = [n for n in SAME_CONFIG_TASKS if n in functions]
+        names += [n for n in functions if n not in SAME_CONFIG_TASKS]
+        choices = [
+            (n, functions[n][0] + ("  [set up once for all]" if n in SAME_CONFIG_TASKS else ""))
+            for n in names
+        ]
+        choices.append((CUSTOM_MODULE, "Custom module ..."))
+
+        accounts: List[AccountKey] = []
+        name = module = None
+        while name is None:
+            picked = await prompt_multi_choice_async(
+                title,
+                [(ak, label, ak in accounts) for ak, label in labels.items()],
+                subtitle="Choose the accounts with [Space], then press [Enter]",
+            )
+            if not picked:
+                return
+            accounts = picked
+            name = await prompt_choice_async(
+                title,
+                choices,
+                subtitle=f"Choose what to run in the {len(accounts)} account(s). "
+                "The ones without a mark are set up in each account, one after another.",
+            )
+            if name == CUSTOM_MODULE:
+                module = await self._choose_custom_module(accounts[0])
+                if module is None:
+                    name = None
+
+        if module is not None:
+            label = os.path.splitext(os.path.basename(module))[0]
+            results = await self._start_custom_module(module, label, accounts, labels)
+        else:
+            label, fn = functions[name]
+            if name in SAME_CONFIG_TASKS:
+                results = await self._start_with_same_config(name, fn, accounts)
+            else:
+                results = await self._start_one_by_one(fn, accounts, labels)
+        if not results or self.state.executor_stopping:
+            return
+        started = sum(1 for ok, _ in results.values() if ok)
+        await tui_message(
+            label,
+            f"Started in {started} of {len(accounts)} account(s):\n\n"
+            + "\n".join(f"  {labels[ak]}: {text}" for ak, (_, text) in results.items()),
+            level="success" if started == len(accounts) else "warning",
+        )
+
+    async def _start_with_same_config(
+        self, name: str, fn: Callable[..., Any], accounts: List[AccountKey]
+    ) -> Dict[AccountKey, Tuple[bool, str]]:
+        """Ask for the config once and start the task in every account that does not run it yet."""
+        await self.refresh()
+        running = {
+            normalize_account_key(rec["account_key"]): tid
+            for tid, rec in self.state.tasks.items()
+            if rec.get("state") == "running" and rec.get("action") == name and rec.get("account_key")
+        }
+        results: Dict[AccountKey, Tuple[bool, str]] = {
+            ak: (False, f"already running (task #{running[ak]})") for ak in accounts if ak in running
+        }
+        pending = [ak for ak in accounts if ak not in running]
+        own_settings = SAME_CONFIG_TASKS[name]
+        task_config: Optional[Dict[str, Any]] = {}
+        if pending and own_settings is not None:
+            task_config = await self.run_configurator(fn, pending[0], configure_only=True)
+            if task_config is None:
+                return {}
+            task_config = {k: v for k, v in task_config.items() if k not in own_settings}
+
+        for i, ak in enumerate(pending, start=1):
+            render_tui_loading(name, f"Starting {name} ({i} of {len(pending)})...")
+            try:
+                # without "prepared": the Executor checks the config with each account
+                task = await self.client.start_task(task=name, config=task_config, account_key=ak)
+                results[ak] = (True, f"task #{task['task_id']}")
+            except (RPCError, ValueError) as exc:
+                results[ak] = (False, f"not started: {exc}")
+        await self.refresh()
+        return {ak: results[ak] for ak in accounts}
+
+    async def _start_one_by_one(
+        self,
+        fn: Callable[..., Any],
+        accounts: List[AccountKey],
+        labels: Dict[AccountKey, str],
+    ) -> Dict[AccountKey, Tuple[bool, str]]:
+        """Open the function in each account, one after another."""
+        results = {ak: (False, "not started") for ak in accounts}
+        for i, ak in enumerate(accounts):
+            # do not wait here for the tasks that the menu normally follows until they end
+            task = await self.run_configurator(fn, ak, on_blocking=lambda _started: None)
+            if self.state.executor_stopping:
+                break
+            if task is not None:
+                ids = [t["task_id"] for t in task.get("tasks", [task])]
+                results[ak] = (True, ", ".join(f"task #{tid}" for tid in ids))
+            elif i + 1 < len(accounts) and not await self._continue_with_next(
+                labels[ak], labels[accounts[i + 1]]
+            ):
+                break
+        return results
+
+    async def _continue_with_next(self, label: str, next_label: str) -> bool:
+        return bool(
+            await tui_confirm(
+                "Multi-Account Run",
+                f"Nothing was started in {label}.\nContinue with {next_label}?",
+                yes_label="Continue",
+                no_label="Stop here",
+            )
+        )
+
+    async def _choose_custom_module(self, account_key: AccountKey) -> Optional[str]:
+        """Path of one of the modules saved in "Load custom module"."""
+        data = await self.make_async_proxy_session(account_key).getSessionData()
+        saved = (data.get("shared") or {}).get("customModules") or []
+        modules = [path for path in saved if os.path.exists(path)]
+        if not modules:
+            await tui_message(
+                "Multi-Account Run",
+                "There are no custom modules. Add them first in Options > Load custom module.",
+                level="warning",
+            )
+            return None
+        return await prompt_choice_async(
+            "Multi-Account Run",
+            [(path, f"{os.path.basename(path)} ({path})") for path in modules],
+            subtitle="Choose the custom module",
+        )
+
+    async def _start_custom_module(
+        self,
+        path: str,
+        name: str,
+        accounts: List[AccountKey],
+        labels: Dict[AccountKey, str],
+    ) -> Dict[AccountKey, Tuple[bool, str]]:
+        """Open the module in the first account and offer to start it with the same options in
+        the others. The modules without a ``@task`` can only be opened in each account."""
+        started: Dict[str, Any] = {}
+
+        async def run_module(session, _event, _stdin_fd, _predetermined_input):
+            started.update(await run_custom_module_async(session, path, name=name))
+
+        run_module.__name__ = name
+        run_module._tui_native = True  # it hides the menu itself when the module needs it
+
+        results = {ak: (False, "not started") for ak in accounts}
+        request = None
+        asked = False
+        for i, ak in enumerate(accounts):
+            rest = accounts[i + 1 :]
+            if request is not None:
+                render_tui_loading(name, f"Starting {name} ({i + 1} of {len(accounts)})...")
+                try:
+                    task = await self.client.start_task(account_key=ak, **request)
+                    results[ak] = (True, f"task #{task['task_id']}")
+                except (RPCError, ValueError) as exc:
+                    results[ak] = (False, f"not started: {exc}")
+                continue
+
+            started.clear()
+            await self.run_configurator(run_module, ak)
+            if self.state.executor_stopping:
+                break
+            if started.get("task_id") is None:
+                if rest and not await self._continue_with_next(labels[ak], labels[rest[0]]):
+                    break
+                continue
+            results[ak] = (True, f"task #{started['task_id']}")
+            if rest and not asked and started.get("request"):
+                asked = True
+                same = await self._ask_same_options(name, started["request"]["config"], ak, rest, labels)
+                if same is None:
+                    break
+                if same:
+                    request = started["request"]
+        await self.refresh()
+        return results
+
+    async def _ask_same_options(
+        self,
+        name: str,
+        options: Dict[str, Any],
+        first: AccountKey,
+        others: List[AccountKey],
+        labels: Dict[AccountKey, str],
+    ) -> Optional[bool]:
+        """Use the options of the first account in the others? None: do not start it in them."""
+        await self.refresh()
+        running = {
+            normalize_account_key(rec["account_key"])
+            for rec in self.state.tasks.values()
+            if rec.get("state") == "running" and rec.get("action") in (name, f"lcm_{name}") and rec.get("account_key")
+        }
+        lines = [f"Started in {labels[first]}. Accounts left: {len(others)}"]
+        repeated = [labels[ak] for ak in others if ak in running]
+        if repeated:
+            lines.append(f"Already running it: {', '.join(repeated)}")
+        lines.append("Do not repeat the options if they have cities: each account has its own.")
+        width = max(40, shutil.get_terminal_size().columns - 4)
+        lines += textwrap.wrap(f"Options: {json.dumps(options, ensure_ascii=False)}", width)[:5]
+        return await tui_select(
+            name,
+            [
+                (False, "Set it up in each account"),
+                (True, "Start it with the same options in all of them"),
+            ],
+            subtitle="How to start it in the other accounts",
+            info="\n".join(lines),
+            cancel_label="Do not start it in the others",
+        )
+
+    async def _close_ikabot_flow(self) -> bool:
+        """Ask, then stop the Executor with every account and task. True if it was stopped."""
+        await self.refresh()
+        n_tasks = self.state.running_task_count()
+        lines = [
+            "This stops the background Executor, not only this menu.",
+            "",
+            f"Running tasks that will be stopped: {n_tasks}",
+            f"Accounts that will be closed: {len(self.state.sessions)}",
+        ]
+        for ak, sess in self.state.sessions.items():
+            lines.append(
+                f"  - {format_account_label(sess)}: {self.state.running_task_count(ak)} task(s)"
+            )
+        lines += [
+            "",
+            "Other open Ikabot menus are closed too. The tasks do not start again on their own",
+            "the next time you open Ikabot. To close only this menu, go back and press [q].",
+        ]
+        sure = await tui_confirm(
+            "Close Ikabot completely",
+            "\n".join(lines),
+            default=False,
+            yes_label="Close everything",
+            no_label="Go back",
+        )
+        if not sure:
+            return False
+
+        render_tui_loading("Close Ikabot completely", "Stopping all tasks and accounts...")
+        await self.client.shutdown()
+        self.state.executor_stopping = True
+        return True
 
     def _sync_active_banner_session(self) -> None:
         """Bind a lightweight summary of the active account onto ``gui`` so
@@ -2371,6 +3073,8 @@ class IkabotTUI:
                             await self.account_manager_flow(startup=False)
                         elif cmd == "switch":
                             await self._quick_switch_flow()
+                        elif cmd == "multi_account":
+                            await self._multi_account_flow()
                         elif cmd == "stop_task":
                             await self._quick_stop_task_flow()
                         elif cmd == "reauth":
@@ -2384,6 +3088,11 @@ class IkabotTUI:
                                 target_ak = self.state.active_account_key
                             if target_ak is not None:
                                 await self.reauth_account(target_ak)
+                        elif cmd == "menu" and payload.get("command") == "close_ikabot":
+                            if await self._close_ikabot_flow():
+                                break
+                        elif cmd == "menu" and payload.get("command") == "proxies":
+                            await self.proxies_flow()
                         elif cmd == "menu":
                             fn = await self._resolve_menu_selection(payload)
                             if fn is not None:
@@ -2397,10 +3106,22 @@ class IkabotTUI:
             running_count = self.state.running_task_count()
             exec_pid = self.state.executor_pid
             await self.close()
-            print(
-                f"Exited Ikabot TUI. Background Executor (PID {exec_pid or '?'}) "
-                f"and {running_count} running task(s) remain active."
-            )
+            if self.state.executor_stopping:
+                deadline = time.monotonic() + 15
+                while is_pid_alive(exec_pid) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.1)
+            if not self.state.executor_stopping:
+                print(
+                    f"Exited Ikabot TUI. Background Executor (PID {exec_pid or '?'}) "
+                    f"and {running_count} running task(s) remain active."
+                )
+            elif is_pid_alive(exec_pid):
+                print(
+                    f"The Ikabot Executor (PID {exec_pid}) is still stopping. "
+                    "Check it with: ikabot executor status"
+                )
+            else:
+                print("Ikabot was closed completely: no accounts or tasks remain active.")
 
 
 def run_tui(

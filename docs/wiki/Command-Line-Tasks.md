@@ -1,6 +1,6 @@
 # Command-line tasks & Background Executor
 
-Ikabot runs all accounts and background tasks inside a **single background asyncio Executor process**. Both the interactive TUI (`ikabot`) and the CLI (`ikabot ...`) connect to that shared Executor over loopback TCP (`127.0.0.1`, authenticated via `~/.ikabot/executor.json`). Closing your terminal or TUI never kills running tasks.
+Ikabot runs all accounts and background tasks inside a **single background asyncio Executor process**. Both the interactive TUI (`ikabot`) and the CLI (`ikabot ...`) connect to that shared Executor over loopback TCP (`127.0.0.1`, authenticated via `~/.ikabot/executor.json`). Closing your terminal or TUI never kills running tasks. To stop everything, use **Options > Close Ikabot completely** in the main menu or `ikabot executor stop`.
 
 ```bash
 ikabot --task=alertAttacks --config='{"minutes": 20}'
@@ -32,7 +32,7 @@ One Executor hosts any number of Ikariam accounts concurrently — across differ
 | Command | Description |
 |---|---|
 | `ikabot accounts list [--data-dir DIR] [--json]` | List currently attached Executor sessions and saved accounts on disk. (`ikabot sessions list` is an alias.) |
-| `ikabot accounts add --token=<gf-token> [--email=...] [--world=...] [--server=...] [--player=...] [--attach-all] [--data-dir DIR] [--json]` | Validate and persist a `gf-token-production` lobby token, list its game accounts, and optionally attach one matching account or `--attach-all` worlds at once. |
+| `ikabot accounts add --token=<gf-token> [--email=...] [--proxy=...] [--world=...] [--server=...] [--player=...] [--attach-all] [--data-dir DIR] [--json]` | Validate and persist a `gf-token-production` lobby token, list its game accounts, and optionally attach one matching account or `--attach-all` worlds at once. `--proxy` is used from the first request and saved for the email; without it, the one saved for `--email` is used. |
 | `ikabot accounts attach [--email=...] [--world=...] [--server=...] [--player=...] [--account-id=...] [--data-dir DIR] [--json]` | Attach a saved account into the running Executor without starting a task yet. |
 | `ikabot accounts detach --world=... --player=... [--email=...] [--server=...] [--stop-tasks] [--data-dir DIR] [--json]` | Detach an account from the Executor (optionally stopping only that account's tasks; all other accounts keep running untouched). |
 
@@ -144,14 +144,16 @@ ikabot --world=s301-en --player=PlayerOne --cities
 
 ## Saving the config of a running task
 
-In the menu (**Options / Settings > Manage running tasks**):
+In the menu (**Options > Manage running tasks**):
 
 | Option | What it does |
 |---|---|
-| `(c)` -> pick a task | Shows the task's config. `(s)` saves it as a `--config` file and prints the command to relaunch it. |
-| `(a)` | Saves all running task configs for the active account as one `--batch` file. |
+| Pick a task | Shows the task's config. **Save config** saves it as a `--config` file and shows the command to relaunch it. |
+| `(a)` | Saves the configs of several tasks as one `--batch` file. If other accounts have tasks too, choose the accounts first, then unmark the tasks that you do not want to save. |
 
-Files are saved under `~/.ikabot/tasks/` (Linux/macOS) or `C:\Users\<user>\.ikabot\tasks\` (Windows).
+The `--batch` file starts each task again in the account that was running it, for example after restarting the computer. Run it when those tasks are stopped, or some of them will be running twice. A task that runs only once, like sending resources, starts again from the beginning. The custom modules without `@configurator` and `@task` have no config, so they can not be saved.
+
+Files are saved under `~/.ikabot/tasks/` (Linux/macOS) or `C:\Users\<user>\.ikabot\tasks\` (Windows). If all the accounts are chosen the file is `all_accounts.json`, and saving again replaces it.
 
 ---
 

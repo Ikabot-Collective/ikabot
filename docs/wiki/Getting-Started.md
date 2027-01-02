@@ -116,7 +116,7 @@ You can find more information about the bot creation process here : `https://cor
 
 ## Enter the Telegram bot's token
 
-Once you have your new bot token, go to `Options / Settings`, then `Enter the Telegram data` and enter it.  
+Once you have your new bot token, go to `Options > Notifications > Telegram > Configure Telegram data` in the main menu and enter it.  
 **Do not share this token with others!**
 
 

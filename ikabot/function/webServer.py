@@ -28,7 +28,7 @@ from ikabot.helpers.getJson import *
 from ikabot.helpers.gui import bcolors
 from ikabot.helpers.process import run, updateProcessList
 from ikabot.helpers.tui import Field, tui_confirm, tui_form, tui_message
-from ikabot.web.session import SyncSessionBridge
+from ikabot.web.session import SyncSessionBridge, _build_async_client, _extract_proxy_conf
 
 
 if isWindows:
@@ -37,6 +37,55 @@ else:
     web_cache_file = "/tmp/ikabot.webcache"
 
 _web_cache_lock = threading.RLock()
+
+# images, styles and scripts of the game, "//gf1.geo.gfsrv.net/..." or "\/\/gf1.geo.gfsrv.net\/..."
+_GF_FILE_SERVER = re.compile(r"(?:https?:)?(\\?/)\\?/(gf\d+)\.geo\.gfsrv\.net(?=\\?/)")
+# not mimetypes: on Windows it reads the registry, which may say that a script is plain text
+_GF_FILE_TYPES = {
+    "css": "text/css",
+    "js": "application/javascript",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "gif": "image/gif",
+    "ico": "image/x-icon",
+    "cur": "image/x-icon",
+    "svg": "image/svg+xml",
+    "mp3": "audio/mpeg",
+    "ogg": "audio/ogg",
+}
+
+
+def use_local_gf_files(text):
+    """Changes the addresses of the files of the game to "/gfsrv/gf1/...", which the web server
+    downloads. Otherwise the browser asks Gameforge for them without the proxy of the account
+    """
+    return _GF_FILE_SERVER.sub(r"\1gfsrv\1\2", text)
+
+
+async def get_gf_file(session, clients, server, path):
+    """Downloads a file of the game with the proxy that the account has now
+    Parameters
+    ----------
+    session : ikabot.web.session.AsyncSession
+    clients : dict
+        the open httpx clients, by proxy
+    server : str
+        eg. gf1
+    path : str
+
+    Returns
+    -------
+    response : httpx.Response
+    """
+    data = session.getSessionData()
+    if inspect.isawaitable(data):
+        data = await data
+    proxy_conf = _extract_proxy_conf(data)
+    if proxy_conf not in clients:
+        headers = {k: session.headers[k] for k in ("User-Agent", "Accept-Language")}
+        headers["Referer"] = f"https://{session.host}/"
+        clients[proxy_conf] = _build_async_client(proxy_conf=proxy_conf, headers=headers)
+    return await clients[proxy_conf].get(f"https://{server}.geo.gfsrv.net/{path}")
 
 
 def _load_web_cache(cache_path=None):
@@ -144,6 +193,7 @@ def get_local_network_ip():
 def is_port_in_use(port: int) -> bool:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)  # Windows takes 2 seconds to say that a port is free
             return s.connect_ex(("127.0.0.1", port)) == 0
     except Exception as e:
         return True
@@ -315,6 +365,7 @@ async def do_webServer(session, port=None, local_network_ip=None):
     task_manager = current_task_manager.get()
 
     web_cache = _load_web_cache()
+    gf_clients = {}
 
     async def _periodic_dump_cache():
         try:
@@ -336,6 +387,43 @@ async def do_webServer(session, port=None, local_network_ip=None):
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
         app.logger = getLogger(__name__)
         app.logger.setLevel(logging.ERROR)
+
+        @app.after_request
+        def hide_local_address(response):
+            # the links to other sites must not tell them the address of the web server
+            response.headers["Referrer-Policy"] = "same-origin"
+            return response
+
+        @app.route("/gfsrv/<server>/<path:path>")
+        def gf_file_route(server, path):
+            if not re.fullmatch(r"gf\d+", server):
+                return Response(status=404)
+            name = f"gfsrv/{server}/{path}"
+            with _web_cache_lock:
+                content = web_cache.get(name)
+            if content is None:
+                try:
+                    resp = asyncio.run_coroutine_threadsafe(
+                        get_gf_file(session, gf_clients, server, path), loop
+                    ).result()
+                except Exception:
+                    getLogger(__name__).warning("Could not download %s", name, exc_info=True)
+                    return Response(status=502)
+                content = resp.content
+                if resp.status_code != 200:
+                    return Response(status=resp.status_code)
+                with _web_cache_lock:
+                    web_cache[name] = content
+            extension = path.rsplit(".", 1)[-1].lower()
+            if extension in ("css", "js"):
+                # latin-1 keeps every byte as it is
+                content = use_local_gf_files(content.decode("latin-1")).encode("latin-1")
+            response = Response(content, 200)
+            response.headers["Content-Type"] = _GF_FILE_TYPES.get(
+                extension, "application/octet-stream"
+            )
+            response.headers["Cache-Control"] = "public, max-age=86400"
+            return response
 
         @app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
         @app.route("/<path:path>", methods=["GET", "POST"])
@@ -445,7 +533,7 @@ async def do_webServer(session, port=None, local_network_ip=None):
                         web_cache[cache_key] = resp.content
                 return response
 
-            modified_content = resp.text
+            modified_content = use_local_gf_files(resp.text)
 
             # prevent losing reference to console object. sneaky gameforge...
             modified_content = modified_content.replace("console = ", "")
@@ -455,7 +543,7 @@ async def do_webServer(session, port=None, local_network_ip=None):
             for script in scripts:
                 if "cookiebanner" in script:
                     modified_content = modified_content.replace(script, custom_script)
-                if "log: function" in script or "dir: function" in script:
+                if "pixelzirkus.gameforge.com" in script or "log: function" in script or "dir: function" in script:
                     modified_content = modified_content.replace(script, "")
 
             # intercept and modify response to version request, add sandbox html
@@ -501,6 +589,11 @@ async def do_webServer(session, port=None, local_network_ip=None):
             await dump_task
         except BaseException:
             pass
+        for client in gf_clients.values():
+            try:
+                await client.aclose()
+            except BaseException:
+                pass
         if server is not None:
             try:
                 await asyncio.to_thread(server.shutdown)
@@ -699,7 +792,7 @@ def addSandbox(session, resp, req, task_manager=None):
     json_result[1][1][1] = html
 
     return sys.flask.Response(
-        json.dumps(json_result), 200, {"Content-Type": "text/html"}
+        use_local_gf_files(json.dumps(json_result)), 200, {"Content-Type": "text/html"}
     )
 
 

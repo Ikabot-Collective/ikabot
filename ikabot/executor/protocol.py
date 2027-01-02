@@ -51,6 +51,8 @@ FROZEN_ACTIONS = frozenset(
         "session_http",
         "session_data_get",
         "session_data_set",
+        "set_account_proxy",
+        "set_lobby_proxy",
         "session_import_cookie",
         "list_cities",
         "list_tasks",
